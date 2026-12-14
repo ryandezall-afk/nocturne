@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   Cloud,
   Copy,
+  Eye,
+  EyeOff,
   Loader2,
   LogOut,
   QrCode,
@@ -65,6 +67,7 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
   const [serverUrl, setServerUrl] = useState(session?.serverUrl ?? '');
   const [email, setEmail] = useState(accountEmail ?? '');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [qrInput, setQrInput] = useState('');
   const [generatedQr, setGeneratedQr] = useState<QrSignInSessionResult | null>(null);
   const [copiedQr, setCopiedQr] = useState(false);
@@ -481,13 +484,26 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
                 </button>
               </form>
             ) : (
-              <form onSubmit={handleAuthSubmit} className="space-y-3">
+              <form
+                key={authTab}
+                method="post"
+                autoComplete="on"
+                onSubmit={handleAuthSubmit}
+                className="space-y-3"
+              >
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  <label htmlFor="nocturne-pos-email" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                     Email
                   </label>
                   <input
+                    id="nocturne-pos-email"
+                    name="email"
                     type="email"
+                    inputMode="email"
+                    autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
@@ -497,18 +513,35 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  <label htmlFor="nocturne-pos-password" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                     Password
                   </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••••••"
-                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                  />
+                  <div className="relative">
+                    <input
+                      id="nocturne-pos-password"
+                      name={authTab === 'signup' ? 'new-password' : 'password'}
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete={authTab === 'signup' ? 'new-password' : 'current-password'}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      required
+                      minLength={authTab === 'signup' ? 8 : 6}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder={authTab === 'signup' ? 'At least 8 characters' : '••••••••••••'}
+                      className="w-full min-h-[44px] pl-3.5 pr-10 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      title={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 <div>
