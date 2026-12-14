@@ -200,13 +200,68 @@ jobs:
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
         run: |
           npm run tauri -- android init --ci
+          npm run tauri -- icon public/nocturne-logo.png
           npm run tauri -- android build --apk --target aarch64
 
-      - name: Stage Android APK
+      - name: Sign & Verify Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p android-out
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BUILD_TOOLS="$SDK_ROOT/build-tools/35.0.0"
+
           APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          cp "$APK" android-out/Nocturne-android-arm64.apk
+          if [ -z "$APK" ]; then
+            echo "Error: No APK found under src-tauri/gen/android/app/build/outputs/apk"
+            exit 1
+          fi
+          echo "Found APK: $APK"
+
+          mkdir -p android-out
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$APK" aligned.apk
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "Using signing keystore from GitHub Secrets"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
+            KEYSTORE_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not set; generating fallback CI signing keystore"
+            KEYSTORE_PASS="nocturne-ci-keystore"
+            KEY_ALIAS="nocturne-release"
+            KEY_PASS="nocturne-ci-keystore"
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -storetype PKCS12 \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KEYSTORE_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=Nocturne, OU=PowerOfSimple, O=PowerOfSimple, L=Unknown, ST=Unknown, C=US"
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out android-out/Nocturne-android-arm64.apk \
+            aligned.apk
+
+          rm -f release.keystore aligned.apk
+
+          echo "Verifying APK signature..."
+          "$BUILD_TOOLS/apksigner" verify --verbose android-out/Nocturne-android-arm64.apk
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
