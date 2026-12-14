@@ -22,11 +22,13 @@ import {
   SyncedServiceStatus,
 } from '../types/nocturne';
 import {
+  backfillVaultCovers,
   listVaultBooks,
   saveVaultBook,
   getVaultStorageBreakdown,
 } from './localVault';
 import {
+  extractAudioCoverDataUrl,
   inspectCbzBlob,
   parseEpubBlob,
   probeAudioDurationSeconds,
@@ -99,203 +101,11 @@ function pickCoverTheme(seed: string): CoverTheme {
   return COVER_THEMES[Math.abs(hash) % COVER_THEMES.length];
 }
 
-// Default direct on-device standalone sources (all 5 pre-enabled on first launch, zero server/API key required)
-export const DEFAULT_DIRECT_SOURCES: SearchSource[] = [
-  {
-    id: 'gutenberg',
-    name: 'Project Gutenberg (Gutendex API)',
-    subtitle: 'Free Public Domain EPUBs via Gutendex',
-    url: 'https://gutendex.com/books',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['books'],
-    priority: 1,
-    enabled: true,
-    latencyMs: 0,
-    status: 'online',
-  },
-  {
-    id: 'openlibrary',
-    name: 'Open Library',
-    subtitle: 'Books, Editions & Archive EPUB Metadata',
-    url: 'https://openlibrary.org/search.json',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['books'],
-    priority: 2,
-    enabled: true,
-    latencyMs: 0,
-    status: 'online',
-  },
-  {
-    id: 'standard-ebooks',
-    name: 'Standard Ebooks (OPDS)',
-    subtitle: 'High-Quality Formatted Public Domain EPUBs',
-    url: 'https://standardebooks.org/feeds/opds',
-    searchUrlTemplate: 'https://standardebooks.org/feeds/opds/all?query={query}',
-    tier: 'direct',
-    protocol: 'OPDS',
-    mediaTypes: ['books'],
-    priority: 3,
-    enabled: true,
-    latencyMs: 0,
-    status: 'online',
-  },
-  {
-    id: 'librivox',
-    name: 'LibriVox',
-    subtitle: 'Free Public-Domain Audiobooks (MP3)',
-    url: 'https://librivox.org/api/feed/audiobooks',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['audiobooks'],
-    priority: 4,
-    enabled: true,
-    latencyMs: 0,
-    status: 'online',
-  },
-  {
-    id: 'mangadex',
-    name: 'MangaDex',
-    subtitle: 'Live Manga Chapters & Covers API',
-    url: 'https://api.mangadex.org',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['manga'],
-    priority: 5,
-    enabled: true,
-    latencyMs: 0,
-    status: 'online',
-  },
-];
-
-// Preloaded 1-Tap "Add Source" Catalog (Standalone Direct + OPDS + Custom + Optional Server)
-export const BUILTIN_SOURCE_PRESETS: SourcePreset[] = [
-  {
-    id: 'preset-internet-archive',
-    sourceId: 'internet-archive',
-    name: 'Internet Archive (Books & Audio)',
-    subtitle: 'Millions of free EPUBs, PDFs & spoken audiobooks directly from archive.org',
-    url: 'https://archive.org/advancedsearch.php',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['books', 'audiobooks'],
-    badge: 'Books & Audio',
-  },
-  {
-    id: 'preset-feedbooks',
-    sourceId: 'feedbooks-opds',
-    name: 'Feedbooks Public Domain (OPDS)',
-    subtitle: 'Curated public-domain EPUB catalog over standard OPDS Atom feeds',
-    url: 'https://catalog.feedbooks.com/publicdomain/browse/top.atom',
-    searchUrlTemplate: 'https://catalog.feedbooks.com/publicdomain/search.atom?query={query}',
-    tier: 'direct',
-    protocol: 'OPDS',
-    mediaTypes: ['books'],
-    badge: 'OPDS',
-  },
-  {
-    id: 'preset-manybooks',
-    sourceId: 'manybooks-opds',
-    name: 'ManyBooks (OPDS)',
-    subtitle: '50,000+ free classic & indie ebooks via OPDS feed',
-    url: 'https://manybooks.net/opds/index.php',
-    searchUrlTemplate: 'https://manybooks.net/opds/search.php?q={query}',
-    tier: 'direct',
-    protocol: 'OPDS',
-    mediaTypes: ['books'],
-    badge: 'OPDS',
-  },
-  {
-    id: 'preset-gutenberg',
-    sourceId: 'gutenberg',
-    name: 'Project Gutenberg (Gutendex API)',
-    subtitle: 'Free Public Domain EPUBs via Gutendex',
-    url: 'https://gutendex.com/books',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['books'],
-    badge: 'Default',
-  },
-  {
-    id: 'preset-openlibrary',
-    sourceId: 'openlibrary',
-    name: 'Open Library',
-    subtitle: 'Books, Editions & Archive EPUB Metadata',
-    url: 'https://openlibrary.org/search.json',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['books'],
-    badge: 'Default',
-  },
-  {
-    id: 'preset-standard-ebooks',
-    sourceId: 'standard-ebooks',
-    name: 'Standard Ebooks (OPDS)',
-    subtitle: 'High-Quality Formatted Public Domain EPUBs',
-    url: 'https://standardebooks.org/feeds/opds',
-    searchUrlTemplate: 'https://standardebooks.org/feeds/opds/all?query={query}',
-    tier: 'direct',
-    protocol: 'OPDS',
-    mediaTypes: ['books'],
-    badge: 'Default',
-  },
-  {
-    id: 'preset-librivox',
-    sourceId: 'librivox',
-    name: 'LibriVox',
-    subtitle: 'Free Public-Domain Audiobooks (MP3)',
-    url: 'https://librivox.org/api/feed/audiobooks',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['audiobooks'],
-    badge: 'Default',
-  },
-  {
-    id: 'preset-mangadex',
-    sourceId: 'mangadex',
-    name: 'MangaDex',
-    subtitle: 'Live Manga Chapters & Covers API',
-    url: 'https://api.mangadex.org',
-    tier: 'direct',
-    protocol: 'API',
-    mediaTypes: ['manga'],
-    badge: 'Default',
-  },
-  {
-    id: 'preset-custom-opds',
-    name: 'Custom OPDS Feed',
-    subtitle: 'Add any Kavita, Komga, Calibre-Web, or public Atom OPDS feed URL',
-    url: '',
-    tier: 'direct',
-    protocol: 'OPDS',
-    mediaTypes: ['books', 'manga'],
-    badge: 'Custom',
-    isCustomTemplate: 'opds',
-  },
-  {
-    id: 'preset-custom-direct',
-    name: 'Custom Direct Site',
-    subtitle: 'Add any direct HTTP/JSON/XML ebook or manga catalog endpoint',
-    url: '',
-    tier: 'direct',
-    protocol: 'HTTP',
-    mediaTypes: ['books', 'audiobooks', 'manga'],
-    badge: 'Custom',
-    isCustomTemplate: 'direct',
-  },
-  {
-    id: 'preset-readarr-prowlarr',
-    name: 'Readarr / Prowlarr Sync',
-    subtitle: 'Auto-proxied via Power of Simple Home Server',
-    url: '/api/companion/proxy/readarr',
-    tier: 'server',
-    protocol: 'Torznab',
-    mediaTypes: ['books', 'audiobooks', 'manga'],
-    vpnProtected: true,
-    badge: 'Home Server',
-  },
-];
+import {
+  BUILTIN_SOURCE_PRESETS,
+  DEFAULT_DIRECT_SOURCES,
+} from '../data/sourceCatalog';
+export { BUILTIN_SOURCE_PRESETS, DEFAULT_DIRECT_SOURCES };
 
 interface CompanionServiceEntry {
   id: string;
@@ -807,7 +617,7 @@ export interface DiscoverService {
   testSource(source: SearchSource): Promise<{ status: 'online' | 'error'; latencyMs: number; error?: string }>;
 }
 
-function loadPersistedLocalSources(): SearchSource[] {
+export function loadPersistedLocalSources(): SearchSource[] {
   const v2 = loadLocalJson<SearchSource[] | null>(LOCAL_SOURCES_KEY, null);
   if (Array.isArray(v2) && v2.length > 0) {
     return v2;
@@ -1112,7 +922,7 @@ export const discoverService: DiscoverService = {
     const allSources =
       options?.enabledSources && options.enabledSources.length > 0
         ? options.enabledSources
-        : DEFAULT_DIRECT_SOURCES;
+        : loadPersistedLocalSources();
 
     const enabledDirect = allSources
       .filter((s) => s.enabled && s.tier === 'direct')
@@ -1138,7 +948,10 @@ export const discoverService: DiscoverService = {
           tasks.push(searchMangaDex(query, page, src.name));
           break;
         case 'internet-archive':
-          tasks.push(searchInternetArchive(query, page, src.name));
+          tasks.push(searchInternetArchive(query, page, src.name, 'books'));
+          break;
+        case 'internet-archive-audio':
+          tasks.push(searchInternetArchive(query, page, src.name, 'audiobooks'));
           break;
         default:
           tasks.push(searchOpdsOrCustomSource(src, query, page));
@@ -1224,7 +1037,10 @@ export const discoverService: DiscoverService = {
 
     const outcomes = await Promise.all(tasks);
     const sourceStatuses: SourceSearchStatus[] = outcomes.map((o) => o.status);
-    const mergedItems = mergeAndInterleaveDiscoverItems(outcomes.map((o) => o.items));
+    const mergedItems = mergeAndInterleaveDiscoverItems(
+      outcomes.map((o) => o.items),
+      query
+    );
     const hasMore = sourceStatuses.some((s) => s.hasMore);
 
     return {
@@ -1803,8 +1619,14 @@ export const libraryService: LibraryService = {
           author = parsed.author || author;
           synopsis = parsed.description || synopsis;
           coverDataUrl = parsed.coverDataUrl;
-          chapters = parsed.chapters;
+          chapters = parsed.chapters.map(({ id, title: chTitle, paragraphs, isImageHeavy }) => ({
+            id,
+            title: chTitle,
+            paragraphs,
+            isImageHeavy,
+          }));
           totalChapters = parsed.chapters.length;
+          parsed.blobUrls.forEach((u) => URL.revokeObjectURL(u));
         } catch {
           // Leave chapters undefined so reader can surface real parse error if invalid
         }
@@ -1817,7 +1639,11 @@ export const libraryService: LibraryService = {
           // ignore
         }
       } else if (isAudio) {
-        const secs = await probeAudioDurationSeconds(input.file);
+        const [secs, audioCover] = await Promise.all([
+          probeAudioDurationSeconds(input.file),
+          extractAudioCoverDataUrl(input.file).catch(() => undefined),
+        ]);
+        if (audioCover) coverDataUrl = audioCover;
         if (secs > 0) {
           durationSeconds = secs;
           const hrs = Math.floor(secs / 3600);
@@ -1863,11 +1689,9 @@ export const libraryService: LibraryService = {
   },
 
   async syncLibrary(mode) {
-    if (mode === 'connected') {
-      const books = await libraryService.getLibrary(true);
-      return { syncedAt: Date.now(), books };
-    }
-    return { syncedAt: Date.now() };
+    await backfillVaultCovers().catch(() => 0);
+    const books = await libraryService.getLibrary(mode === 'connected');
+    return { syncedAt: Date.now(), books };
   },
 };
 
@@ -2086,6 +1910,56 @@ async function resolveLibriVoxFirstMp3(
   }
 }
 
+async function validateDownloadedBlob(
+  blob: Blob,
+  contentType: string,
+  format: FileFormat
+): Promise<{ valid: boolean; reason?: string }> {
+  const lowerCt = contentType.toLowerCase();
+  if (lowerCt.includes('text/html') || lowerCt.includes('application/xhtml+xml')) {
+    return { valid: false, reason: `Mirror returned HTML (${contentType}) instead of ${format}` };
+  }
+  if (blob.size < 256) {
+    return { valid: false, reason: `Downloaded ${format} file is empty or too small (${blob.size} bytes)` };
+  }
+  const headBuf = await blob.slice(0, 64).arrayBuffer();
+  const bytes = new Uint8Array(headBuf);
+  const headText = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trimStart().toLowerCase();
+  if (headText.startsWith('<!doctype') || headText.startsWith('<html') || headText.startsWith('<?xml')) {
+    return { valid: false, reason: `Mirror returned an HTML/XML page instead of ${format}` };
+  }
+
+  if (format === 'EPUB' || format === 'CBZ') {
+    const isZip = bytes[0] === 0x50 && bytes[1] === 0x4b; // 'PK'
+    if (!isZip) {
+      return { valid: false, reason: `Invalid ${format} archive header (expected ZIP/PK)` };
+    }
+  } else if (format === 'PDF') {
+    const isPdf = bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46; // '%PDF'
+    if (!isPdf) {
+      return { valid: false, reason: 'Invalid PDF file header' };
+    }
+  } else if (format === 'M4B') {
+    const hasFtyp =
+      bytes.length >= 8 &&
+      bytes[4] === 0x66 &&
+      bytes[5] === 0x74 &&
+      bytes[6] === 0x79 &&
+      bytes[7] === 0x70;
+    if (!hasFtyp && !lowerCt.includes('audio/') && !lowerCt.includes('video/mp4')) {
+      return { valid: false, reason: 'Invalid M4B/MP4 container header' };
+    }
+  } else if (format === 'MP3') {
+    const isId3 = bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33;
+    const isSync = bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0;
+    if (!isId3 && !isSync && !lowerCt.includes('audio/')) {
+      return { valid: false, reason: 'Invalid MP3 audio header' };
+    }
+  }
+
+  return { valid: true };
+}
+
 export async function executeDirectDownload(
   item: DiscoverItem,
   release: SourceReleaseOption | undefined,
@@ -2094,8 +1968,8 @@ export async function executeDirectDownload(
     onProgress: (progress: number, speedMbps: number, etaLabel: string) => void;
   }
 ): Promise<LibraryBook> {
-  const format = release?.format ?? item.format;
-  let blob: Blob;
+  let format = release?.format ?? item.format;
+  let blob: Blob | undefined;
   let coverDataUrl: string | undefined = item.coverImageUrl;
   let resolvedStreamUrl: string | undefined;
   let resolvedDurationSec: number | undefined;
@@ -2135,86 +2009,149 @@ export async function executeDirectDownload(
     if (inspected?.coverDataUrl) coverDataUrl = inspected.coverDataUrl;
     options.onProgress(100, 0, 'Saved');
   } else {
-    let url = release?.downloadUrl || item.downloadUrl;
-
-    // LibriVox RSS: resolve direct MP3 audio track from RSS enclosures
-    if (release?.audioRssUrl && (url === release.audioRssUrl || !url || url.includes('/rss/'))) {
-      options.onProgress(5, 0.2, 'Resolving MP3 chapters...');
-      const rssHit = await resolveLibriVoxFirstMp3(release.audioRssUrl, options.signal);
-      if (rssHit) {
-        url = rssHit.mp3Url;
-        resolvedStreamUrl = rssHit.mp3Url;
-        resolvedTotalChapters = rssHit.trackCount;
+    // Build ordered candidate mirrors (primary release first, then fallback releases from item)
+    const candidates: SourceReleaseOption[] = [];
+    const seenKeys = new Set<string>();
+    const pushCandidate = (rel?: SourceReleaseOption) => {
+      if (!rel) return;
+      const key = `${rel.format}:${rel.downloadUrl ?? ''}:${rel.audioRssUrl ?? ''}:${rel.archiveIdentifier ?? ''}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        candidates.push(rel);
       }
+    };
+    pushCandidate(release);
+    for (const rel of item.releases ?? []) {
+      if (rel.sourceTier === 'direct' || rel.isDirect) pushCandidate(rel);
+    }
+    if (candidates.length === 0 && item.downloadUrl) {
+      pushCandidate({
+        id: `fallback-${item.id}`,
+        sourceId: item.sourceId,
+        sourceName: item.sourceName,
+        sourceTier: 'direct',
+        format: item.format,
+        sizeLabel: item.sizeLabel,
+        sizeMb: item.sizeMb,
+        isDirect: true,
+        downloadUrl: item.downloadUrl,
+      });
     }
 
-    // Internet Archive: resolve exact file URL when direct URL isn't populated yet
-    if (!url && release?.archiveIdentifier) {
-      options.onProgress(5, 0.2, 'Resolving archive file...');
-      const archiveUrl = await resolveArchiveDownloadUrl(
-        release.archiveIdentifier,
-        format,
-        options.signal
-      );
-      if (archiveUrl) {
-        url = archiveUrl;
-        if (item.kind === 'audiobook') resolvedStreamUrl = archiveUrl;
-      }
-    }
+    const errors: string[] = [];
+    for (const candidate of candidates) {
+      if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const candFormat = candidate.format;
+      let url = candidate.downloadUrl;
 
-    if (!url) {
-      throw new Error(`No direct download URL available for "${item.title}".`);
-    }
-
-    let res = await nativeFetch(url, { signal: options.signal });
-
-    // If guessed Internet Archive filename returned 404, query IA metadata for the real filename
-    if (!res.ok && release?.archiveIdentifier) {
-      const resolved = await resolveArchiveDownloadUrl(
-        release.archiveIdentifier,
-        format,
-        options.signal
-      );
-      if (resolved && resolved !== url) {
-        url = resolved;
-        if (item.kind === 'audiobook') resolvedStreamUrl = resolved;
-        res = await nativeFetch(url, { signal: options.signal });
-      }
-    }
-
-    if (!res.ok) {
-      throw new Error(`Download failed (HTTP ${res.status})`);
-    }
-
-    const contentLength = Number(res.headers.get('content-length') || 0);
-    const reader = res.body?.getReader();
-    const started = performance.now();
-
-    if (reader) {
-      const chunks: Uint8Array[] = [];
-      let received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          received += value.byteLength;
-          const elapsedSec = Math.max(0.2, (performance.now() - started) / 1000);
-          const speedMbps = +((received / (1024 * 1024)) / elapsedSec).toFixed(2);
-          const pct = contentLength > 0
-            ? Math.min(99, Math.round((received / contentLength) * 100))
-            : Math.min(95, Math.round((received / (2 * 1024 * 1024)) * 100));
-          const eta = contentLength > 0 && speedMbps > 0
-            ? `${Math.max(1, Math.ceil(((contentLength - received) / (1024 * 1024)) / speedMbps))}s left`
-            : `${(received / (1024 * 1024)).toFixed(1)} MB`;
-          options.onProgress(pct, speedMbps, eta);
+      try {
+        // LibriVox RSS: resolve direct MP3 audio track from RSS enclosures
+        if (candidate.audioRssUrl && (url === candidate.audioRssUrl || !url || url.includes('/rss/'))) {
+          options.onProgress(5, 0.2, 'Resolving MP3 chapters...');
+          const rssHit = await resolveLibriVoxFirstMp3(candidate.audioRssUrl, options.signal);
+          if (rssHit) {
+            url = rssHit.mp3Url;
+            resolvedStreamUrl = rssHit.mp3Url;
+            resolvedTotalChapters = rssHit.trackCount;
+          }
         }
+
+        // Internet Archive: resolve exact file URL when direct URL isn't populated yet
+        if (!url && candidate.archiveIdentifier) {
+          options.onProgress(5, 0.2, 'Resolving archive file...');
+          const archiveUrl = await resolveArchiveDownloadUrl(
+            candidate.archiveIdentifier,
+            candFormat,
+            options.signal
+          );
+          if (archiveUrl) {
+            url = archiveUrl;
+            if (item.kind === 'audiobook') resolvedStreamUrl = archiveUrl;
+          }
+        }
+
+        if (!url) {
+          errors.push(`${candidate.sourceName} (${candFormat}): no direct URL`);
+          continue;
+        }
+
+        let res = await nativeFetch(url, { signal: options.signal });
+
+        // If guessed Internet Archive filename returned 404, query IA metadata for the real filename
+        if (!res.ok && candidate.archiveIdentifier) {
+          const resolved = await resolveArchiveDownloadUrl(
+            candidate.archiveIdentifier,
+            candFormat,
+            options.signal
+          );
+          if (resolved && resolved !== url) {
+            url = resolved;
+            if (item.kind === 'audiobook') resolvedStreamUrl = resolved;
+            res = await nativeFetch(url, { signal: options.signal });
+          }
+        }
+
+        if (!res.ok) {
+          errors.push(`${candidate.sourceName} (${candFormat}): HTTP ${res.status}`);
+          continue;
+        }
+
+        const contentType = res.headers.get('content-type') || 'application/octet-stream';
+        const contentLength = Number(res.headers.get('content-length') || 0);
+        const reader = res.body?.getReader();
+        const started = performance.now();
+        let candidateBlob: Blob;
+
+        if (reader) {
+          const chunks: Uint8Array[] = [];
+          let received = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              received += value.byteLength;
+              const elapsedSec = Math.max(0.2, (performance.now() - started) / 1000);
+              const speedMbps = +((received / (1024 * 1024)) / elapsedSec).toFixed(2);
+              const pct = contentLength > 0
+                ? Math.min(99, Math.round((received / contentLength) * 100))
+                : Math.min(95, Math.round((received / (2 * 1024 * 1024)) * 100));
+              const eta = contentLength > 0 && speedMbps > 0
+                ? `${Math.max(1, Math.ceil(((contentLength - received) / (1024 * 1024)) / speedMbps))}s left`
+                : `${(received / (1024 * 1024)).toFixed(1)} MB`;
+              options.onProgress(pct, speedMbps, eta);
+            }
+          }
+          candidateBlob = new Blob(chunks as BlobPart[], { type: contentType });
+        } else {
+          candidateBlob = await res.blob();
+        }
+
+        const validation = await validateDownloadedBlob(candidateBlob, contentType, candFormat);
+        if (!validation.valid) {
+          errors.push(`${candidate.sourceName} (${candFormat}): ${validation.reason}`);
+          continue;
+        }
+
+        blob = candidateBlob;
+        format = candFormat;
+        options.onProgress(100, 0, 'Saved');
+        break;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        errors.push(
+          `${candidate.sourceName} (${candFormat}): ${err instanceof Error ? err.message : 'Network error'}`
+        );
       }
-      blob = new Blob(chunks as BlobPart[], { type: res.headers.get('content-type') || 'application/octet-stream' });
-    } else {
-      blob = await res.blob();
     }
-    options.onProgress(100, 0, 'Saved');
+
+    if (!blob) {
+      throw new Error(
+        errors.length > 0
+          ? errors.join(' | ')
+          : `No working download mirror found for "${item.title}".`
+      );
+    }
   }
 
   const sizeMb = +(blob.size / (1024 * 1024)).toFixed(2);
@@ -2230,9 +2167,15 @@ export async function executeDirectDownload(
       title = parsed.title || title;
       author = parsed.author || author;
       synopsis = parsed.description || synopsis;
-      chapters = parsed.chapters;
+      chapters = parsed.chapters.map(({ id, title: chTitle, paragraphs, isImageHeavy }) => ({
+        id,
+        title: chTitle,
+        paragraphs,
+        isImageHeavy,
+      }));
       totalChapters = parsed.chapters.length;
       if (parsed.coverDataUrl) coverDataUrl = parsed.coverDataUrl;
+      parsed.blobUrls.forEach((u) => URL.revokeObjectURL(u));
     } catch {
       // Leave chapters undefined if EPUB parsing fails
     }
@@ -2243,8 +2186,12 @@ export async function executeDirectDownload(
       if (inspected.coverDataUrl) coverDataUrl = inspected.coverDataUrl;
     }
   } else if (item.kind === 'audiobook' || format === 'MP3' || format === 'M4B') {
-    const secs = await probeAudioDurationSeconds(blob).catch(() => 0);
+    const [secs, audioCover] = await Promise.all([
+      probeAudioDurationSeconds(blob).catch(() => 0),
+      extractAudioCoverDataUrl(blob).catch(() => undefined),
+    ]);
     if (secs > 0) resolvedDurationSec = secs;
+    if (audioCover) coverDataUrl = audioCover;
   }
 
   const savedBook: LibraryBook = {

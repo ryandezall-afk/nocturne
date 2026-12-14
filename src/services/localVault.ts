@@ -1,4 +1,9 @@
 import type { FileFormat, LibraryBook } from '../types/nocturne';
+import {
+  extractAudioCoverDataUrl,
+  inspectCbzBlob,
+  parseEpubBlob,
+} from './archiveParser';
 
 const DB_NAME = 'nocturne_vault_v1';
 const DB_VERSION = 1;
@@ -288,4 +293,77 @@ export async function clearAllVaultData(): Promise<void> {
   } catch {
     // ignore
   }
+}
+
+/**
+ * Re-extract missing native covers (and EPUB metadata) for any already-stored local files in IndexedDB.
+ */
+export async function backfillVaultCovers(): Promise<number> {
+  let updatedCount = 0;
+  try {
+    const db = await openVaultDb();
+    const tx = db.transaction([STORE_BOOKS, STORE_BLOBS, STORE_COVERS], 'readonly');
+    const [books, blobs, covers] = await Promise.all([
+      reqPromise<LibraryBook[]>(tx.objectStore(STORE_BOOKS).getAll()),
+      reqPromise<VaultBlobRecord[]>(tx.objectStore(STORE_BLOBS).getAll()),
+      reqPromise<VaultCoverRecord[]>(tx.objectStore(STORE_COVERS).getAll()),
+    ]);
+
+    const coverSet = new Set((covers || []).map((c) => c.id));
+    const bookMap = new Map((books || []).map((b) => [b.id, b]));
+
+    for (const blobRec of blobs || []) {
+      const book = bookMap.get(blobRec.id);
+      const hasCover = coverSet.has(blobRec.id) || Boolean(book?.coverImageUrl);
+      if (hasCover) continue;
+
+      let coverDataUrl: string | undefined;
+      let parsedTitle: string | undefined;
+      let parsedAuthor: string | undefined;
+
+      if (blobRec.format === 'EPUB') {
+        const parsed = await parseEpubBlob(blobRec.blob, book?.title, { metadataOnly: true }).catch(
+          () => null
+        );
+        if (parsed) {
+          coverDataUrl = parsed.coverDataUrl;
+          if (parsed.title && parsed.title !== 'Untitled EPUB') parsedTitle = parsed.title;
+          if (parsed.author && parsed.author !== 'Unknown Author') parsedAuthor = parsed.author;
+        }
+      } else if (blobRec.format === 'CBZ') {
+        const inspected = await inspectCbzBlob(blobRec.blob).catch(() => null);
+        if (inspected?.coverDataUrl) {
+          coverDataUrl = inspected.coverDataUrl;
+        }
+      } else if (blobRec.format === 'MP3' || blobRec.format === 'M4B') {
+        coverDataUrl = await extractAudioCoverDataUrl(blobRec.blob).catch(() => undefined);
+      }
+
+      if (coverDataUrl || parsedTitle || parsedAuthor) {
+        const writeStores = [STORE_COVERS, ...(book ? [STORE_BOOKS] : [])];
+        const wtx = db.transaction(writeStores, 'readwrite');
+        if (coverDataUrl) {
+          wtx.objectStore(STORE_COVERS).put({
+            id: blobRec.id,
+            dataUrl: coverDataUrl,
+            sizeBytes: coverDataUrl.length,
+            updatedAt: Date.now(),
+          });
+        }
+        if (book) {
+          wtx.objectStore(STORE_BOOKS).put({
+            ...book,
+            title: parsedTitle || book.title,
+            author: parsedAuthor || book.author,
+            coverImageUrl: coverDataUrl || book.coverImageUrl,
+          });
+        }
+        await txDone(wtx);
+        updatedCount += 1;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return updatedCount;
 }

@@ -18,6 +18,7 @@ import {
 } from '../types/nocturne';
 import type { EcosystemConnectionState } from '../lib/ecosystem';
 import { formatTimecode } from './AudioScreen';
+import { FloatingAudioPlayer } from './FloatingAudioPlayer';
 
 interface NavigationShellProps {
   activeTab: TabId;
@@ -31,6 +32,12 @@ interface NavigationShellProps {
   activeAudioTrack: LibraryBook | null;
   audioPlayer: AudioPlayerState;
   onToggleAudioPlay: () => void;
+  onAudioSeek: (bookId: string, seconds: number) => void;
+  onAudioSkip: (deltaSeconds: number) => void;
+  onAudioChangeRate: (rate: number) => void;
+  onAudioSetSleepTimer: (minutes: number | null) => void;
+  onAudioSelectChapter: (bookId: string, chapterNum: number) => void;
+  onTogglePinOffline: (bookId: string) => void;
   children: React.ReactNode;
 }
 
@@ -90,6 +97,12 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
   activeAudioTrack,
   audioPlayer,
   onToggleAudioPlay,
+  onAudioSeek,
+  onAudioSkip,
+  onAudioChangeRate,
+  onAudioSetSleepTimer,
+  onAudioSelectChapter,
+  onTogglePinOffline,
   children,
 }) => {
   const isConnected = connectionMode === 'connected' && !!session;
@@ -134,8 +147,7 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
-  const showFloatingMiniPlayer =
-    activeAudioTrack && audioPlayer.isPlaying && activeTab !== 'audio';
+  const showFloatingMiniPlayer = Boolean(activeAudioTrack);
 
   const renderStatusPill = (fullWidth = false) => (
     <button
@@ -310,7 +322,7 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
       <div className="flex-1 min-w-0 flex flex-col">
         {/* MOBILE TOP APP BAR (< 768px): Canvas-matched & auto-hides on scroll down / reappears on scroll up */}
         <header
-          className={`md:hidden sticky top-0 z-30 pt-safe transition-[transform,opacity,background-color,border-color] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
+          className={`md:hidden sticky top-0 z-30 pt-safe-header transition-[transform,opacity,background-color,border-color] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
             headerVisible
               ? 'translate-y-0 opacity-100'
               : '-translate-y-full opacity-0 pointer-events-none'
@@ -337,40 +349,29 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
         </header>
 
         {/* Scrollable Screen Container */}
-        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-3 sm:pt-6 main-safe-bottom">
+        <main
+          className={`flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-2 sm:pt-5 ${
+            showFloatingMiniPlayer ? 'main-safe-bottom-player' : 'main-safe-bottom'
+          }`}
+        >
           {children}
         </main>
       </div>
 
-      {/* MOBILE FLOATING MINI AUDIO PLAYER */}
+      {/* GLOBAL FLOATING MINI-PLAYER & EXPANDABLE MODAL (ALL 5 TABS) */}
       {showFloatingMiniPlayer && activeAudioTrack && (
-        <div className="md:hidden fixed mini-player-safe left-3 right-3 z-30">
-          <div className="glass-panel-elevated rounded-2xl px-3.5 py-2 border border-emerald-500/45 flex items-center justify-between gap-3 shadow-xl">
-            <button
-              type="button"
-              onClick={() => onSelectTab('audio')}
-              className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
-            >
-              <Headphones className="w-4 h-4 text-[#00E676] shrink-0" />
-              <div className="min-w-0">
-                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                  {activeAudioTrack.title}
-                </p>
-                <p className="text-[10px] font-mono-tech text-emerald-600 dark:text-[#00E676]">
-                  Playing · {formatTimecode(activeAudioTrack.currentSeconds ?? 0)}
-                </p>
-              </div>
-            </button>
-            <button
-              type="button"
-              onClick={onToggleAudioPlay}
-              aria-label="Pause audiobook"
-              className="w-9 h-9 rounded-full grad-emerald text-slate-950 flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <Pause className="w-4 h-4 fill-slate-950" />
-            </button>
-          </div>
-        </div>
+        <FloatingAudioPlayer
+          track={activeAudioTrack}
+          player={audioPlayer}
+          connectionMode={connectionMode}
+          onTogglePlay={onToggleAudioPlay}
+          onSeek={onAudioSeek}
+          onSkip={onAudioSkip}
+          onChangeRate={onAudioChangeRate}
+          onSetSleepTimer={onAudioSetSleepTimer}
+          onSelectChapter={onAudioSelectChapter}
+          onTogglePinOffline={onTogglePinOffline}
+        />
       )}
 
       {/* MOBILE FLOATING 5-TAB TRANSLUCENT GLASS BOTTOM BAR (< 768px) */}

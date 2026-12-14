@@ -19,11 +19,12 @@ export async function nativeFetch(
 ): Promise<Response> {
   if (isTauriNative()) {
     return tauriFetch(input, {
-      connectTimeout: 12000,
+      connectTimeout: 15000,
+      redirect: 'follow',
       ...init,
     });
   }
-  return window.fetch(input, init);
+  return window.fetch(input, { redirect: 'follow', ...init });
 }
 
 /**

@@ -1007,15 +1007,28 @@ export async function searchMangaDex(
 export async function searchInternetArchive(
   query: string,
   page = 1,
-  sourceName = 'Internet Archive (Books & Audio)'
+  sourceName = 'Internet Archive (Books & Audio)',
+  mediaScope: 'books' | 'audiobooks' | 'both' = 'both'
 ): Promise<SourceSearchOutcome> {
   const started = performance.now();
   const trimmed = query.trim();
   const limit = 15;
   const safeQ = trimmed.replace(/[":()]/g, ' ').trim();
+
+  const textClause = `(mediatype:texts AND format:(EPUB OR PDF))`;
+  const audioClause = `(mediatype:audio AND (collection:librivoxaudio OR subject:audiobooks OR subject:"audio book" OR subject:"spoken word") AND format:("VBR MP3" OR MP3 OR "64Kbps MP3" OR M4B))`;
+  const scopeClause =
+    mediaScope === 'books'
+      ? textClause
+      : mediaScope === 'audiobooks'
+      ? audioClause
+      : `(${textClause} OR ${audioClause})`;
+
   const iaQuery = safeQ
-    ? `(title:(${safeQ}) OR creator:(${safeQ})) AND (mediatype:texts OR mediatype:audio) AND format:(EPUB OR "VBR MP3" OR PDF)`
-    : `(mediatype:texts OR mediatype:audio) AND (collection:gutenberg OR collection:librivoxaudio) AND format:(EPUB OR "VBR MP3")`;
+    ? `(title:(${safeQ}) OR creator:(${safeQ})) AND ${scopeClause}`
+    : mediaScope === 'audiobooks'
+    ? audioClause
+    : `(mediatype:texts AND collection:gutenberg AND format:(EPUB OR PDF)) OR ${audioClause}`;
 
   const url =
     `https://archive.org/advancedsearch.php?q=${encodeURIComponent(iaQuery)}` +
@@ -1395,13 +1408,80 @@ export function getDirectSourceProbeUrl(source: SearchSource): string {
  * Interleaves items across sources round-robin and deduplicates identical (title, author, kind)
  * entries by merging their releases into a single Discover card with multi-source releases.
  */
-export function mergeAndInterleaveDiscoverItems(buckets: DiscoverItem[][]): DiscoverItem[] {
+const JUNK_TITLE_RE =
+  /\b(summary of|study guide|cliff\s*notes|sparknotes|book\s*summary|analysis of|workbook|companion guide|fan\s*edit|abridged|bootleg|live at|concert)\b/i;
+
+function scoreDiscoverRelevance(item: DiscoverItem, query: string): number {
+  const normQ = query
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const normTitle = item.title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const normAuthor = item.author
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+  let score = 0;
+
+  if (normQ) {
+    if (normTitle === normQ) {
+      score += 500;
+    } else if (normTitle.startsWith(normQ)) {
+      score += 280;
+    } else if (normTitle.includes(normQ)) {
+      score += 180;
+    } else {
+      const qWords = normQ.split(' ').filter((w) => w.length > 1);
+      const titleWords = new Set(normTitle.split(' '));
+      const matched = qWords.filter((w) => titleWords.has(w)).length;
+      if (qWords.length > 0) {
+        score += Math.round((matched / qWords.length) * 140);
+      }
+    }
+
+    if (normAuthor.includes(normQ)) {
+      score += 120;
+    }
+
+    if (JUNK_TITLE_RE.test(item.title) && !JUNK_TITLE_RE.test(query)) {
+      score -= 240;
+    }
+  }
+
+  // Official / canonical signals
+  if (item.coverImageUrl) score += 45;
+  if (item.author && item.author !== 'Unknown Author') score += 30;
+  if (item.year > 0) score += 10;
+  score += Math.min(120, item.releases.length * 35);
+
+  // Preferred playable/readable format boost
+  const fmt = item.format;
+  if (fmt === 'EPUB' || fmt === 'CBZ' || fmt === 'M4B') score += 40;
+  else if (fmt === 'MP3') score += 25;
+  else if (fmt === 'PDF') score += 15;
+
+  return score;
+}
+
+const SUPPORTED_FORMATS = new Set<FileFormat>(['EPUB', 'PDF', 'CBZ', 'CBR', 'MP3', 'M4B']);
+
+export function mergeAndInterleaveDiscoverItems(
+  buckets: DiscoverItem[][],
+  query = ''
+): DiscoverItem[] {
   const interleaved: DiscoverItem[] = [];
   const maxLen = buckets.reduce((acc, b) => Math.max(acc, b.length), 0);
   for (let i = 0; i < maxLen; i += 1) {
     for (const bucket of buckets) {
       if (i < bucket.length) {
-        interleaved.push(bucket[i]);
+        const item = bucket[i];
+        if (SUPPORTED_FORMATS.has(item.format)) {
+          interleaved.push(item);
+        }
       }
     }
   }
@@ -1448,6 +1528,12 @@ export function mergeAndInterleaveDiscoverItems(buckets: DiscoverItem[][]): Disc
         existing.year = item.year;
       }
     }
+  }
+
+  if (query.trim().length > 0) {
+    ordered.sort(
+      (a, b) => scoreDiscoverRelevance(b, query) - scoreDiscoverRelevance(a, query)
+    );
   }
 
   return ordered;

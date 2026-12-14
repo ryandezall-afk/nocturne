@@ -196,7 +196,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   };
 
   return (
-    <div className="space-y-5 pb-8">
+    <div className="space-y-6 pb-8">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
@@ -204,7 +204,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             App Settings
           </h1>
           <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
-            v1.0.2 · Standalone-First · Power of Simple Companion
+            v1.0.3 · Standalone-First · Power of Simple Companion
           </p>
         </div>
 
@@ -258,14 +258,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </span>
       </section>
 
-      {/* Segmented Tabs: General | Sources & Indexers | Storage & Sync | Power of Simple */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-2xl glass-panel">
+      {/* Scrollable Pill Bar: General | Sources | Storage | Server */}
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
         {(
           [
             { id: 'general', label: 'General' },
-            { id: 'sources', label: 'Sources & Indexers' },
-            { id: 'storage', label: 'Storage & Sync' },
-            { id: 'power-of-simple', label: 'Power of Simple' },
+            { id: 'sources', label: 'Sources' },
+            { id: 'storage', label: 'Storage' },
+            { id: 'power-of-simple', label: 'Server' },
           ] as const
         ).map((tab) => {
           const active = activeTab === tab.id;
@@ -274,10 +274,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`min-h-[44px] px-2 sm:px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap truncate ${
+              className={`min-h-[40px] px-4 py-2 rounded-full text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 border ${
                 active
-                  ? 'bg-cyan-500/18 dark:bg-[#1E264D] text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/60 dark:border-[#00F2FE]/60'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-transparent'
+                  ? 'bg-cyan-500/18 dark:bg-[#1E264D] text-cyan-700 dark:text-[#00F2FE] border-cyan-500/60 dark:border-[#00F2FE]/60 shadow-[0_0_16px_rgba(0,242,254,0.16)]'
+                  : 'glass-panel text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border-transparent'
               }`}
             >
               {tab.label}

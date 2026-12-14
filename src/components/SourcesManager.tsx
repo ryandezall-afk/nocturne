@@ -9,6 +9,7 @@ import {
   Loader2,
   Lock,
   Plus,
+  Search,
   Server,
   Shield,
   SlidersHorizontal,
@@ -47,8 +48,17 @@ type ModalMode = 'torznab' | 'direct' | 'opds' | 'presets';
 
 const MEDIA_TYPE_OPTIONS: { id: SourceMediaType; label: string }[] = [
   { id: 'books', label: 'Books' },
-  { id: 'audiobooks', label: 'Audiobooks' },
+  { id: 'light-novels', label: 'Light Novels' },
   { id: 'manga', label: 'Manga' },
+  { id: 'audiobooks', label: 'Audiobooks' },
+];
+
+const CATALOG_CATEGORIES: { id: 'all' | SourceMediaType; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'books', label: 'Books' },
+  { id: 'light-novels', label: 'Light Novels' },
+  { id: 'manga', label: 'Manga' },
+  { id: 'audiobooks', label: 'Audiobooks' },
 ];
 
 export const SourcesManager: React.FC<SourcesManagerProps> = ({
@@ -82,6 +92,8 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [addingPresetId, setAddingPresetId] = useState<string | null>(null);
+  const [catalogCategory, setCatalogCategory] = useState<'all' | SourceMediaType>('all');
+  const [catalogSearch, setCatalogSearch] = useState('');
 
   const directSources = useMemo(
     () =>
@@ -103,6 +115,29 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
     () => presets.filter((p) => p.tier === 'direct'),
     [presets]
   );
+
+  // Browse Catalog only shows un-added standalone presets (never duplicating Active Sources)
+  const unaddedCatalogPresets = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    return standalonePresets.filter((preset) => {
+      if (preset.isCustomTemplate) return false;
+      const alreadyAdded = sources.some(
+        (s) =>
+          (preset.sourceId && s.id === preset.sourceId) ||
+          s.name.toLowerCase() === preset.name.toLowerCase()
+      );
+      if (alreadyAdded) return false;
+      if (catalogCategory !== 'all' && !preset.mediaTypes.includes(catalogCategory)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        preset.name.toLowerCase().includes(q) ||
+        preset.subtitle.toLowerCase().includes(q) ||
+        preset.protocol.toLowerCase().includes(q)
+      );
+    });
+  }, [standalonePresets, sources, catalogCategory, catalogSearch]);
 
   const openAddModal = (defaultTab?: ModalMode) => {
     setEditingSource(null);
@@ -580,157 +615,48 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
         </div>
       </section>
 
-      {/* 1-TAP STANDALONE QUICK PRESETS CATALOG (NO SERVER OR API KEY REQUIRED) */}
-      <section className="glass-panel-elevated rounded-2xl p-4 sm:p-5 space-y-3.5 border border-emerald-500/35">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-[#00E676] flex items-center justify-center shrink-0">
-              <Sparkles className="w-4 h-4" />
-            </span>
-            <div>
-              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
-                Quick Presets · 1-Tap Standalone Sources
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Works immediately with zero Home Server or API keys — tap to enable, test, and add to Smart Search
-              </p>
-            </div>
-          </div>
-          <span className="text-[11px] font-mono-tech font-semibold text-emerald-600 dark:text-[#00E676] whitespace-nowrap">
-            {directSources.filter((s) => s.enabled).length} active on-device
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-          {standalonePresets.map((preset) => {
-            const installedSrc = findInstalledPresetSource(preset);
-            const active = isPresetActive(preset);
-            const isBusy = addingPresetId === preset.id || installedSrc?.status === 'testing';
-            const isCustomBtn = Boolean(preset.isCustomTemplate);
-
-            return (
-              <div
-                key={preset.id}
-                className={`p-3.5 rounded-xl border flex flex-col justify-between gap-3 transition-colors ${
-                  active
-                    ? 'bg-emerald-500/[0.08] dark:bg-[#0F2428]/85 border-emerald-500/50 dark:border-[#00E676]/45'
-                    : 'bg-white/65 dark:bg-[#0E1328]/85 border-slate-200 dark:border-[#242B4F]'
-                }`}
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <Globe
-                        className={`w-3.5 h-3.5 shrink-0 ${
-                          active
-                            ? 'text-emerald-600 dark:text-[#00E676]'
-                            : 'text-cyan-600 dark:text-[#00F2FE]'
-                        }`}
-                      />
-                      <p className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-white truncate">
-                        {preset.name}
-                      </p>
-                    </div>
-                    {preset.badge && (
-                      <span className="text-[10px] font-mono-tech px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-[#1B2246] text-slate-600 dark:text-slate-300 shrink-0">
-                        {preset.badge}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug line-clamp-2">
-                    {preset.subtitle}
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-[#22263F]">
-                  <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400 truncate">
-                    {preset.mediaTypes
-                      .map((m) => m.charAt(0).toUpperCase() + m.slice(1))
-                      .join(' · ')}{' '}
-                    / {preset.protocol}
-                    {installedSrc && installedSrc.latencyMs > 0 ? ` · ${installedSrc.latencyMs}ms` : ''}
-                  </span>
-
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => handlePresetClick(preset)}
-                    className={`min-h-[34px] px-3 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1 cursor-pointer transition-all ${
-                      isCustomBtn
-                        ? 'border border-cyan-500/55 bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/22'
-                        : active
-                        ? 'border border-emerald-500/55 bg-emerald-500/15 text-emerald-700 dark:text-[#00E676] hover:bg-emerald-500/25'
-                        : 'grad-cyan text-slate-950 shadow-[0_4px_14px_rgba(0,242,254,0.2)]'
-                    }`}
-                  >
-                    {isBusy ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Testing...</span>
-                      </>
-                    ) : isCustomBtn ? (
-                      <>
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Configure</span>
-                      </>
-                    ) : active ? (
-                      <>
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Enabled</span>
-                      </>
-                    ) : (
-                      <>
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Enable / Add</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* TWO CLEAN SECTIONS: ON-DEVICE DIRECT SITES + SERVER TORRENT & USENET INDEXERS */}
+      {/* ACTIVE SOURCES: ON-DEVICE DIRECT SITES + SERVER TORRENT & USENET INDEXERS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-        {/* SECTION 1: ON-DEVICE DIRECT SITES */}
+        {/* SECTION 1: ACTIVE ON-DEVICE DIRECT SITES */}
         <section className="glass-panel rounded-2xl p-4 sm:p-5 space-y-3.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Smartphone className="w-4 h-4 text-cyan-600 dark:text-[#00F2FE]" />
               <div>
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  On-Device Direct Sites
+                  Active Sources · On-Device
                 </h3>
                 <p className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-400">
-                  Always available · {directSources.filter((s) => s.enabled).length}/
+                  1-tap toggle · {directSources.filter((s) => s.enabled).length}/
                   {directSources.length} enabled
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => openAddModal('direct')}
-              className="min-h-[34px] px-2.5 rounded-lg border border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Site</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => openAddModal('opds')}
+                className="min-h-[34px] px-2.5 rounded-lg border border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Custom OPDS</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openAddModal('direct')}
+                className="min-h-[34px] px-2.5 rounded-lg border border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Direct Site</span>
+              </button>
+            </div>
           </div>
 
           {directSources.length === 0 ? (
             <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-[#2D3359] text-center space-y-2">
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                No direct sites configured yet.
+                No active direct sources yet. Enable any source from Browse Catalog below.
               </p>
-              <button
-                type="button"
-                onClick={() => openAddModal('presets')}
-                className="min-h-[36px] px-3 rounded-lg grad-cyan text-slate-950 text-xs font-bold cursor-pointer"
-              >
-                Browse Quick Presets
-              </button>
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -816,6 +742,140 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
           )}
         </section>
       </div>
+
+      {/* BROWSE CATALOG: 50+ CURATED 1-TAP STANDALONE SOURCES (NEVER DUPLICATES ACTIVE SOURCES) */}
+      <section className="glass-panel-elevated rounded-2xl p-4 sm:p-5 space-y-4 border border-emerald-500/35">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-[#00E676] flex items-center justify-center shrink-0">
+              <Sparkles className="w-4 h-4" />
+            </span>
+            <div>
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                Browse Catalog · 1-Tap Standalone Sources
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Tap to enable &amp; add directly to Active Sources — zero server or API keys required
+              </p>
+            </div>
+          </div>
+          <span className="text-[11px] font-mono-tech font-semibold text-emerald-600 dark:text-[#00E676] whitespace-nowrap">
+            {unaddedCatalogPresets.length} available
+          </span>
+        </div>
+
+        {/* Category Pills + Search Filter */}
+        <div className="flex flex-col sm:flex-row gap-2.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            {CATALOG_CATEGORIES.map((cat) => {
+              const active = catalogCategory === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setCatalogCategory(cat.id)}
+                  className={`min-h-[36px] px-3 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                    active
+                      ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-700 dark:text-[#00E676]'
+                      : 'bg-white/50 dark:bg-[#0D1124] border-slate-200 dark:border-[#242B4F] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative flex-1 sm:max-w-xs sm:ml-auto">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={catalogSearch}
+              onChange={(e) => setCatalogSearch(e.target.value)}
+              placeholder="Filter catalog..."
+              aria-label="Filter source catalog"
+              className="w-full min-h-[36px] pl-8 pr-8 rounded-xl bg-white/70 dark:bg-[#0D1124] border border-slate-200 dark:border-[#242B4F] text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00F2FE]"
+            />
+            {catalogSearch && (
+              <button
+                type="button"
+                onClick={() => setCatalogSearch('')}
+                aria-label="Clear catalog filter"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {unaddedCatalogPresets.length === 0 ? (
+          <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-[#2D3359] text-center text-xs text-slate-500 dark:text-slate-400">
+            {catalogSearch
+              ? `No catalog sources match "${catalogSearch}".`
+              : 'All sources in this category are already in Active Sources above!'}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {unaddedCatalogPresets.map((preset) => {
+              const isBusy = addingPresetId === preset.id;
+              return (
+                <div
+                  key={preset.id}
+                  className="p-3.5 rounded-xl border bg-white/65 dark:bg-[#0E1328]/85 border-slate-200 dark:border-[#242B4F] flex flex-col justify-between gap-3 transition-colors hover:border-cyan-500/45"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Globe className="w-3.5 h-3.5 shrink-0 text-cyan-600 dark:text-[#00F2FE]" />
+                        <p className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-white truncate">
+                          {preset.name}
+                        </p>
+                      </div>
+                      {preset.badge && (
+                        <span className="text-[10px] font-mono-tech px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-[#1B2246] text-slate-600 dark:text-slate-300 shrink-0">
+                          {preset.badge}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug line-clamp-2">
+                      {preset.subtitle}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-[#22263F]">
+                    <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400 truncate">
+                      {preset.mediaTypes
+                        .map((m) => m.replace('-', ' '))
+                        .join(' · ')}{' '}
+                      / {preset.protocol}
+                    </span>
+
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handlePresetClick(preset)}
+                      className="min-h-[34px] px-3 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1 cursor-pointer transition-all grad-cyan text-slate-950 shadow-[0_4px_14px_rgba(0,242,254,0.2)] disabled:opacity-60"
+                    >
+                      {isBusy ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Adding...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Enable / Add</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* "+ ADD SOURCE / INDEXER" (AND EDIT) MODAL */}
       {modalOpen && (

@@ -8,7 +8,7 @@ export type FileFormat = 'EPUB' | 'PDF' | 'M4B' | 'MP3' | 'CBZ' | 'CBR';
 
 export type SourceTier = 'direct' | 'server';
 
-export type SourceMediaType = 'books' | 'audiobooks' | 'manga';
+export type SourceMediaType = 'books' | 'light-novels' | 'manga' | 'audiobooks';
 
 export type BookLocation = 'local' | 'server' | 'both';
 
@@ -143,6 +143,8 @@ export interface BookChapter {
   id: string;
   title: string;
   paragraphs: string[];
+  html?: string;
+  isImageHeavy?: boolean;
 }
 
 export interface HighlightItem {

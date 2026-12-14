@@ -40,6 +40,8 @@ interface FlatPage {
   chapterIndex: number;
   chapterTitle: string;
   paragraphs: { paragraphIndex: number; text: string }[];
+  html?: string;
+  isImageHeavy?: boolean;
   isChapterStart: boolean;
 }
 
@@ -99,15 +101,28 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
   onToggleBookmark,
 }) => {
   const [loadedChapters, setLoadedChapters] = useState(book.chapters ?? []);
+  const [resolvedAuthor, setResolvedAuthor] = useState(book.author);
+  const [isImageHeavyBook, setIsImageHeavyBook] = useState(false);
   const [loadingEpub, setLoadingEpub] = useState(false);
   const [epubError, setEpubError] = useState<string | null>(null);
+  const blobUrlsRef = useRef<string[]>([]);
 
   useEffect(() => {
     let cancelled = false;
-    if (book.chapters && book.chapters.length > 0) {
+    const revokePreviousBlobs = () => {
+      blobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      blobUrlsRef.current = [];
+    };
+
+    const hasRichHtml = Boolean(book.chapters?.some((c) => Boolean(c.html)));
+    if (book.chapters && book.chapters.length > 0 && hasRichHtml) {
       setLoadedChapters(book.chapters);
+      setResolvedAuthor(book.author);
+      setIsImageHeavyBook(book.chapters.some((c) => Boolean(c.isImageHeavy)));
       setEpubError(null);
-      return;
+      return () => {
+        revokePreviousBlobs();
+      };
     }
 
     setLoadingEpub(true);
@@ -117,17 +132,33 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
         const blob = await getVaultBlob(book.id);
         if (!blob) {
           if (!cancelled) {
-            setEpubError('No local EPUB file cached for this title. Download or import an .epub file to read.');
+            if (book.chapters && book.chapters.length > 0) {
+              setLoadedChapters(book.chapters);
+            } else {
+              setEpubError('No local EPUB file cached for this title. Download or import an .epub file to read.');
+            }
           }
           return;
         }
         const parsed = await parseEpubBlob(blob, book.title);
         if (!cancelled) {
+          revokePreviousBlobs();
+          blobUrlsRef.current = parsed.blobUrls;
           setLoadedChapters(parsed.chapters);
+          setIsImageHeavyBook(parsed.isImageHeavy);
+          if (parsed.author && parsed.author !== 'Unknown Author') {
+            setResolvedAuthor(parsed.author);
+          }
+        } else {
+          parsed.blobUrls.forEach((u) => URL.revokeObjectURL(u));
         }
       } catch (err) {
         if (!cancelled) {
-          setEpubError(err instanceof Error ? err.message : 'Unable to parse EPUB archive.');
+          if (book.chapters && book.chapters.length > 0) {
+            setLoadedChapters(book.chapters);
+          } else {
+            setEpubError(err instanceof Error ? err.message : 'Unable to parse EPUB archive.');
+          }
         }
       } finally {
         if (!cancelled) setLoadingEpub(false);
@@ -136,8 +167,9 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
 
     return () => {
       cancelled = true;
+      revokePreviousBlobs();
     };
-  }, [book.id, book.title, book.chapters]);
+  }, [book.id, book.title, book.author, book.chapters]);
 
   const chapters = useMemo(
     () =>
@@ -180,21 +212,34 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
   const [highlightColor, setHighlightColor] = useState<HighlightItem['color']>('cyan');
   const [dictWord, setDictWord] = useState<string | null>(null);
 
-  // Build paginated pages (2 paragraphs per page for comfortable mobile/tablet pagination)
+  // Build paginated pages: render rich XHTML chapters directly when html is available
+  // (including full-width manga/illustrated EPUB pages), or paragraph-paginate plain text.
   const pages = useMemo<FlatPage[]>(() => {
     const out: FlatPage[] = [];
     const parasPerPage = fontSize >= 22 ? 2 : 3;
     chapters.forEach((ch, chIdx) => {
-      for (let i = 0; i < ch.paragraphs.length; i += parasPerPage) {
+      if (ch.html) {
         out.push({
           pageIndex: out.length,
           chapterIndex: chIdx,
           chapterTitle: ch.title,
-          isChapterStart: i === 0,
-          paragraphs: ch.paragraphs
-            .slice(i, i + parasPerPage)
-            .map((text, offset) => ({ paragraphIndex: i + offset, text })),
+          isChapterStart: true,
+          html: ch.html,
+          isImageHeavy: ch.isImageHeavy,
+          paragraphs: ch.paragraphs.map((text, offset) => ({ paragraphIndex: offset, text })),
         });
+      } else {
+        for (let i = 0; i < ch.paragraphs.length; i += parasPerPage) {
+          out.push({
+            pageIndex: out.length,
+            chapterIndex: chIdx,
+            chapterTitle: ch.title,
+            isChapterStart: i === 0,
+            paragraphs: ch.paragraphs
+              .slice(i, i + parasPerPage)
+              .map((text, offset) => ({ paragraphIndex: i + offset, text })),
+          });
+        }
       }
     });
     return out;
@@ -304,12 +349,13 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
       ? 'font-mono-tech'
       : '';
 
-  const marginClass =
-    margins === 'compact'
-      ? 'max-w-3xl px-4 sm:px-6'
-      : margins === 'wide'
-      ? 'max-w-xl px-7 sm:px-14'
-      : 'max-w-2xl px-5 sm:px-10';
+  const marginClass = isImageHeavyBook || activePage?.isImageHeavy
+    ? 'max-w-3xl px-0 sm:px-4'
+    : margins === 'compact'
+    ? 'max-w-3xl px-4 sm:px-6'
+    : margins === 'wide'
+    ? 'max-w-xl px-7 sm:px-14'
+    : 'max-w-2xl px-5 sm:px-10';
 
   const handleSaveHighlight = () => {
     if (!selectedParagraph) return;
@@ -499,10 +545,10 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
         <div className={`mx-auto py-8 sm:py-12 ${marginClass} ${fontClass}`}>
           {layoutMode === 'paginated' ? (
             <div className="space-y-5 min-h-[60dvh]">
-              {activePage.isChapterStart && (
+              {activePage.isChapterStart && !activePage.isImageHeavy && (
                 <div className="pb-3 border-b border-current/15">
                   <p className={`text-xs font-mono-tech ${themeCfg.muted}`}>
-                    {book.author}
+                    {resolvedAuthor}
                   </p>
                   <h2 className="text-xl sm:text-2xl font-bold mt-1">
                     {activePage.chapterTitle}
@@ -510,25 +556,52 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                 </div>
               )}
 
-              <div className="space-y-4">
-                {activePage.paragraphs.map((p) =>
-                  renderParagraph(activePage.chapterIndex, p.paragraphIndex, p.text)
-                )}
-              </div>
-
-              <p className={`text-[11px] font-mono-tech pt-4 opacity-55 ${themeCfg.muted}`}>
-                Tip: Tap any paragraph to highlight, attach a note, or open the offline dictionary.
-              </p>
+              {activePage.html ? (
+                <div
+                  className={`nocturne-epub-html ${activePage.isImageHeavy ? 'is-image-heavy' : ''}`}
+                  style={
+                    activePage.isImageHeavy
+                      ? undefined
+                      : { fontSize: `${fontSize}px`, lineHeight }
+                  }
+                  dangerouslySetInnerHTML={{ __html: activePage.html }}
+                />
+              ) : (
+                <>
+                  <div className="space-y-4">
+                    {activePage.paragraphs.map((p) =>
+                      renderParagraph(activePage.chapterIndex, p.paragraphIndex, p.text)
+                    )}
+                  </div>
+                  <p className={`text-[11px] font-mono-tech pt-4 opacity-55 ${themeCfg.muted}`}>
+                    Tip: Tap any paragraph to highlight, attach a note, or open the offline dictionary.
+                  </p>
+                </>
+              )}
             </div>
           ) : (
             /* Vertical Scroll Mode */
             <div className="space-y-10 pb-16">
               {chapters.map((ch, chIdx) => (
                 <section key={ch.id} className="space-y-4">
-                  <h2 className="text-xl sm:text-2xl font-bold pb-2 border-b border-current/15">
-                    {ch.title}
-                  </h2>
-                  {ch.paragraphs.map((text, pIdx) => renderParagraph(chIdx, pIdx, text))}
+                  {!ch.isImageHeavy && (
+                    <h2 className="text-xl sm:text-2xl font-bold pb-2 border-b border-current/15">
+                      {ch.title}
+                    </h2>
+                  )}
+                  {ch.html ? (
+                    <div
+                      className={`nocturne-epub-html ${ch.isImageHeavy ? 'is-image-heavy' : ''}`}
+                      style={
+                        ch.isImageHeavy
+                          ? undefined
+                          : { fontSize: `${fontSize}px`, lineHeight }
+                      }
+                      dangerouslySetInnerHTML={{ __html: ch.html }}
+                    />
+                  ) : (
+                    ch.paragraphs.map((text, pIdx) => renderParagraph(chIdx, pIdx, text))
+                  )}
                 </section>
               ))}
             </div>

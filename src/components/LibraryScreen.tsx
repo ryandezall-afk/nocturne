@@ -86,10 +86,15 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [pickedFileName, setPickedFileName] = useState<string | null>(null);
   const [pickedFile, setPickedFile] = useState<File | undefined>(undefined);
 
-  // Books visible in current connection mode
+  // Books visible in current connection mode — strictly readable formats only (never audiobooks)
   const modeVisibleBooks = useMemo(() => {
-    if (isConnected) return books;
-    return books.filter((b) => b.cachedLocally || b.location === 'local' || b.location === 'both');
+    const readableOnly = books.filter(
+      (b) => b.kind !== 'audiobook' && b.format !== 'M4B' && b.format !== 'MP3'
+    );
+    if (isConnected) return readableOnly;
+    return readableOnly.filter(
+      (b) => b.cachedLocally || b.location === 'local' || b.location === 'both'
+    );
   }, [books, isConnected]);
 
   const filteredBooks = useMemo(() => {
@@ -143,7 +148,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     setPickedFile(file);
     setPickedFileName(file.name);
     const ext = file.name.split('.').pop()?.toUpperCase();
-    if (ext === 'EPUB' || ext === 'PDF' || ext === 'CBZ' || ext === 'CBR' || ext === 'M4B' || ext === 'MP3') {
+    if (ext === 'EPUB' || ext === 'PDF' || ext === 'CBZ' || ext === 'CBR') {
       setNewFormat(ext);
     }
     const cleanName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ');
@@ -223,6 +228,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               theme={book.coverTheme}
               title={book.title}
               author={book.author}
+              imageUrl={book.coverImageUrl}
               className="w-full h-full rounded-xl border border-cyan-400/40 shadow-[0_10px_28px_rgba(0,0,0,0.45)]"
             />
             <div className="absolute top-1.5 right-1.5">{renderLocationBadge(book)}</div>
@@ -715,6 +721,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                           theme={book.coverTheme}
                           title={book.title}
                           author={book.author}
+                          imageUrl={book.coverImageUrl}
                           className="w-full h-full group-hover:scale-[1.03] transition-transform duration-200"
                         />
                         {/* Subtle Local vs Server cover badge */}
@@ -839,7 +846,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".epub,.pdf,.cbz,.cbr,.m4b,.mp3"
+                accept=".epub,.pdf,.cbz,.cbr"
                 onChange={handleFileChange}
                 className="hidden"
               />
@@ -850,7 +857,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               >
                 <FileUp className="w-5 h-5 text-cyan-600 dark:text-[#00F2FE]" />
                 <span className="text-xs font-semibold text-slate-800 dark:text-white">
-                  {pickedFileName ?? 'Choose EPUB, PDF, CBZ, CBR, or M4B from Device'}
+                  {pickedFileName ?? 'Choose EPUB, PDF, CBZ, or CBR from Device'}
                 </span>
                 <span className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-400">
                   Stored locally in your standalone Nocturne vault
@@ -901,8 +908,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     <option value="PDF">PDF (Document)</option>
                     <option value="CBZ">CBZ (Manga)</option>
                     <option value="CBR">CBR (Comic)</option>
-                    <option value="M4B">M4B (Audiobook)</option>
-                    <option value="MP3">MP3 (Audiobook)</option>
                   </select>
                 </div>
                 <div>
