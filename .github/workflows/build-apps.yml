@@ -284,24 +284,57 @@ jobs:
           merge-multiple: true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: Nocturne ${{ github.ref_name }}
-          generate_release_notes: true
-          body: |
-            ## Nocturne Native App ${{ github.ref_name }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
 
-            ### Windows PC
-            - Download **`Nocturne_*_x64-setup.exe`** below and double-click to install.
+          mapfile -t FILES < <(find release-artifacts -type f | sort -u)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "Error: No release artifacts found under release-artifacts/"
+            exit 1
+          fi
+          echo "Found ${#FILES[@]} unique release artifact(s):"
+          printf '  - %s\n' "${FILES[@]}"
 
-            ### Mac (macOS)
-            - Download **`Nocturne_*_aarch64.dmg`** below and drag **Nocturne** into **Applications**.
+          cat <<EOF > release-notes.md
+          ## Nocturne Native App ${TAG}
 
-            ### Linux Desktop
-            - Download **`.AppImage`** (portable) or **`.deb`** (Ubuntu / Debian) below.
+          ### Windows PC
+          - Download **\`Nocturne_*_x64-setup.exe\`** below and double-click to install.
 
-            ### Android
-            - Download **`Nocturne-android-arm64.apk`** below and tap to install.
-          files: |
-            release-artifacts/*
-            release-artifacts/**/*
+          ### Mac (macOS)
+          - Download **\`Nocturne_*_aarch64.dmg\`** below and drag **Nocturne** into **Applications**.
+
+          ### Linux Desktop
+          - Download **\`.AppImage\`** (portable) or **\`.deb\`** (Ubuntu / Debian) below.
+
+          ### Android
+          - Download **\`Nocturne-android-arm64.apk\`** below and tap to install.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; updating notes and clobbering assets..."
+            gh release edit "$TAG" --title "Nocturne $TAG" --notes-file release-notes.md
+          else
+            echo "Creating release $TAG..."
+            gh release create "$TAG" \
+              --title "Nocturne $TAG" \
+              --notes-file release-notes.md \
+              --generate-notes
+          fi
+
+          for f in "${FILES[@]}"; do
+            echo "Uploading $f..."
+            attempt=1
+            until gh release upload "$TAG" "$f" --clobber; do
+              if [ "$attempt" -ge 3 ]; then
+                echo "Failed to upload $f after $attempt attempts"
+                exit 1
+              fi
+              attempt=$((attempt + 1))
+              echo "Retrying upload for $f (attempt $attempt)..."
+              sleep 3
+            done
+          done
