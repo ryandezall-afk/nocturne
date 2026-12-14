@@ -277,6 +277,8 @@ jobs:
     needs: [build-windows, build-macos, build-linux, build-android]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
@@ -287,6 +289,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
@@ -314,12 +317,13 @@ jobs:
           - Download **\`Nocturne-android-arm64.apk\`** below and tap to install.
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $TAG already exists; updating notes and clobbering assets..."
-            gh release edit "$TAG" --title "Nocturne $TAG" --notes-file release-notes.md
+            gh release edit "$TAG" --repo "$REPO" --title "Nocturne $TAG" --notes-file release-notes.md
           else
             echo "Creating release $TAG..."
             gh release create "$TAG" \
+              --repo "$REPO" \
               --title "Nocturne $TAG" \
               --notes-file release-notes.md \
               --generate-notes
@@ -328,7 +332,7 @@ jobs:
           for f in "${FILES[@]}"; do
             echo "Uploading $f..."
             attempt=1
-            until gh release upload "$TAG" "$f" --clobber; do
+            until gh release upload "$TAG" "$f" --repo "$REPO" --clobber; do
               if [ "$attempt" -ge 3 ]; then
                 echo "Failed to upload $f after $attempt attempts"
                 exit 1
