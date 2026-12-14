@@ -123,6 +123,7 @@ export interface HighlightItem {
 
 export interface BookmarkItem {
   id: string;
+  cloudId?: string;
   bookId: string;
   chapterIndex: number;
   pageIndex: number;
@@ -179,6 +180,8 @@ export interface LibraryBook {
   lastOpenedAt: number;
   chapters?: BookChapter[];
   mangaPages?: MangaPageSpec[];
+  streamUrl?: string;
+  serviceSource?: 'local' | 'readarr' | 'audiobookshelf' | 'kavita' | 'komga';
 }
 
 export interface SeriesCollection {
@@ -213,11 +216,17 @@ export interface QueueItem {
 }
 
 export interface SyncedServiceStatus {
-  id: 'readarr' | 'audiobookshelf' | 'qbittorrent';
+  id: 'readarr' | 'audiobookshelf' | 'qbittorrent' | 'kavita' | 'komga';
   name: string;
   role: string;
   status: 'online' | 'syncing' | 'standby';
   detail: string;
+}
+
+export interface ClaimStatusResult {
+  claimed: boolean;
+  supabase_auth_enabled: boolean;
+  server_name: string;
 }
 
 export interface PowerOfSimpleSession {

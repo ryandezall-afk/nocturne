@@ -1,29 +1,45 @@
 import React, { useState } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
 import {
+  AlertTriangle,
   CheckCircle2,
+  Cloud,
+  Copy,
   Loader2,
   LogOut,
   QrCode,
+  Server,
   ShieldCheck,
   Smartphone,
-  Sparkles,
+  UserPlus,
   Wifi,
   X,
 } from 'lucide-react';
-import { ConnectionMode, PowerOfSimpleSession } from '../types/nocturne';
+import { ClaimStatusResult, ConnectionMode, PowerOfSimpleSession } from '../types/nocturne';
+import type { EcosystemConnectionState, QrSignInSessionResult } from '../lib/ecosystem';
 
 interface PowerOfSimpleModalProps {
   open: boolean;
   connectionMode: ConnectionMode;
+  ecosystemState: EcosystemConnectionState;
+  accountEmail: string | null;
   session: PowerOfSimpleSession | null;
+  unclaimedServer: { url: string; status: ClaimStatusResult } | null;
   onClose: () => void;
   onSignInCredentials: (payload: {
-    serverUrl: string;
+    serverUrl?: string;
     username: string;
     password: string;
   }) => Promise<void>;
-  onSignInQr: (token: string) => Promise<void>;
-  onDemoQuickConnect: () => Promise<void>;
+  onSignUpCredentials: (payload: {
+    serverUrl?: string;
+    username: string;
+    password: string;
+  }) => Promise<void>;
+  onSignInQr: (qrPayloadOrCode: string) => Promise<void>;
+  onCreateQrSession: () => Promise<QrSignInSessionResult>;
+  onLinkServer: (serverUrl: string) => Promise<void>;
+  onClaimServer: (serverUrl: string) => Promise<void>;
   onSwitchToStandalone: () => Promise<void>;
   onOpenSettingsTab: () => void;
 }
@@ -31,66 +47,138 @@ interface PowerOfSimpleModalProps {
 export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
   open,
   connectionMode,
+  ecosystemState,
+  accountEmail,
   session,
+  unclaimedServer,
   onClose,
   onSignInCredentials,
+  onSignUpCredentials,
   onSignInQr,
-  onDemoQuickConnect,
+  onCreateQrSession,
+  onLinkServer,
+  onClaimServer,
   onSwitchToStandalone,
   onOpenSettingsTab,
 }) => {
-  const [serverUrl, setServerUrl] = useState(
-    session?.serverUrl ?? 'https://nocturne.home.arpa:8443'
-  );
-  const [username, setUsername] = useState(session?.username ?? 'alex@home.arpa');
+  const [authTab, setAuthTab] = useState<'signin' | 'signup' | 'qr'>('signin');
+  const [serverUrl, setServerUrl] = useState(session?.serverUrl ?? '');
+  const [email, setEmail] = useState(accountEmail ?? '');
   const [password, setPassword] = useState('');
-  const [qrMode, setQrMode] = useState(false);
+  const [qrInput, setQrInput] = useState('');
+  const [generatedQr, setGeneratedQr] = useState<QrSignInSessionResult | null>(null);
+  const [copiedQr, setCopiedQr] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   if (!open) return null;
 
-  const handleFormSubmit = async (e: React.FormEvent) => {
+  const isConnected = connectionMode === 'connected' && !!session;
+  const isCloudSynced = !isConnected && ecosystemState === 'cloud_synced';
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMsg(null);
     setSubmitting(true);
     try {
-      await onSignInCredentials({ serverUrl, username, password });
+      if (authTab === 'signup') {
+        await onSignUpCredentials({
+          serverUrl: serverUrl.trim() || undefined,
+          username: email.trim(),
+          password,
+        });
+      } else {
+        await onSignInCredentials({
+          serverUrl: serverUrl.trim() || undefined,
+          username: email.trim(),
+          password,
+        });
+      }
       setPassword('');
-      setQrMode(false);
       onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleQrPair = async () => {
+  const handleQrClaim = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!qrInput.trim()) return;
+    setErrorMsg(null);
     setSubmitting(true);
     try {
-      await onSignInQr('pos_qr_pairing_8841');
-      setQrMode(false);
+      await onSignInQr(qrInput.trim());
+      setQrInput('');
+      setAuthTab('signin');
       onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to claim QR sign-in code.');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleDemoConnect = async () => {
+  const handleGenerateQr = async () => {
+    setErrorMsg(null);
     setSubmitting(true);
     try {
-      await onDemoQuickConnect();
-      setQrMode(false);
-      onClose();
+      const qr = await onCreateQrSession();
+      setGeneratedQr(qr);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to generate QR sign-in session.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLinkSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!serverUrl.trim()) return;
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      await onLinkServer(serverUrl.trim());
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to link Home Server.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleClaim = async (url: string) => {
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      await onClaimServer(url);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to claim server.');
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleDisconnect = async () => {
+    setErrorMsg(null);
     setSubmitting(true);
     try {
+      setGeneratedQr(null);
       await onSwitchToStandalone();
       onClose();
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleCopyQr = async () => {
+    if (!generatedQr) return;
+    try {
+      await navigator.clipboard.writeText(generatedQr.qrPayload);
+      setCopiedQr(true);
+      window.setTimeout(() => setCopiedQr(false), 1800);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -122,20 +210,55 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
 
           <div className="px-6">
             <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-tight">
-              {connectionMode === 'connected'
+              {isConnected
                 ? 'Power of Simple · Connected'
+                : isCloudSynced
+                ? 'Ecosystem Cloud Synced'
                 : 'Sign in with Power of Simple'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {connectionMode === 'connected'
-                ? 'Switch modes or inspect your Home Server session'
-                : 'One session token unlocks Readarr, Audiobookshelf & VPN'}
+              {isConnected
+                ? 'Switch modes, share QR sign-in, or inspect your Home Server'
+                : isCloudSynced
+                ? 'Theme, progress & bookmarks synced. Link a Home Server to unlock streaming.'
+                : 'One ecosystem account syncs progress and auto-discovers your Home Server'}
             </p>
           </div>
         </div>
 
-        {connectionMode === 'connected' && session ? (
-          /* CONNECTED MODE SWITCHER */
+        {errorMsg && (
+          <div className="rounded-xl bg-rose-500/12 border border-rose-500/45 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-300">
+            {errorMsg}
+          </div>
+        )}
+
+        {unclaimedServer && (
+          <div className="rounded-2xl bg-amber-500/12 border border-amber-500/50 p-3.5 space-y-2.5">
+            <div className="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">Unclaimed Home Server Detected</p>
+                <p className="text-[11px] opacity-90 mt-0.5">
+                  {unclaimedServer.status.server_name || unclaimedServer.url} has not been claimed yet.
+                  Claim it to bind it to your Power of Simple account.
+                </p>
+              </div>
+            </div>
+            {(isCloudSynced || isConnected) && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => handleClaim(unclaimedServer.url)}
+                className="w-full min-h-[38px] px-3 rounded-xl bg-amber-500 text-slate-950 text-xs font-bold cursor-pointer"
+              >
+                {submitting ? 'Claiming...' : 'Claim Home Server Now'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {isConnected && session ? (
+          /* SERVER CONNECTED VIEW */
           <div className="space-y-4">
             <div className="rounded-2xl bg-emerald-500/10 border border-emerald-500/45 p-4 space-y-2.5">
               <div className="flex items-center justify-between text-xs font-mono-tech">
@@ -152,16 +275,45 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
               </p>
               <div className="flex flex-wrap gap-2 pt-1 text-[11px] font-mono-tech">
                 <span className="text-cyan-700 dark:text-[#00F2FE]">
-                  Tailscale Mesh: Active
+                  {session.tailscaleMeshActive ? 'Tailscale Mesh: Active' : 'Direct / LAN'}
                 </span>
                 <span className="text-slate-400">·</span>
                 <span className="text-violet-600 dark:text-[#C084FC]">
-                  ProtonVPN Killswitch: Armed
+                  {session.services.filter((s) => s.status === 'online').length} Companion Services
                 </span>
               </div>
             </div>
 
+            {generatedQr && (
+              <div className="rounded-2xl bg-white/80 dark:bg-[#0D1122] border border-cyan-500/45 p-4 text-center space-y-2.5">
+                <div className="inline-block p-3 bg-white rounded-xl">
+                  <QRCodeSVG value={generatedQr.qrPayload} size={156} />
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Scan in another Power of Simple app for instant Quick Phone Sign-In.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleCopyQr}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-mono-tech text-cyan-700 dark:text-[#00F2FE] cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{copiedQr ? 'Copied pairing URI' : 'Copy pairing URI'}</span>
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 gap-2.5">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleGenerateQr}
+                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-cyan-500/55 bg-cyan-500/10 text-xs font-semibold text-cyan-700 dark:text-[#00F2FE] flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <QrCode className="w-4 h-4" />
+                <span>{generatedQr ? 'Refresh Quick Phone Sign-In QR' : 'Show Quick Phone Sign-In QR'}</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -181,105 +333,169 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
                 className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-amber-500/50 bg-amber-500/10 text-xs font-semibold text-amber-700 dark:text-amber-300 flex items-center justify-center gap-2 hover:bg-amber-500/20 cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
-                <span>Switch to Standalone (On-Device)</span>
+                <span>Sign Out &amp; Switch to Standalone</span>
               </button>
             </div>
           </div>
-        ) : qrMode ? (
-          /* QUICK PHONE SIGN-IN QR SCANNER FLOW */
-          <div className="space-y-4 text-center">
-            <div className="relative w-52 h-52 mx-auto rounded-2xl bg-[#070913] border-2 border-[#00F2FE]/70 p-4 flex flex-col items-center justify-center overflow-hidden shadow-[0_0_28px_rgba(0,242,254,0.2)]">
-              <div className="absolute inset-3 border border-dashed border-[#00F2FE]/50 rounded-xl" />
-              <QrCode className="w-24 h-24 text-[#00F2FE]/90" />
-              <p className="text-[10px] font-mono-tech text-[#00F2FE] mt-2">
-                Scanning Power of Simple QR...
+        ) : isCloudSynced ? (
+          /* CLOUD SYNCED VIEW (SIGNED IN, NO REACHABLE HOME SERVER YET) */
+          <div className="space-y-4">
+            <div className="rounded-2xl bg-violet-500/10 border border-violet-500/45 p-4 space-y-1.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-violet-700 dark:text-[#D8B4FE]">
+                <Cloud className="w-4 h-4" />
+                <span>Signed in as {accountEmail || 'Ecosystem User'}</span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                Theme, text size, reading progress, and bookmarks sync automatically. Link your
+                Power of Simple Home Server URL below to unlock Readarr, Audiobookshelf &amp; server
+                storage.
               </p>
             </div>
 
-            <p className="text-xs text-slate-600 dark:text-slate-300">
-              Open your Power of Simple dashboard and tap{' '}
-              <span className="font-semibold text-slate-900 dark:text-white">
-                Quick Phone Sign-In
-              </span>{' '}
-              to issue a unified session token.
-            </p>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => setQrMode(false)}
-                className="min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-[#2D3359] text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
-              >
-                Use Password
-              </button>
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={handleQrPair}
-                className="min-h-[44px] px-3 rounded-xl grad-emerald text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                {submitting ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Smartphone className="w-4 h-4" />
-                )}
-                <span>Complete QR Pair</span>
-              </button>
-            </div>
-          </div>
-        ) : (
-          /* UNIFIED CREDENTIAL SIGN-IN + QR + DEMO QUICK-CONNECT */
-          <div className="space-y-4">
-            {/* Instant Demo Quick-Connect Banner */}
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={handleDemoConnect}
-              className="w-full min-h-[48px] px-4 py-3 rounded-xl grad-emerald text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-[0_6px_22px_rgba(0,230,118,0.3)] active:scale-[0.985] transition-transform cursor-pointer"
-            >
-              {submitting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Sparkles className="w-4 h-4" />
-              )}
-              <span>Demo Quick-Connect (Home Server)</span>
-            </button>
-
-            <div className="flex items-center gap-3 text-[11px] font-mono-tech text-slate-400">
-              <span className="flex-1 h-px bg-slate-200 dark:bg-[#22263F]" />
-              <span>OR SIGN IN</span>
-              <span className="flex-1 h-px bg-slate-200 dark:bg-[#22263F]" />
-            </div>
-
-            <form onSubmit={handleFormSubmit} className="space-y-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                  Home Server URL
-                </label>
+            <form onSubmit={handleLinkSubmit} className="space-y-2.5">
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Link Home Server URL
+              </label>
+              <div className="flex gap-2">
                 <input
                   type="url"
                   required
                   value={serverUrl}
                   onChange={(e) => setServerUrl(e.target.value)}
-                  placeholder="https://nocturne.home.arpa:8443"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                  placeholder="https://my-server.ts.net:8443"
+                  className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                 />
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="min-h-[44px] px-4 rounded-xl grad-violet text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Server className="w-4 h-4" />}
+                  <span>Link</span>
+                </button>
               </div>
+            </form>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {generatedQr && (
+              <div className="rounded-2xl bg-white/80 dark:bg-[#0D1122] border border-cyan-500/45 p-4 text-center space-y-2.5">
+                <div className="inline-block p-3 bg-white rounded-xl">
+                  <QRCodeSVG value={generatedQr.qrPayload} size={156} />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyQr}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-mono-tech text-cyan-700 dark:text-[#00F2FE] cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{copiedQr ? 'Copied pairing URI' : 'Copy pairing URI'}</span>
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleGenerateQr}
+                className="w-full min-h-[42px] px-4 rounded-xl border border-cyan-500/55 bg-cyan-500/10 text-xs font-semibold text-cyan-700 dark:text-[#00F2FE] flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <QrCode className="w-4 h-4" />
+                <span>{generatedQr ? 'Refresh Quick Phone Sign-In QR' : 'Generate Quick Phone Sign-In QR'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleDisconnect}
+                className="w-full min-h-[42px] px-4 rounded-xl border border-amber-500/50 bg-amber-500/10 text-xs font-semibold text-amber-700 dark:text-amber-300 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out &amp; Stay Standalone</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          /* STANDALONE: SIGN IN / CREATE ACCOUNT / QUICK PHONE QR */
+          <div className="space-y-4">
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-[#0D1122] border border-slate-300/70 dark:border-[#22263F]">
+              {(
+                [
+                  { id: 'signin', label: 'Sign In' },
+                  { id: 'signup', label: 'Create' },
+                  { id: 'qr', label: 'QR Sign-In' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setAuthTab(tab.id);
+                  }}
+                  className={`min-h-[36px] rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                    authTab === tab.id
+                      ? 'bg-cyan-500/20 text-cyan-800 dark:text-[#00F2FE] border border-cyan-500/50'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {authTab === 'qr' ? (
+              <form onSubmit={handleQrClaim} className="space-y-4">
+                <div className="rounded-2xl bg-[#070913] border border-[#00F2FE]/50 p-4 text-center space-y-2">
+                  <QrCode className="w-12 h-12 text-[#00F2FE] mx-auto" />
+                  <p className="text-xs text-slate-300">
+                    Open your Power of Simple app, generate a{' '}
+                    <span className="font-semibold text-white">Quick Phone Sign-In</span> QR, and
+                    paste the pairing URI or code below.
+                  </p>
+                </div>
+
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                    Username
+                    QR Pairing URI or Code
                   </label>
                   <input
                     type="text"
                     required
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="alex@home.arpa"
+                    value={qrInput}
+                    onChange={(e) => setQrInput(e.target.value)}
+                    placeholder="pos://ecosystem-signin?code=...&k=..."
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full min-h-[44px] px-4 rounded-xl grad-emerald text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {submitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Smartphone className="w-4 h-4" />
+                  )}
+                  <span>Complete QR Sign-In</span>
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleAuthSubmit} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Email
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@example.com"
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                   />
                 </div>
+
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                     Password
@@ -287,41 +503,47 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
                   <input
                     type="password"
                     required
+                    minLength={6}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••••••"
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                   />
                 </div>
-              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setQrMode(true)}
-                  className="min-h-[44px] px-3 py-2 rounded-xl border border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <QrCode className="w-4 h-4" />
-                  <span>Scan Power of Simple QR</span>
-                </button>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Home Server URL <span className="font-normal opacity-70">(optional · auto-discovered)</span>
+                  </label>
+                  <input
+                    type="url"
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    placeholder="https://my-server.ts.net:8443"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                  />
+                </div>
+
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="min-h-[44px] px-4 py-2 rounded-xl grad-violet text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full min-h-[44px] px-4 py-2 rounded-xl grad-violet text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   {submitting ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : authTab === 'signup' ? (
+                    <UserPlus className="w-4 h-4" />
                   ) : (
                     <Wifi className="w-4 h-4" />
                   )}
-                  <span>Sign In</span>
+                  <span>{authTab === 'signup' ? 'Create Ecosystem Account' : 'Sign In'}</span>
                 </button>
-              </div>
-            </form>
+              </form>
+            )}
 
             <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              No manual Readarr, Audiobookshelf, or qBittorrent API keys needed. One Power of
-              Simple session token auto-provisions every server bridge.
+              Standalone mode always works with zero account. Sign in to sync progress across
+              devices and auto-connect to your Power of Simple Home Server.
             </p>
           </div>
         )}

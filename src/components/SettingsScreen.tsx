@@ -1,18 +1,19 @@
 import React, { useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   ChevronRight,
+  Cloud,
   HardDrive,
-  Loader2,
   LogOut,
   Monitor,
   Moon,
   QrCode,
+  Server,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Sun,
   Type,
   Wifi,
@@ -21,6 +22,7 @@ import {
 import {
   AppearanceMode,
   AppSettings,
+  ClaimStatusResult,
   ConnectionMode,
   LibraryBook,
   PowerOfSimpleSession,
@@ -30,6 +32,7 @@ import {
   StorageSnapshot,
   TextSizeScale,
 } from '../types/nocturne';
+import type { EcosystemConnectionState } from '../lib/ecosystem';
 import { CreateSourceInput } from '../services/api';
 import { StorageScreen } from './StorageScreen';
 import { SourcesManager } from './SourcesManager';
@@ -38,6 +41,9 @@ export type SettingsSubTab = 'general' | 'sources' | 'storage' | 'power-of-simpl
 
 interface SettingsScreenProps {
   connectionMode: ConnectionMode;
+  ecosystemState: EcosystemConnectionState;
+  accountEmail: string | null;
+  unclaimedServer: { url: string; status: ClaimStatusResult } | null;
   isLoading: boolean;
   session: PowerOfSimpleSession | null;
   books: LibraryBook[];
@@ -55,11 +61,12 @@ interface SettingsScreenProps {
   onDeleteSource: (sourceId: string) => Promise<void>;
   onAddPreset: (preset: SourcePreset) => Promise<void>;
   onSignInCredentials: (payload: {
-    serverUrl: string;
+    serverUrl?: string;
     username: string;
     password: string;
   }) => Promise<void>;
-  onDemoQuickConnect: () => Promise<void>;
+  onLinkServer: (serverUrl: string) => Promise<void>;
+  onClaimServer: (serverUrl: string) => Promise<void>;
   onTestConnection: () => Promise<void>;
   onDisconnect: () => Promise<void>;
   onOpenConnectModal: () => void;
@@ -100,6 +107,9 @@ const SERVER_SUPERPOWERS = [
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   connectionMode,
+  ecosystemState,
+  accountEmail,
+  unclaimedServer,
   isLoading,
   session,
   books,
@@ -117,7 +127,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onDeleteSource,
   onAddPreset,
   onSignInCredentials,
-  onDemoQuickConnect,
+  onLinkServer,
+  onClaimServer,
   onTestConnection,
   onDisconnect,
   onOpenConnectModal,
@@ -129,12 +140,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   initialSubTab = 'general',
 }) => {
   const isConnected = connectionMode === 'connected' && !!session;
+  const isCloudSynced = !isConnected && ecosystemState === 'cloud_synced';
   const [activeTab, setActiveTab] = useState<SettingsSubTab>(initialSubTab);
 
   // Inline sign-in state for Power of Simple tab
-  const [serverUrl, setServerUrl] = useState('https://nocturne.home.arpa:8443');
-  const [username, setUsername] = useState('alex@home.arpa');
+  const [serverUrl, setServerUrl] = useState(session?.serverUrl ?? '');
+  const [username, setUsername] = useState(accountEmail ?? '');
   const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const activeSourcesCount = sources.filter(
@@ -143,10 +156,31 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAuthError(null);
     setBusy(true);
     try {
-      await onSignInCredentials({ serverUrl, username, password });
+      await onSignInCredentials({
+        serverUrl: serverUrl.trim() || undefined,
+        username: username.trim(),
+        password,
+      });
       setPassword('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLinkServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!serverUrl.trim()) return;
+    setAuthError(null);
+    setBusy(true);
+    try {
+      await onLinkServer(serverUrl.trim());
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to link Home Server.');
     } finally {
       setBusy(false);
     }
@@ -196,11 +230,17 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </div>
           <div>
             <p className="text-sm font-bold text-slate-900 dark:text-white">
-              {isConnected ? `Power of Simple · ${session.username}` : 'Nocturne Standalone Mode'}
+              {isConnected
+                ? `Power of Simple · ${session.username}`
+                : isCloudSynced
+                ? `Cloud Synced · ${accountEmail || 'Ecosystem Account'}`
+                : 'Nocturne Standalone Mode'}
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isConnected
                 ? `${session.serverUrl} · All server services auto-synced`
+                : isCloudSynced
+                ? 'Theme, progress & bookmarks synced · Link a Home Server to unlock streaming'
                 : 'Using direct on-device downloads & local vault storage'}
             </p>
           </div>
@@ -209,10 +249,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           className={`text-xs font-mono-tech font-semibold shrink-0 ${
             isConnected
               ? 'text-emerald-600 dark:text-[#00E676]'
+              : isCloudSynced
+              ? 'text-violet-600 dark:text-[#D8B4FE]'
               : 'text-cyan-600 dark:text-[#00F2FE]'
           }`}
         >
-          {isConnected ? `Live · ${session.latencyMs}ms` : 'On-Device Only'}
+          {isConnected ? `Live · ${session.latencyMs}ms` : isCloudSynced ? 'Cloud Synced' : 'On-Device Only'}
         </span>
       </section>
 
@@ -458,102 +500,161 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         />
       )}
 
-      {/* TAB 3: UNIFIED POWER OF SIMPLE TAB */}
+      {/* TAB 4: UNIFIED POWER OF SIMPLE TAB */}
       {activeTab === 'power-of-simple' &&
         (!isConnected ? (
-          /* STANDALONE: UNIFIED SIGN-IN + QR + SUPERPOWERS CHECKLIST */
+          /* STANDALONE OR CLOUD_SYNCED: UNIFIED SIGN-IN / LINK SERVER + QR + SUPERPOWERS CHECKLIST */
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
             <section className="glass-panel-elevated rounded-2xl p-5 space-y-4 border border-violet-500/40">
               <div className="space-y-1">
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  Sign in with Power of Simple
+                  {isCloudSynced ? 'Link Your Home Server' : 'Sign in with Power of Simple'}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Connect once to unlock your Home Server. No separate API keys required.
+                  {isCloudSynced
+                    ? `Signed in as ${accountEmail}. Point Nocturne to your Power of Simple server URL.`
+                    : 'Sign in once to sync reading progress and auto-discover your Home Server.'}
                 </p>
               </div>
 
-              <button
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onDemoQuickConnect();
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-                className="w-full min-h-[46px] px-4 py-2.5 rounded-xl grad-emerald text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {busy ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Sparkles className="w-4 h-4" />
-                )}
-                <span>Demo Quick-Connect (Home Server)</span>
-              </button>
-
-              <form onSubmit={handleSignIn} className="space-y-3 pt-1">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                    Home Server URL
-                  </label>
-                  <input
-                    type="url"
-                    required
-                    value={serverUrl}
-                    onChange={(e) => setServerUrl(e.target.value)}
-                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                  />
+              {authError && (
+                <div className="rounded-xl bg-rose-500/12 border border-rose-500/45 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+                  {authError}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      Username
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                    />
+              )}
+
+              {unclaimedServer && (
+                <div className="rounded-xl bg-amber-500/12 border border-amber-500/50 p-3 space-y-2">
+                  <div className="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-200">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-bold">Unclaimed Power of Simple Server</p>
+                      <p className="text-[11px] opacity-90">
+                        {unclaimedServer.status.server_name || unclaimedServer.url} is not claimed yet.
+                      </p>
+                    </div>
+                  </div>
+                  {isCloudSynced && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await onClaimServer(unclaimedServer.url);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="w-full min-h-[38px] px-3 rounded-xl bg-amber-500 text-slate-950 text-xs font-bold cursor-pointer"
+                    >
+                      Claim Home Server Now
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {isCloudSynced ? (
+                <form onSubmit={handleLinkServer} className="space-y-3 pt-1">
+                  <div className="rounded-xl bg-violet-500/10 border border-violet-500/35 px-3.5 py-2.5 flex items-center gap-2 text-xs text-violet-700 dark:text-[#D8B4FE]">
+                    <Cloud className="w-4 h-4 shrink-0" />
+                    <span>Cloud Sync active · Profile, progress &amp; bookmarks synced</span>
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      Password
+                      Home Server URL
                     </label>
                     <input
-                      type="password"
+                      type="url"
                       required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••••••"
-                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                      value={serverUrl}
+                      onChange={(e) => setServerUrl(e.target.value)}
+                      placeholder="https://my-server.ts.net:8443"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                     />
                   </div>
-                </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="min-h-[44px] px-4 rounded-xl grad-violet text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Server className="w-4 h-4" />
+                      <span>{busy ? 'Connecting...' : 'Link Home Server'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDisconnect}
+                      className="min-h-[44px] px-3 rounded-xl border border-amber-500/55 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <LogOut className="w-4 h-4" />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={handleSignIn} className="space-y-3 pt-1">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Home Server URL <span className="font-normal opacity-70">(optional · auto-discovered)</span>
+                    </label>
+                    <input
+                      type="url"
+                      value={serverUrl}
+                      onChange={(e) => setServerUrl(e.target.value)}
+                      placeholder="https://my-server.ts.net:8443"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Email
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        placeholder="you@example.com"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Password
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="••••••••••••"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                      />
+                    </div>
+                  </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={onOpenConnectModal}
-                    className="min-h-[44px] px-3 rounded-xl border border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <QrCode className="w-4 h-4" />
-                    <span>Scan Power of Simple QR</span>
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="min-h-[44px] px-4 rounded-xl grad-violet text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Wifi className="w-4 h-4" />
-                    <span>Connect Server</span>
-                  </button>
-                </div>
-              </form>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={onOpenConnectModal}
+                      className="min-h-[44px] px-3 rounded-xl border border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <QrCode className="w-4 h-4" />
+                      <span>Quick Phone QR / Sign Up</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="min-h-[44px] px-4 rounded-xl grad-violet text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Wifi className="w-4 h-4" />
+                      <span>{busy ? 'Signing in...' : 'Sign In'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
             </section>
 
             {/* Checklist of Server Superpowers */}
@@ -658,27 +759,39 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </div>
 
               <div className="space-y-2.5">
-                {session.services.map((svc) => (
-                  <div
-                    key={svc.id}
-                    className="p-3.5 rounded-xl bg-white/60 dark:bg-[#0D1122]/85 border border-slate-200 dark:border-[#22263F] flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold text-slate-900 dark:text-white">
-                        {svc.name}
-                      </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {svc.role}
-                      </p>
-                      <p className="text-[11px] font-mono-tech text-cyan-600 dark:text-[#00F2FE] mt-0.5">
-                        {svc.detail}
-                      </p>
+                {session.services.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 py-2">
+                    No companion media services reported by this Home Server yet.
+                  </p>
+                ) : (
+                  session.services.map((svc) => (
+                    <div
+                      key={svc.id}
+                      className="p-3.5 rounded-xl bg-white/60 dark:bg-[#0D1122]/85 border border-slate-200 dark:border-[#22263F] flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900 dark:text-white">
+                          {svc.name}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          {svc.role}
+                        </p>
+                        <p className="text-[11px] font-mono-tech text-cyan-600 dark:text-[#00F2FE] mt-0.5">
+                          {svc.detail}
+                        </p>
+                      </div>
+                      <span
+                        className={`text-xs font-mono-tech font-semibold shrink-0 ${
+                          svc.status === 'online'
+                            ? 'text-emerald-600 dark:text-[#00E676]'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {svc.status === 'online' ? 'Online' : 'Standby'}
+                      </span>
                     </div>
-                    <span className="text-xs font-mono-tech font-semibold text-emerald-600 dark:text-[#00E676] shrink-0">
-                      Online
-                    </span>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </section>
           </div>

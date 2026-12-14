@@ -51,6 +51,7 @@ interface DiscoverScreenProps {
   onOpenConnectModal: () => void;
   onManageSources: () => void;
   onNavigateTab: (tab: 'queue' | 'library') => void;
+  onSearchCatalog?: (query: string) => void;
 }
 
 const FILTER_OPTIONS: { id: 'all' | MediaKind; label: string }[] = [
@@ -244,6 +245,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   onOpenConnectModal,
   onManageSources,
   onNavigateTab,
+  onSearchCatalog,
 }) => {
   const [query, setQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<'all' | MediaKind>('all');
@@ -256,6 +258,14 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   useEffect(() => {
     setSecondaryOpen(false);
   }, [connectionMode]);
+
+  useEffect(() => {
+    if (!onSearchCatalog) return;
+    const timer = window.setTimeout(() => {
+      onSearchCatalog(query);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [query, onSearchCatalog]);
 
   const sourcesById = useMemo(
     () => new Map(sources.map((s) => [s.id, s])),

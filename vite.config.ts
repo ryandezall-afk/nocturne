@@ -31,6 +31,7 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
+        '@pos/ecosystem-core': path.resolve(__dirname, 'src/lib/ecosystem-core/index.ts'),
       },
     },
     server: {

@@ -19,6 +19,9 @@
     "paths": {
       "@/*": [
         "./*"
+      ],
+      "@pos/ecosystem-core": [
+        "./src/lib/ecosystem-core/index.ts"
       ]
     },
     "allowImportingTsExtensions": true,

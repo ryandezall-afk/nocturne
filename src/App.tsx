@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppSettings,
   AudioPlayerState,
   BookmarkItem,
+  ClaimStatusResult,
   ConnectionMode,
   DiscoverItem,
   HighlightItem,
@@ -28,6 +29,18 @@ import {
   storageService,
   USE_MOCK_DATA,
 } from './services/api';
+import {
+  addNocturneBookmark,
+  deleteNocturneBookmark,
+  getProfile,
+  initNocturneEcosystem,
+  listNocturneBookmarks,
+  listNocturneProgress,
+  onAuthStateChange,
+  syncPreferences,
+  upsertNocturneProgress,
+  type EcosystemConnectionState,
+} from './lib/ecosystem';
 import { DEFAULT_SMART_ROUTING } from './data/mockData';
 import { NavigationShell } from './components/NavigationShell';
 import { PowerOfSimpleModal } from './components/PowerOfSimpleModal';
@@ -38,6 +51,8 @@ import { QueueScreen } from './components/QueueScreen';
 import { SettingsScreen, SettingsSubTab } from './components/SettingsScreen';
 import { EpubReader } from './components/EpubReader';
 import { MangaReader } from './components/MangaReader';
+
+initNocturneEcosystem();
 
 const STORAGE_KEY = 'nocturne_companion_v2';
 
@@ -109,11 +124,19 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<TabId>('discover');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
-  const [connectionMode, setConnectionMode] = useState<ConnectionMode>(
-    initialPrefs.connectionMode
-  );
-  const [session, setSession] = useState<PowerOfSimpleSession | null>(initialPrefs.session);
+  const [ecosystemState, setEcosystemState] = useState<EcosystemConnectionState>('standalone');
+  const [accountEmail, setAccountEmail] = useState<string | null>(null);
+  const [session, setSession] = useState<PowerOfSimpleSession | null>(null);
+  const [unclaimedServer, setUnclaimedServer] = useState<{
+    url: string;
+    status: ClaimStatusResult;
+  } | null>(null);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
+
+  const connectionMode: ConnectionMode =
+    ecosystemState === 'server_connected' && !!session ? 'connected' : 'standalone';
+  const progressSyncTimersRef = useRef<Map<string, number>>(new Map());
+  const sourcesRef = useRef<SearchSource[]>([]);
 
   const [isLoadingData, setIsLoadingData] = useState(true);
   const [sources, setSources] = useState<SearchSource[]>([]);
@@ -152,29 +175,145 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Hydrate all screens through the typed API service layer
+  // Sync cloud profile preferences & Nocturne progress/bookmarks whenever signed in
+  const syncCloudStateFromSupabase = useCallback(async () => {
+    try {
+      const [profile, progressRows, cloudBookmarks] = await Promise.all([
+        getProfile().catch(() => null),
+        listNocturneProgress().catch(() => []),
+        listNocturneBookmarks().catch(() => []),
+      ]);
+
+      if (profile) {
+        setSettings((prev) => ({
+          ...prev,
+          appearance: profile.theme_preference ?? prev.appearance,
+          textSize: profile.text_size ?? prev.textSize,
+        }));
+      }
+
+      if (progressRows.length > 0) {
+        const progressByKey = new Map(progressRows.map((row) => [row.item_key, row]));
+        setLibrary((prev) =>
+          prev.map((book) => {
+            const match = progressByKey.get(book.id);
+            if (!match) return book;
+            const pct = Math.round(match.percent_complete);
+            const sec =
+              book.kind === 'audiobook' && match.current_location
+                ? Number(match.current_location) || book.currentSeconds
+                : book.currentSeconds;
+            return {
+              ...book,
+              progress: pct,
+              currentSeconds: sec,
+              statusLabel:
+                pct >= 100
+                  ? '100% DONE'
+                  : pct <= 0
+                  ? 'NEW'
+                  : book.kind === 'audiobook'
+                  ? `${pct}% LISTENED`
+                  : `${pct}% READ`,
+            };
+          })
+        );
+      }
+
+      if (cloudBookmarks.length > 0) {
+        setBookmarks((prev) => {
+          const existingKeys = new Set(prev.map((b) => `${b.bookId}:${b.chapterIndex}:${b.pageIndex}`));
+          const additions: BookmarkItem[] = [];
+          for (const cb of cloudBookmarks) {
+            const [chapStr, pageStr] = cb.location.split(':');
+            const chapterIndex = Number(chapStr) || 0;
+            const pageIndex = Number(pageStr) || 0;
+            const key = `${cb.item_key}:${chapterIndex}:${pageIndex}`;
+            if (!existingKeys.has(key)) {
+              additions.push({
+                id: `bm-cloud-${cb.id}`,
+                cloudId: cb.id,
+                bookId: cb.item_key,
+                chapterIndex,
+                pageIndex,
+                label: cb.note || `Page ${pageIndex + 1}`,
+                createdAt: cb.created_at,
+              });
+            }
+          }
+          return additions.length > 0 ? [...additions, ...prev] : prev;
+        });
+      }
+    } catch {
+      // Cloud sync is best-effort; standalone data remains intact
+    }
+  }, []);
+
+  // Hydrate unified Supabase Auth + automatic user_servers discovery on launch & auth changes
   useEffect(() => {
     let cancelled = false;
+
+    async function refreshEcosystem() {
+      const { details, session: posSession } = await authService.hydrateEcosystemSession();
+      if (cancelled) return;
+      setEcosystemState(details.state);
+      setAccountEmail(details.session?.user?.email ?? null);
+      setSession(posSession);
+      if (details.state !== 'standalone') {
+        void syncCloudStateFromSupabase();
+      }
+    }
+
+    void refreshEcosystem();
+    const unsubscribe = onAuthStateChange((_event, nextAuthSession) => {
+      if (cancelled) return;
+      if (!nextAuthSession) {
+        setEcosystemState('standalone');
+        setAccountEmail(null);
+        setSession(null);
+        setUnclaimedServer(null);
+        return;
+      }
+      void refreshEcosystem();
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [syncCloudStateFromSupabase]);
+
+  // Hydrate all screens through the typed API service layer whenever connection mode changes
+  useEffect(() => {
+    let cancelled = false;
+    const isServerConnected = ecosystemState === 'server_connected';
+
     async function hydrate() {
       setIsLoadingData(true);
       try {
-        const [srcs, presetList, cat, lib, ser, q, snap] = await Promise.all([
-          discoverService.getSources(),
+        const [srcs, presetList, lib, q, snap] = await Promise.all([
+          discoverService.getSources(isServerConnected),
           discoverService.getSourcePresets(),
-          discoverService.searchCatalog(),
-          libraryService.getLibrary(),
-          libraryService.getSeries(),
-          queueService.getQueue(),
-          storageService.getSnapshot(),
+          libraryService.getLibrary(isServerConnected),
+          queueService.getQueue(isServerConnected),
+          storageService.getSnapshot(isServerConnected),
         ]);
         if (cancelled) return;
+        sourcesRef.current = srcs;
         setSources(srcs);
         setPresets(presetList);
-        setCatalog(cat);
         setLibrary(lib);
-        setSeries(ser);
+        const ser = await libraryService.getSeries(lib);
+        if (!cancelled) setSeries(ser);
         setQueue(q);
         setStorageSnapshot(snap);
+
+        const cat = await discoverService.searchCatalog('', {
+          isServerConnected,
+          enabledSources: srcs,
+        });
+        if (!cancelled) setCatalog(cat);
+
         const firstLocalAudio = lib.find(
           (b) => b.kind === 'audiobook' && (b.cachedLocally || b.location === 'local')
         );
@@ -183,15 +322,34 @@ export default function App() {
           ...p,
           activeBookId: p.activeBookId ?? firstLocalAudio?.id ?? firstAnyAudio?.id ?? null,
         }));
+
+        if (ecosystemState !== 'standalone') {
+          void syncCloudStateFromSupabase();
+        }
       } finally {
         if (!cancelled) setIsLoadingData(false);
       }
     }
-    hydrate();
+    void hydrate();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [ecosystemState, syncCloudStateFromSupabase]);
+
+  useEffect(() => {
+    sourcesRef.current = sources;
+  }, [sources]);
+
+  // Persist local library & local queue changes so standalone users keep data across reloads
+  useEffect(() => {
+    if (isLoadingData) return;
+    libraryService.saveLocalLibrary(library);
+  }, [library, isLoadingData]);
+
+  useEffect(() => {
+    if (isLoadingData) return;
+    queueService.saveLocalQueue(queue);
+  }, [queue, isLoadingData]);
 
   // Persist user preferences, session, highlights, bookmarks
   useEffect(() => {
@@ -410,50 +568,165 @@ export default function App() {
     [library, activeReaderBookId]
   );
 
+  // Debounced cloud progress sync helper
+  const scheduleProgressCloudSync = useCallback(
+    (book: { id: string; kind: string; format: string }, progress: number, currentLocation?: string) => {
+      if (ecosystemState === 'standalone') return;
+      const existingTimer = progressSyncTimersRef.current.get(book.id);
+      if (existingTimer) window.clearTimeout(existingTimer);
+      const timer = window.setTimeout(() => {
+        void upsertNocturneProgress({
+          item_key: book.id,
+          media_type: book.kind,
+          format: book.format,
+          percent_complete: progress,
+          current_location: currentLocation ?? null,
+        }).catch(() => {
+          // Non-fatal; local progress is preserved
+        });
+        progressSyncTimersRef.current.delete(book.id);
+      }, 600);
+      progressSyncTimersRef.current.set(book.id, timer);
+    },
+    [ecosystemState]
+  );
+
+  // Live Smart Search handler (Direct sources + Home Server Readarr when connected)
+  const handleSearchCatalog = useCallback(
+    async (query: string) => {
+      const results = await discoverService.searchCatalog(query, {
+        isServerConnected: ecosystemState === 'server_connected',
+        enabledSources: sourcesRef.current,
+      });
+      setCatalog(results);
+    },
+    [ecosystemState]
+  );
+
   // Unified Power of Simple Auth Handlers
   const handleSignInCredentials = async (payload: {
-    serverUrl: string;
+    serverUrl?: string;
     username: string;
     password: string;
   }) => {
-    const nextSession = await authService.signInWithCredentials(payload);
-    setSession(nextSession);
-    setConnectionMode('connected');
+    const res = await authService.signInWithCredentials(payload);
+    setEcosystemState(res.details.state);
+    setAccountEmail(res.details.session?.user?.email ?? payload.username);
+    setSession(res.session);
+
+    if (res.claimStatus && !res.claimStatus.claimed && payload.serverUrl) {
+      setUnclaimedServer({ url: payload.serverUrl, status: res.claimStatus });
+      pushToast({
+        message: 'Signed in · Unclaimed Home Server',
+        detail: `${res.claimStatus.server_name || payload.serverUrl} needs to be claimed.`,
+        tone: 'amber',
+      });
+      return;
+    }
+
+    setUnclaimedServer(null);
+    if (res.details.state === 'server_connected' && res.session) {
+      pushToast({
+        message: `Connected to ${res.session.serverName}`,
+        detail: 'Companion services, server storage & cloud sync active.',
+        tone: 'emerald',
+      });
+    } else {
+      pushToast({
+        message: 'Signed in · Cloud Sync active',
+        detail: 'Theme, text size, progress & bookmarks synced.',
+        tone: 'violet',
+      });
+    }
+  };
+
+  const handleSignUpCredentials = async (payload: {
+    serverUrl?: string;
+    username: string;
+    password: string;
+  }) => {
+    const res = await authService.signUpWithCredentials(payload);
+    if (res.needsEmailConfirmation) {
+      pushToast({
+        message: 'Account created — check your email',
+        detail: 'Confirm your email address, then sign in.',
+        tone: 'cyan',
+      });
+      return;
+    }
+    setEcosystemState(res.details.state);
+    setAccountEmail(res.details.session?.user?.email ?? payload.username);
+    setSession(res.session);
     pushToast({
-      message: `Connected to ${nextSession.serverName}`,
-      detail: 'Readarr, Audiobookshelf & ProtonVPN unlocked.',
+      message:
+        res.details.state === 'server_connected'
+          ? `Connected to ${res.session?.serverName ?? 'Home Server'}`
+          : 'Ecosystem account ready',
+      detail: 'Cloud preferences & reading progress sync enabled.',
       tone: 'emerald',
     });
   };
 
-  const handleSignInQr = async (token: string) => {
-    const nextSession = await authService.signInWithQr(token);
-    setSession(nextSession);
-    setConnectionMode('connected');
+  const handleSignInQr = async (qrPayloadOrCode: string) => {
+    const res = await authService.signInWithQr(qrPayloadOrCode);
+    setEcosystemState(res.details.state);
+    setAccountEmail(res.details.session?.user?.email ?? null);
+    setSession(res.session);
+    setUnclaimedServer(null);
     pushToast({
       message: 'Quick Phone Sign-In complete',
-      detail: `Paired with ${nextSession.serverName} (${nextSession.latencyMs}ms)`,
+      detail: res.session
+        ? `Paired with ${res.session.serverName} (${res.session.latencyMs}ms)`
+        : 'Ecosystem cloud sync active.',
       tone: 'emerald',
     });
   };
 
-  const handleDemoQuickConnect = async () => {
-    const nextSession = await authService.demoQuickConnect();
-    setSession(nextSession);
-    setConnectionMode('connected');
+  const handleCreateQrSession = async () => {
+    return authService.createQrSignIn();
+  };
+
+  const handleLinkServer = async (serverUrl: string) => {
+    const res = await authService.linkServer(serverUrl);
+    if (res.claimStatus && !res.claimStatus.claimed) {
+      setUnclaimedServer({ url: serverUrl, status: res.claimStatus });
+      pushToast({
+        message: 'Home Server is unclaimed',
+        detail: 'Claim it below to bind it to your Power of Simple account.',
+        tone: 'amber',
+      });
+      return;
+    }
+    setUnclaimedServer(null);
+    setEcosystemState(res.details.state);
+    setSession(res.session);
     pushToast({
-      message: 'Power of Simple Connected',
-      detail: 'Server indexers, Audiobookshelf & /mnt/media unlocked.',
-      tone: 'emerald',
+      message: res.session ? `Connected to ${res.session.serverName}` : 'Server saved',
+      detail: res.session
+        ? `Health verified (${res.session.latencyMs}ms)`
+        : 'Server is currently unreachable — cloud sync remains active.',
+      tone: res.session ? 'emerald' : 'amber',
     });
+  };
+
+  const handleClaimServer = async (serverUrl: string) => {
+    const claimRes = await authService.claimServer(serverUrl);
+    if (!claimRes.ok) {
+      throw new Error(claimRes.error || 'Failed to claim Home Server.');
+    }
+    setUnclaimedServer(null);
+    await handleLinkServer(serverUrl);
   };
 
   const handleSwitchToStandalone = async () => {
     await authService.disconnect();
-    setConnectionMode('standalone');
+    setEcosystemState('standalone');
+    setAccountEmail(null);
+    setSession(null);
+    setUnclaimedServer(null);
     pushToast({
       message: 'Switched to Standalone Mode',
-      detail: 'Using on-device vault & direct mirrors.',
+      detail: 'Using on-device vault & direct sources.',
       tone: 'cyan',
     });
   };
@@ -465,32 +738,52 @@ export default function App() {
       setSession((prev) => (prev ? { ...prev, latencyMs: res.latencyMs } : prev));
       pushToast({
         message: `Home Server verified (${res.latencyMs}ms)`,
-        detail: 'Tailscale Mesh + ProtonVPN Killswitch active.',
+        detail: 'Companion proxy & media telemetry reachable.',
         tone: 'emerald',
       });
     } else {
+      setEcosystemState('cloud_synced');
       pushToast({
         message: 'Server unreachable',
-        detail: 'Check your Tailscale mesh or switch to Standalone Mode.',
+        detail: 'Fell back to Cloud Synced mode until Home Server is reachable.',
         tone: 'amber',
       });
     }
   };
 
+  const handleUpdateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      setSettings((prev) => ({ ...prev, ...patch }));
+      if (patch.appearance !== undefined || patch.textSize !== undefined) {
+        void syncPreferences({
+          ...(patch.appearance !== undefined ? { theme_preference: patch.appearance } : {}),
+          ...(patch.textSize !== undefined ? { text_size: patch.textSize } : {}),
+        }).catch(() => {
+          // Best-effort profile sync
+        });
+      }
+    },
+    []
+  );
+
   // Discover / Queue / Library Handlers
   const handleToggleSource = (sourceId: string) => {
-    setSources((prev) =>
-      prev.map((s) => (s.id === sourceId ? { ...s, enabled: !s.enabled } : s))
-    );
+    setSources((prev) => {
+      const next = prev.map((s) => (s.id === sourceId ? { ...s, enabled: !s.enabled } : s));
+      discoverService.saveSources(next);
+      return next;
+    });
   };
 
   const handleSelectAllSourcesByTier = (
     tier: 'direct' | 'server',
     enableAll: boolean
   ) => {
-    setSources((prev) =>
-      prev.map((s) => (s.tier === tier ? { ...s, enabled: enableAll } : s))
-    );
+    setSources((prev) => {
+      const next = prev.map((s) => (s.tier === tier ? { ...s, enabled: enableAll } : s));
+      discoverService.saveSources(next);
+      return next;
+    });
   };
 
   const handleUpdateSmartRouting = (patch: Partial<SmartRoutingRules>) => {
@@ -687,22 +980,26 @@ export default function App() {
     setActiveReaderBookId(book.id);
   };
 
-  const handleUpdateBookProgress = useCallback((bookId: string, progress: number) => {
-    setLibrary((prev) =>
-      prev.map((b) => {
-        if (b.id !== bookId || b.progress === progress) return b;
-        const label =
-          progress >= 100
-            ? '100% DONE'
-            : progress <= 0
-            ? 'NEW'
-            : b.kind === 'audiobook'
-            ? `${progress}% LISTENED`
-            : `${progress}% READ`;
-        return { ...b, progress, statusLabel: label, lastOpenedAt: Date.now() };
-      })
-    );
-  }, []);
+  const handleUpdateBookProgress = useCallback(
+    (bookId: string, progress: number) => {
+      setLibrary((prev) =>
+        prev.map((b) => {
+          if (b.id !== bookId || b.progress === progress) return b;
+          const label =
+            progress >= 100
+              ? '100% DONE'
+              : progress <= 0
+              ? 'NEW'
+              : b.kind === 'audiobook'
+              ? `${progress}% LISTENED`
+              : `${progress}% READ`;
+          scheduleProgressCloudSync(b, progress);
+          return { ...b, progress, statusLabel: label, lastOpenedAt: Date.now() };
+        })
+      );
+    },
+    [scheduleProgressCloudSync]
+  );
 
   const handleTogglePinOffline = (bookId: string) => {
     setLibrary((prev) =>
@@ -777,6 +1074,8 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         connectionMode={connectionMode}
+        ecosystemState={ecosystemState}
+        accountEmail={accountEmail}
         session={session}
         onOpenConnectModal={() => setConnectModalOpen(true)}
         activeQueueCount={activeQueueCount}
@@ -804,6 +1103,7 @@ export default function App() {
               setActiveTab('settings');
             }}
             onNavigateTab={(tab) => setActiveTab(tab)}
+            onSearchCatalog={handleSearchCatalog}
           />
         )}
 
@@ -850,7 +1150,14 @@ export default function App() {
               );
             }}
             onSyncLibrary={async () => {
-              await libraryService.syncLibrary(connectionMode);
+              const res = await libraryService.syncLibrary(connectionMode);
+              if (res.books) {
+                setLibrary(res.books);
+                setSeries(await libraryService.getSeries(res.books));
+              }
+              if (ecosystemState !== 'standalone') {
+                await syncCloudStateFromSupabase();
+              }
               pushToast({
                 message:
                   connectionMode === 'connected'
@@ -886,6 +1193,7 @@ export default function App() {
                   const total = b.durationSeconds ?? 36000;
                   const clamped = Math.max(0, Math.min(total, seconds));
                   const pct = Math.round((clamped / total) * 100);
+                  scheduleProgressCloudSync(b, pct, String(Math.round(clamped)));
                   return {
                     ...b,
                     currentSeconds: clamped,
@@ -973,6 +1281,10 @@ export default function App() {
             isLoading={isLoadingData}
             queue={queue}
             onTogglePause={(id) => {
+              const target = queue.find((item) => item.id === id);
+              if (target && target.origin === 'server') {
+                void queueService.toggleServerTransfer(target);
+              }
               setQueue((prev) =>
                 prev.map((item) =>
                   item.id === id
@@ -985,6 +1297,10 @@ export default function App() {
               );
             }}
             onCancelItem={(id) => {
+              const target = queue.find((item) => item.id === id);
+              if (target && target.origin === 'server') {
+                void queueService.cancelServerTransfer(target);
+              }
               setQueue((prev) => prev.filter((item) => item.id !== id));
               pushToast({ message: 'Removed from queue', tone: 'amber' });
             }}
@@ -1013,12 +1329,14 @@ export default function App() {
               setQueue((prev) => prev.filter((i) => i.status !== 'completed'));
               pushToast({ message: 'Completed transfers cleared', tone: 'cyan' });
             }}
-            onRefreshQueue={() => {
+            onRefreshQueue={async () => {
+              const refreshed = await queueService.getQueue(ecosystemState === 'server_connected');
+              setQueue(refreshed);
               pushToast({
                 message: 'Queue refreshed',
                 detail:
                   connectionMode === 'connected'
-                    ? 'Synced device + Home Server (ProtonVPN) transfers'
+                    ? 'Synced device + Home Server transfers'
                     : 'Refreshed direct on-device transfers',
                 tone: 'emerald',
               });
@@ -1032,6 +1350,9 @@ export default function App() {
             key={settingsSubTab}
             initialSubTab={settingsSubTab}
             connectionMode={connectionMode}
+            ecosystemState={ecosystemState}
+            accountEmail={accountEmail}
+            unclaimedServer={unclaimedServer}
             isLoading={isLoadingData}
             session={session}
             books={library}
@@ -1039,9 +1360,7 @@ export default function App() {
             sources={sources}
             presets={presets}
             settings={settings}
-            onUpdateSettings={(patch) =>
-              setSettings((prev) => ({ ...prev, ...patch }))
-            }
+            onUpdateSettings={handleUpdateSettings}
             onUpdateSmartRouting={handleUpdateSmartRouting}
             onToggleSource={handleToggleSource}
             onMoveSourcePriority={handleMoveSourcePriority}
@@ -1051,7 +1370,8 @@ export default function App() {
             onDeleteSource={handleDeleteSource}
             onAddPreset={handleAddPreset}
             onSignInCredentials={handleSignInCredentials}
-            onDemoQuickConnect={handleDemoQuickConnect}
+            onLinkServer={handleLinkServer}
+            onClaimServer={handleClaimServer}
             onTestConnection={handleTestConnection}
             onDisconnect={handleSwitchToStandalone}
             onOpenConnectModal={() => setConnectModalOpen(true)}
@@ -1095,10 +1415,15 @@ export default function App() {
               });
             }}
             onExportBackup={handleExportBackup}
-            onSyncNow={() => {
+            onSyncNow={async () => {
+              const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
+              setStorageSnapshot(snap);
+              if (ecosystemState !== 'standalone') {
+                await syncCloudStateFromSupabase();
+              }
               pushToast({
-                message: 'Vault synchronized (100%)',
-                detail: `${session?.serverName ?? 'Home Server'} · ${storageSnapshot.serverMountPath}`,
+                message: 'Vault synchronized',
+                detail: `${session?.serverName ?? 'Home Server'} · ${snap.serverMountPath}`,
                 tone: 'emerald',
               });
             }}
@@ -1111,11 +1436,17 @@ export default function App() {
       <PowerOfSimpleModal
         open={connectModalOpen}
         connectionMode={connectionMode}
+        ecosystemState={ecosystemState}
+        accountEmail={accountEmail}
         session={session}
+        unclaimedServer={unclaimedServer}
         onClose={() => setConnectModalOpen(false)}
         onSignInCredentials={handleSignInCredentials}
+        onSignUpCredentials={handleSignUpCredentials}
         onSignInQr={handleSignInQr}
-        onDemoQuickConnect={handleDemoQuickConnect}
+        onCreateQrSession={handleCreateQrSession}
+        onLinkServer={handleLinkServer}
+        onClaimServer={handleClaimServer}
         onSwitchToStandalone={handleSwitchToStandalone}
         onOpenSettingsTab={() => {
           setSettingsSubTab('power-of-simple');
@@ -1147,19 +1478,37 @@ export default function App() {
             setHighlights((prev) => prev.filter((h) => h.id !== id))
           }
           onToggleBookmark={(item) => {
-            setBookmarks((prev) => {
-              const exists = prev.some(
-                (b) => b.bookId === item.bookId && b.pageIndex === item.pageIndex
-              );
-              if (exists) {
-                pushToast({ message: 'Bookmark removed', tone: 'amber' });
-                return prev.filter(
+            const existing = bookmarks.find(
+              (b) => b.bookId === item.bookId && b.pageIndex === item.pageIndex
+            );
+            if (existing) {
+              setBookmarks((prev) =>
+                prev.filter(
                   (b) => !(b.bookId === item.bookId && b.pageIndex === item.pageIndex)
-                );
+                )
+              );
+              if (ecosystemState !== 'standalone' && existing.cloudId) {
+                void deleteNocturneBookmark(existing.cloudId).catch(() => {});
               }
-              pushToast({ message: 'Page bookmarked', tone: 'cyan' });
-              return [item, ...prev];
-            });
+              pushToast({ message: 'Bookmark removed', tone: 'amber' });
+              return;
+            }
+
+            setBookmarks((prev) => [item, ...prev]);
+            pushToast({ message: 'Page bookmarked', tone: 'cyan' });
+            if (ecosystemState !== 'standalone') {
+              void addNocturneBookmark({
+                item_key: item.bookId,
+                location: `${item.chapterIndex}:${item.pageIndex}`,
+                note: item.label,
+              })
+                .then((saved) => {
+                  setBookmarks((prev) =>
+                    prev.map((b) => (b.id === item.id ? { ...b, cloudId: saved.id } : b))
+                  );
+                })
+                .catch(() => {});
+            }
           }}
         />
       )}

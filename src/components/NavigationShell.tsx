@@ -16,12 +16,15 @@ import {
   PowerOfSimpleSession,
   TabId,
 } from '../types/nocturne';
+import type { EcosystemConnectionState } from '../lib/ecosystem';
 import { formatTimecode } from './AudioScreen';
 
 interface NavigationShellProps {
   activeTab: TabId;
   onSelectTab: (tab: TabId) => void;
   connectionMode: ConnectionMode;
+  ecosystemState?: EcosystemConnectionState;
+  accountEmail?: string | null;
   session: PowerOfSimpleSession | null;
   onOpenConnectModal: () => void;
   activeQueueCount: number;
@@ -79,6 +82,8 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
   activeTab,
   onSelectTab,
   connectionMode,
+  ecosystemState = 'standalone',
+  accountEmail = null,
   session,
   onOpenConnectModal,
   activeQueueCount,
@@ -88,6 +93,7 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
   children,
 }) => {
   const isConnected = connectionMode === 'connected' && !!session;
+  const isCloudSynced = !isConnected && ecosystemState === 'cloud_synced';
 
   const [headerVisible, setHeaderVisible] = useState(true);
   const [isAtTop, setIsAtTop] = useState(true);
@@ -140,19 +146,27 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
       } min-h-[38px] px-3 py-1.5 rounded-full flex items-center gap-1.5 text-[11px] font-mono-tech transition-all cursor-pointer whitespace-nowrap shrink-0 border ${
         isConnected
           ? 'bg-emerald-500/12 dark:bg-[#0D2322]/90 border-emerald-500/60 dark:border-[#00E676]/60 text-emerald-700 dark:text-[#00E676] shadow-[0_0_16px_rgba(0,230,118,0.2)]'
+          : isCloudSynced
+          ? 'bg-violet-500/12 dark:bg-[#1B1536]/90 border-violet-500/55 dark:border-[#A855F7]/60 text-violet-700 dark:text-[#D8B4FE] shadow-[0_0_14px_rgba(168,85,247,0.18)]'
           : 'bg-cyan-500/10 dark:bg-[#141B34]/90 border-cyan-500/45 dark:border-[#38BDF8]/45 text-cyan-700 dark:text-cyan-200 shadow-[0_0_14px_rgba(0,242,254,0.14)]'
       }`}
     >
       <span className="flex items-center gap-1.5 min-w-0">
         <span
           className={`w-2 h-2 rounded-full shrink-0 ${
-            isConnected ? 'bg-[#00E676]' : 'bg-[#00F2FE]'
+            isConnected ? 'bg-[#00E676]' : isCloudSynced ? 'bg-[#A855F7]' : 'bg-[#00F2FE]'
           }`}
         />
-        <span className="font-semibold">{isConnected ? 'Live' : 'Standalone'}</span>
+        <span className="font-semibold">
+          {isConnected ? 'Live' : isCloudSynced ? 'Cloud' : 'Standalone'}
+        </span>
         <span className="opacity-50">·</span>
         <span className="truncate max-w-[110px]">
-          {isConnected ? session.serverName : 'On-Device'}
+          {isConnected
+            ? session.serverName
+            : isCloudSynced
+            ? accountEmail || 'Synced'
+            : 'On-Device'}
         </span>
       </span>
       <ChevronDown className="w-3.5 h-3.5 opacity-75 shrink-0" />
@@ -178,10 +192,16 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
               className={`text-[11px] font-mono-tech mt-1 truncate ${
                 isConnected
                   ? 'text-emerald-600 dark:text-[#00E676]'
+                  : isCloudSynced
+                  ? 'text-violet-600 dark:text-[#D8B4FE]'
                   : 'text-cyan-600 dark:text-[#00F2FE]'
               }`}
             >
-              {isConnected ? `Live · ${session.latencyMs}ms` : 'Standalone Mode'}
+              {isConnected
+                ? `Live · ${session.latencyMs}ms`
+                : isCloudSynced
+                ? 'Cloud Synced'
+                : 'Standalone Mode'}
             </p>
           </div>
         </div>
