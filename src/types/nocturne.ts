@@ -81,6 +81,14 @@ export interface SourceReleaseOption {
   isDirect?: boolean;
   vpnProtected?: boolean;
   qualityNote?: string;
+  downloadUrl?: string;
+  magnetUrl?: string;
+  torrentUrl?: string;
+  guid?: string;
+  indexerId?: number;
+  readarrBookId?: number;
+  foreignBookId?: string;
+  mangadexChapterId?: string;
 }
 
 export interface DiscoverItem {
@@ -98,6 +106,10 @@ export interface DiscoverItem {
   sourcesCount: number;
   seeds: number;
   coverTheme: CoverTheme;
+  coverImageUrl?: string;
+  downloadUrl?: string;
+  mangadexMangaId?: string;
+  foreignBookId?: string;
   synopsis: string;
   volumeCount?: number;
   year: number;
@@ -180,8 +192,17 @@ export interface LibraryBook {
   lastOpenedAt: number;
   chapters?: BookChapter[];
   mangaPages?: MangaPageSpec[];
+  pageImageUrls?: string[];
+  coverImageUrl?: string;
   streamUrl?: string;
-  serviceSource?: 'local' | 'readarr' | 'audiobookshelf' | 'kavita' | 'komga';
+  serviceSource?: 'local' | 'readarr' | 'audiobookshelf' | 'kavita' | 'komga' | 'mangadex';
+  mangadexMangaId?: string;
+  komgaSeriesId?: string;
+  komgaBookId?: string;
+  kavitaSeriesId?: string;
+  kavitaChapterId?: string;
+  audiobookshelfItemId?: string;
+  audioChapters?: { id: string; title: string; start: number; end: number }[];
 }
 
 export interface SeriesCollection {
@@ -213,10 +234,17 @@ export interface QueueItem {
   speedMbps: number;
   etaLabel: string;
   coverTheme: CoverTheme;
+  coverImageUrl?: string;
+  downloadUrl?: string;
+  magnetUrl?: string;
+  torrentHash?: string;
+  readarrCommandId?: number;
+  sourceTier?: SourceTier;
+  errorMessage?: string;
 }
 
 export interface SyncedServiceStatus {
-  id: 'readarr' | 'audiobookshelf' | 'qbittorrent' | 'kavita' | 'komga';
+  id: 'readarr' | 'prowlarr' | 'audiobookshelf' | 'qbittorrent' | 'kavita' | 'komga';
   name: string;
   role: string;
   status: 'online' | 'syncing' | 'standby';

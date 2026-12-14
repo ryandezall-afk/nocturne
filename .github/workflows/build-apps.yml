@@ -1,0 +1,248 @@
+name: Build Native Apps (Windows, macOS, Linux, Android, iOS & iPadOS)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Typecheck & Build Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies, typecheck, and build
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          npm ci
+          npm run lint
+          npm run build
+
+  build-windows:
+    name: Windows PC (.exe)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Windows installer (NSIS)
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Stage Windows installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path windows-out | Out-Null
+          Copy-Item src-tauri/target/release/bundle/nsis/*.exe windows-out/ -ErrorAction SilentlyContinue
+          Get-ChildItem windows-out/
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocturne-windows
+          path: windows-out/*
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (.dmg)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri macOS DMG
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
+        run: npm run tauri -- build --target aarch64-apple-darwin --bundles dmg
+
+      - name: Stage macOS DMG
+        run: |
+          mkdir -p macos-out
+          cp src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg macos-out/
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocturne-macos
+          path: macos-out/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (.AppImage & .deb)
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Linux bundles
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
+        run: npm run tauri:linux
+
+      - name: Stage Linux bundles
+        run: |
+          mkdir -p linux-out
+          cp src-tauri/target/release/bundle/deb/*.deb linux-out/ || true
+          cp src-tauri/target/release/bundle/appimage/*.AppImage linux-out/ || true
+          ls -la linux-out
+
+      - name: Upload Linux bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocturne-linux
+          path: linux-out/*
+          if-no-files-found: error
+
+  build-android:
+    name: Android (.apk)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & build tools
+        run: |
+          sdkmanager --install "ndk;26.3.11579264" "platforms;android-34" "build-tools;34.0.0"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize & Build Android APK
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          npm run tauri -- android init --ci
+          npm run tauri -- android build --apk --target aarch64
+
+      - name: Stage Android APK
+        run: |
+          mkdir -p android-out
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          cp "$APK" android-out/Nocturne-android-arm64.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocturne-android
+          path: android-out/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: always() && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos, build-linux, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Nocturne ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## Nocturne Native App ${{ github.ref_name }}
+
+            ### Windows PC
+            - Download **`Nocturne_*_x64-setup.exe`** below and double-click to install.
+
+            ### Mac (macOS)
+            - Download **`Nocturne_*_aarch64.dmg`** below and drag **Nocturne** into **Applications**.
+
+            ### Linux Desktop
+            - Download **`.AppImage`** (portable) or **`.deb`** (Ubuntu / Debian) below.
+
+            ### Android
+            - Download **`Nocturne-android-arm64.apk`** below and tap to install.
+          files: |
+            release-artifacts/*
+            release-artifacts/**/*

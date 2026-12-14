@@ -33,6 +33,7 @@ interface StorageScreenProps {
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onEvictCache: (bookId: string) => void;
   onCleanUpFiles: () => void;
+  onClearCategory?: (category: 'epub' | 'manga' | 'audiobooks' | 'cache') => void;
   onExportBackup: () => void;
   onSyncNow: () => void;
   onOpenBook: (book: LibraryBook) => void;
@@ -50,6 +51,7 @@ export const StorageScreen: React.FC<StorageScreenProps> = ({
   onUpdateSettings,
   onEvictCache,
   onCleanUpFiles,
+  onClearCategory,
   onExportBackup,
   onSyncNow,
   onOpenBook,
@@ -70,20 +72,20 @@ export const StorageScreen: React.FC<StorageScreenProps> = ({
     const cbz = books.filter((b) => b.cachedLocally && b.kind === 'manga');
     const m4b = books.filter((b) => b.cachedLocally && b.kind === 'audiobook');
 
-    const epubGb = +(
-      snapshot.localBaselineEpubGb +
+    const epubGb = +Math.max(
+      snapshot.localBaselineEpubGb,
       epub.reduce((acc, b) => acc + b.sizeMb / 1024, 0)
-    ).toFixed(2);
-    const mangaGb = +(
-      snapshot.localBaselineMangaGb +
+    ).toFixed(3);
+    const mangaGb = +Math.max(
+      snapshot.localBaselineMangaGb,
       cbz.reduce((acc, b) => acc + b.sizeMb / 1024, 0)
-    ).toFixed(2);
-    const audioGb = +(
-      snapshot.localBaselineAudioGb +
+    ).toFixed(3);
+    const audioGb = +Math.max(
+      snapshot.localBaselineAudioGb,
       m4b.reduce((acc, b) => acc + b.sizeMb / 1024, 0)
-    ).toFixed(2);
+    ).toFixed(3);
 
-    const totalLocalGb = +(epubGb + mangaGb + audioGb).toFixed(1);
+    const totalLocalGb = +(epubGb + mangaGb + audioGb).toFixed(2);
     return { epub, cbz, m4b, epubGb, mangaGb, audioGb, totalLocalGb };
   }, [books, snapshot]);
 

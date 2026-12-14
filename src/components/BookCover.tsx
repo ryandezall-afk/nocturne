@@ -1,10 +1,11 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { CoverTheme } from '../types/nocturne';
 
 interface BookCoverProps {
   theme: CoverTheme;
   title: string;
   author?: string;
+  imageUrl?: string;
   compact?: boolean;
   className?: string;
 }
@@ -103,10 +104,30 @@ export const BookCover: React.FC<BookCoverProps> = ({
   theme,
   title,
   author,
+  imageUrl,
   compact = false,
   className = '',
 }) => {
   const palette = COVER_PALETTES[theme] || COVER_PALETTES.expanse;
+  const [imgFailed, setImgFailed] = useState(false);
+
+  if (imageUrl && !imgFailed) {
+    return (
+      <div
+        className={`relative overflow-hidden bg-gradient-to-br ${palette.bg} select-none ${className}`}
+        aria-label={`${title} cover artwork`}
+      >
+        <img
+          src={imageUrl}
+          alt={title}
+          loading="lazy"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover"
+        />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/35 via-transparent to-transparent pointer-events-none" />
+      </div>
+    );
+  }
 
   return (
     <div

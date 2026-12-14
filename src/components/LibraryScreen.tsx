@@ -40,6 +40,7 @@ interface LibraryScreenProps {
     format: FileFormat;
     sizeMb?: number;
     coverTheme?: CoverTheme;
+    file?: File;
   }) => Promise<void>;
   onTogglePinOffline: (bookId: string) => void;
   onMarkFinished: (bookId: string) => void;
@@ -83,6 +84,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [newSizeMb, setNewSizeMb] = useState<number | undefined>(undefined);
   const [newTheme, setNewTheme] = useState<CoverTheme>('children-time');
   const [pickedFileName, setPickedFileName] = useState<string | null>(null);
+  const [pickedFile, setPickedFile] = useState<File | undefined>(undefined);
 
   // Books visible in current connection mode
   const modeVisibleBooks = useMemo(() => {
@@ -138,15 +140,16 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setPickedFile(file);
     setPickedFileName(file.name);
     const ext = file.name.split('.').pop()?.toUpperCase();
-    if (ext === 'EPUB' || ext === 'PDF' || ext === 'CBZ' || ext === 'CBR' || ext === 'M4B') {
+    if (ext === 'EPUB' || ext === 'PDF' || ext === 'CBZ' || ext === 'CBR' || ext === 'M4B' || ext === 'MP3') {
       setNewFormat(ext);
     }
     const cleanName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ');
     if (!newTitle) setNewTitle(cleanName);
     if (!newAuthor) setNewAuthor('Local Import');
-    setNewSizeMb(Math.max(0.4, +(file.size / (1024 * 1024)).toFixed(1)));
+    setNewSizeMb(Math.max(0.1, +(file.size / (1024 * 1024)).toFixed(2)));
   };
 
   const handleImportSubmit = async (e: React.FormEvent) => {
@@ -158,10 +161,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       format: newFormat,
       sizeMb: newSizeMb,
       coverTheme: newTheme,
+      file: pickedFile,
     });
     setNewTitle('');
     setNewAuthor('');
     setPickedFileName(null);
+    setPickedFile(undefined);
     setNewSizeMb(undefined);
     setImportModalOpen(false);
   };
@@ -834,7 +839,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".epub,.pdf,.cbz,.cbr,.m4b"
+                accept=".epub,.pdf,.cbz,.cbr,.m4b,.mp3"
                 onChange={handleFileChange}
                 className="hidden"
               />
@@ -897,6 +902,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     <option value="CBZ">CBZ (Manga)</option>
                     <option value="CBR">CBR (Comic)</option>
                     <option value="M4B">M4B (Audiobook)</option>
+                    <option value="MP3">MP3 (Audiobook)</option>
                   </select>
                 </div>
                 <div>

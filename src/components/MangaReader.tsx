@@ -13,6 +13,13 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { LibraryBook, MangaPageSpec } from '../types/nocturne';
+import { getVaultBlob } from '../services/localVault';
+import { extractCbzPageUrls } from '../services/archiveParser';
+import {
+  fetchKomgaSeriesPages,
+  fetchMangaDexChapterPages,
+  fetchMangaDexChapters,
+} from '../services/api';
 
 interface MangaReaderProps {
   book: LibraryBook;
@@ -27,13 +34,36 @@ type RotationLock = 'auto' | 'portrait' | 'landscape';
  * High-craft bespoke B&W ink & halftone manga page renderer.
  * Renders dynamic multi-panel Japanese cyberpunk artwork with speech bubbles & SFX.
  */
+interface RealMangaPage extends MangaPageSpec {
+  imageUrl?: string;
+}
+
 const MangaPageCanvas: React.FC<{
-  page: MangaPageSpec;
+  page: RealMangaPage;
   contrastBoost: number;
   trimMargins: boolean;
   splitHalf?: 'right' | 'left' | null;
   thumbnail?: boolean;
 }> = ({ page, contrastBoost, trimMargins, splitHalf = null, thumbnail = false }) => {
+  if (page.imageUrl) {
+    return (
+      <div
+        className={`relative bg-[#09090B] overflow-hidden select-none flex items-center justify-center ${
+          trimMargins ? 'p-0' : thumbnail ? 'p-0.5' : 'p-1 sm:p-2'
+        } ${thumbnail ? 'h-full w-9' : 'w-full h-full'}`}
+        style={{ filter: `contrast(${contrastBoost}%)` }}
+      >
+        <img
+          src={page.imageUrl}
+          alt={`Page ${page.pageNumber}`}
+          loading={thumbnail ? 'lazy' : 'eager'}
+          draggable={false}
+          className="max-w-full max-h-full w-auto h-full object-contain"
+        />
+      </div>
+    );
+  }
+
   const isSpread = !!page.isDoubleSpread && !splitHalf;
   const viewBox =
     splitHalf === 'right'
@@ -283,7 +313,90 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
   onClose,
   onUpdateProgress,
 }) => {
-  const pages = useMemo(() => book.mangaPages ?? [], [book.mangaPages]);
+  const [imageUrls, setImageUrls] = useState<string[]>(book.pageImageUrls ?? []);
+  const [loadingPages, setLoadingPages] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const createdObjectUrls: string[] = [];
+
+    if (book.pageImageUrls && book.pageImageUrls.length > 0) {
+      setImageUrls(book.pageImageUrls);
+      setPageError(null);
+      return;
+    }
+
+    setLoadingPages(true);
+    setPageError(null);
+
+    void (async () => {
+      try {
+        const blob = await getVaultBlob(book.id);
+        if (blob) {
+          const urls = await extractCbzPageUrls(blob);
+          createdObjectUrls.push(...urls);
+          if (!cancelled) {
+            if (urls.length > 0) setImageUrls(urls);
+            else setPageError('No image pages found inside this CBZ archive.');
+          }
+          return;
+        }
+
+        if (book.komgaSeriesId) {
+          const urls = await fetchKomgaSeriesPages(book.komgaSeriesId);
+          if (!cancelled) {
+            if (urls.length > 0) setImageUrls(urls);
+            else setPageError('No readable pages found on Komga for this series.');
+          }
+          return;
+        }
+
+        if (book.mangadexMangaId) {
+          const chapters = await fetchMangaDexChapters(book.mangadexMangaId);
+          if (chapters.length > 0) {
+            const urls = await fetchMangaDexChapterPages(chapters[0].id);
+            if (!cancelled) {
+              if (urls.length > 0) setImageUrls(urls);
+              else setPageError('MangaDex returned no pages for this chapter.');
+            }
+            return;
+          }
+        }
+
+        if (!cancelled && (!book.mangaPages || book.mangaPages.length === 0)) {
+          setPageError('No local CBZ archive or remote manga stream available for this title.');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setPageError(err instanceof Error ? err.message : 'Unable to load manga pages.');
+        }
+      } finally {
+        if (!cancelled) setLoadingPages(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      for (const u of createdObjectUrls) {
+        URL.revokeObjectURL(u);
+      }
+    };
+  }, [book.id, book.komgaSeriesId, book.mangadexMangaId, book.pageImageUrls, book.mangaPages]);
+
+  const pages = useMemo<RealMangaPage[]>(() => {
+    if (imageUrls.length > 0) {
+      return imageUrls.map((url, idx) => ({
+        id: `${book.id}-p-${idx + 1}`,
+        pageNumber: idx + 1,
+        chapterTitle: `${book.title} · Page ${idx + 1}`,
+        sceneType: 'cityscape',
+        bubbles: [],
+        imageUrl: url,
+      }));
+    }
+    return book.mangaPages ?? [];
+  }, [imageUrls, book.id, book.title, book.mangaPages]);
   const [pageIdx, setPageIdx] = useState(0);
   const [spreadHalfStep, setSpreadHalfStep] = useState<'right' | 'left'>('right');
   const [direction, setDirection] = useState<ReadDirection>('rtl');
@@ -438,7 +551,24 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
   };
 
   if (!activePage) {
-    return null;
+    return (
+      <div className="fixed inset-0 z-50 bg-[#05060C] text-white flex flex-col items-center justify-center p-6 text-center gap-4">
+        <button
+          type="button"
+          onClick={onClose}
+          className="fixed top-4 left-4 min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center hover:bg-white/10 cursor-pointer"
+          aria-label="Exit Manga Reader"
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <p className="text-base font-bold">{book.title}</p>
+        <p className="text-sm text-slate-400 max-w-md">
+          {loadingPages
+            ? 'Unpacking manga pages...'
+            : pageError || 'No readable pages available for this title.'}
+        </p>
+      </div>
+    );
   }
 
   return (

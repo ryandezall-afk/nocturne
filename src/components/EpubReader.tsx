@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { BookmarkItem, HighlightItem, LibraryBook } from '../types/nocturne';
 import { OFFLINE_DICTIONARY } from '../data/mockData';
+import { getVaultBlob } from '../services/localVault';
+import { parseEpubBlob } from '../services/archiveParser';
 
 interface EpubReaderProps {
   book: LibraryBook;
@@ -96,18 +98,63 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
   onRemoveHighlight,
   onToggleBookmark,
 }) => {
+  const [loadedChapters, setLoadedChapters] = useState(book.chapters ?? []);
+  const [loadingEpub, setLoadingEpub] = useState(false);
+  const [epubError, setEpubError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (book.chapters && book.chapters.length > 0) {
+      setLoadedChapters(book.chapters);
+      setEpubError(null);
+      return;
+    }
+
+    setLoadingEpub(true);
+    setEpubError(null);
+    void (async () => {
+      try {
+        const blob = await getVaultBlob(book.id);
+        if (!blob) {
+          if (!cancelled) {
+            setEpubError('No local EPUB file cached for this title. Download or import an .epub file to read.');
+          }
+          return;
+        }
+        const parsed = await parseEpubBlob(blob, book.title);
+        if (!cancelled) {
+          setLoadedChapters(parsed.chapters);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setEpubError(err instanceof Error ? err.message : 'Unable to parse EPUB archive.');
+        }
+      } finally {
+        if (!cancelled) setLoadingEpub(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [book.id, book.title, book.chapters]);
+
   const chapters = useMemo(
     () =>
-      book.chapters && book.chapters.length > 0
-        ? book.chapters
+      loadedChapters.length > 0
+        ? loadedChapters
         : [
             {
-              id: 'fallback-1',
-              title: 'Chapter 1',
-              paragraphs: [book.synopsis],
+              id: 'empty-1',
+              title: loadingEpub ? 'Opening EPUB...' : book.title,
+              paragraphs: [
+                loadingEpub
+                  ? 'Unpacking EPUB chapters from your local vault...'
+                  : epubError || book.synopsis || 'No readable chapters found.',
+              ],
             },
           ],
-    [book]
+    [loadedChapters, loadingEpub, epubError, book.title, book.synopsis]
   );
 
   // Typography & Layout controls
