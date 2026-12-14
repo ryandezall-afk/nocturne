@@ -1,0 +1,874 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Columns2,
+  Contrast,
+  Crop,
+  Maximize2,
+  RotateCw,
+  Settings2,
+  Square,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { LibraryBook, MangaPageSpec } from '../types/nocturne';
+
+interface MangaReaderProps {
+  book: LibraryBook;
+  onClose: () => void;
+  onUpdateProgress: (bookId: string, progress: number) => void;
+}
+
+type ReadDirection = 'rtl' | 'ltr' | 'webtoon';
+type RotationLock = 'auto' | 'portrait' | 'landscape';
+
+/**
+ * High-craft bespoke B&W ink & halftone manga page renderer.
+ * Renders dynamic multi-panel Japanese cyberpunk artwork with speech bubbles & SFX.
+ */
+const MangaPageCanvas: React.FC<{
+  page: MangaPageSpec;
+  contrastBoost: number;
+  trimMargins: boolean;
+  splitHalf?: 'right' | 'left' | null;
+  thumbnail?: boolean;
+}> = ({ page, contrastBoost, trimMargins, splitHalf = null, thumbnail = false }) => {
+  const isSpread = !!page.isDoubleSpread && !splitHalf;
+  const viewBox =
+    splitHalf === 'right'
+      ? '400 0 400 560'
+      : splitHalf === 'left'
+      ? '0 0 400 560'
+      : isSpread
+      ? '0 0 800 560'
+      : '0 0 400 560';
+
+  const W = isSpread ? 800 : 400;
+  const H = 560;
+
+  return (
+    <div
+      className={`relative bg-[#F7F7F5] text-[#09090B] overflow-hidden select-none ${
+        trimMargins ? 'p-0' : thumbnail ? 'p-0.5' : 'p-2 sm:p-3'
+      }`}
+      style={{
+        filter: `contrast(${contrastBoost}%)`,
+        aspectRatio: isSpread ? '800 / 560' : '400 / 560',
+      }}
+    >
+      <svg
+        viewBox={viewBox}
+        className="w-full h-full block bg-[#FAF9F5]"
+        preserveAspectRatio="xMidYMid meet"
+      >
+        <defs>
+          <pattern
+            id={`dots-${page.id}-${thumbnail ? 't' : 'f'}`}
+            width="6"
+            height="6"
+            patternUnits="userSpaceOnUse"
+          >
+            <circle cx="2" cy="2" r="1.2" fill="#18181B" opacity="0.22" />
+          </pattern>
+          <pattern
+            id={`hatch-${page.id}-${thumbnail ? 't' : 'f'}`}
+            width="8"
+            height="8"
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(35)"
+          >
+            <line x1="0" y1="0" x2="0" y2="8" stroke="#09090B" strokeWidth="1.2" opacity="0.24" />
+          </pattern>
+        </defs>
+
+        {/* Outer Manga Ink Border */}
+        <rect
+          x="10"
+          y="10"
+          width={W - 20}
+          height={H - 20}
+          fill="#FFFFFF"
+          stroke="#09090B"
+          strokeWidth="4"
+        />
+
+        {/* Dynamic Scene Panels */}
+        {page.sceneType === 'cityscape' && (
+          <>
+            <rect x="20" y="20" width="360" height="290" fill="#111217" stroke="#09090B" strokeWidth="3" />
+            <rect x="20" y="20" width="360" height="290" fill={`url(#dots-${page.id}-${thumbnail ? 't' : 'f'})`} />
+            {/* Megastructure towers */}
+            <rect x="42" y="120" width="44" height="190" fill="#09090B" stroke="#E4E4E7" strokeWidth="1.5" />
+            <rect x="96" y="72" width="62" height="238" fill="#18181B" stroke="#F4F4F5" strokeWidth="1.5" />
+            <rect x="172" y="102" width="54" height="208" fill="#09090B" stroke="#E4E4E7" strokeWidth="1.5" />
+            <rect x="240" y="54" width="76" height="256" fill="#18181B" stroke="#F4F4F5" strokeWidth="1.5" />
+            <circle cx="198" cy="70" r="24" fill="#FAF9F5" />
+            {/* Lower two action panels */}
+            <rect x="20" y="324" width="172" height="216" fill={`url(#hatch-${page.id}-${thumbnail ? 't' : 'f'})`} stroke="#09090B" strokeWidth="3" />
+            <polygon points="36,520 112,354 176,520" fill="#09090B" />
+            <rect x="204" y="324" width="176" height="216" fill="#09090B" stroke="#09090B" strokeWidth="3" />
+            <line x1="204" y1="432" x2="380" y2="390" stroke="#FAF9F5" strokeWidth="3" />
+            <circle cx="292" cy="432" r="34" fill="none" stroke="#FAF9F5" strokeWidth="2.5" />
+          </>
+        )}
+
+        {(page.sceneType === 'spread-bridge' || page.sceneType === 'spread-megastructure') && (
+          <>
+            <rect x="20" y="20" width="760" height="520" fill="#0E0F14" stroke="#09090B" strokeWidth="4" />
+            <rect x="20" y="20" width="760" height="520" fill={`url(#dots-${page.id}-${thumbnail ? 't' : 'f'})`} />
+            {/* Dramatic perspective speedlines & bridge/megastructure spans */}
+            {Array.from({ length: 18 }, (_, i) => (
+              <line
+                key={i}
+                x1="400"
+                y1="260"
+                x2={i * 48}
+                y2={i % 2 === 0 ? 20 : 540}
+                stroke="#FAF9F5"
+                strokeWidth="1.2"
+                opacity="0.32"
+              />
+            ))}
+            <polygon points="20,440 400,260 780,440 780,540 20,540" fill="#18181B" stroke="#FAF9F5" strokeWidth="2.5" />
+            <line x1="20" y1="360" x2="780" y2="360" stroke="#FAF9F5" strokeWidth="3" />
+            <rect x="140" y="88" width="120" height="272" fill="#09090B" stroke="#FAF9F5" strokeWidth="2" />
+            <rect x="540" y="64" width="134" height="296" fill="#09090B" stroke="#FAF9F5" strokeWidth="2" />
+            <circle cx="400" cy="240" r="68" fill="#FAF9F5" />
+            <circle cx="400" cy="240" r="46" fill="#09090B" />
+            {/* Center gutter crease */}
+            <line x1="400" y1="10" x2="400" y2="550" stroke="#09090B" strokeWidth="3" strokeDasharray="6 4" opacity="0.5" />
+          </>
+        )}
+
+        {page.sceneType !== 'cityscape' &&
+          page.sceneType !== 'spread-bridge' &&
+          page.sceneType !== 'spread-megastructure' && (
+            <>
+              {/* Top Wide Panel */}
+              <rect x="20" y="20" width="360" height="190" fill={`url(#dots-${page.id}-${thumbnail ? 't' : 'f'})`} stroke="#09090B" strokeWidth="3" />
+              <path
+                d="M20 170 L145 78 L250 142 L380 56 L380 210 L20 210 Z"
+                fill="#111217"
+              />
+              <circle cx="292" cy="86" r="22" fill="#FFFFFF" stroke="#09090B" strokeWidth="3" />
+              {/* Middle Dramatic Diagonal Split */}
+              <polygon
+                points="20,224 380,224 380,350 20,392"
+                fill="#09090B"
+                stroke="#09090B"
+                strokeWidth="3"
+              />
+              <line x1="20" y1="316" x2="380" y2="262" stroke="#FAF9F5" strokeWidth="4" />
+              <line x1="20" y1="336" x2="380" y2="288" stroke="#FAF9F5" strokeWidth="1.5" />
+              {/* Bottom Character / Action Panel */}
+              <polygon
+                points="20,406 380,364 380,540 20,540"
+                fill={`url(#hatch-${page.id}-${thumbnail ? 't' : 'f'})`}
+                stroke="#09090B"
+                strokeWidth="3"
+              />
+              <circle cx="195" cy="466" r="54" fill="#FFFFFF" stroke="#09090B" strokeWidth="3.5" />
+              <path d="M164 460 Q195 432 226 460" fill="none" stroke="#09090B" strokeWidth="4" />
+              <rect x="176" y="472" width="38" height="12" fill="#09090B" />
+            </>
+          )}
+
+        {/* Stylized Manga SFX */}
+        {!thumbnail && page.sfx && (
+          <text
+            x={W / 2}
+            y={H / 2 + 12}
+            textAnchor="middle"
+            fontSize="30"
+            fontWeight="900"
+            letterSpacing="4"
+            fill="#FFFFFF"
+            stroke="#09090B"
+            strokeWidth="5"
+            paintOrder="stroke"
+          >
+            {page.sfx}
+          </text>
+        )}
+
+        {/* Chapter/Scene Caption Box */}
+        {!thumbnail && page.caption && (
+          <g>
+            <rect
+              x="28"
+              y="28"
+              width={Math.min(W - 56, page.caption.length * 7.8 + 20)}
+              height="26"
+              fill="#09090B"
+            />
+            <text
+              x="38"
+              y="45"
+              fill="#FFFFFF"
+              fontSize="11"
+              fontFamily="JetBrains Mono, monospace"
+              fontWeight="700"
+            >
+              {page.caption}
+            </text>
+          </g>
+        )}
+
+        {/* Speech Bubbles */}
+        {!thumbnail &&
+          page.bubbles.map((b, idx) => {
+            const bx = (b.x / 100) * W;
+            const by = (b.y / 100) * H;
+            const boxW = Math.min(182, Math.max(122, b.text.length * 3.1));
+            const clampedX = Math.max(boxW / 2 + 18, Math.min(W - boxW / 2 - 18, bx));
+            const clampedY = Math.max(54, Math.min(H - 54, by));
+            return (
+              <g key={idx}>
+                <rect
+                  x={clampedX - boxW / 2}
+                  y={clampedY - 30}
+                  width={boxW}
+                  height="60"
+                  rx="18"
+                  fill="#FFFFFF"
+                  stroke="#09090B"
+                  strokeWidth="2.5"
+                />
+                <foreignObject
+                  x={clampedX - boxW / 2 + 8}
+                  y={clampedY - 26}
+                  width={boxW - 16}
+                  height="52"
+                >
+                  <div
+                    style={{
+                      fontSize: '10px',
+                      lineHeight: '1.25',
+                      fontWeight: 700,
+                      color: '#09090B',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      textAlign: 'center',
+                      height: '100%',
+                    }}
+                  >
+                    {b.text}
+                  </div>
+                </foreignObject>
+              </g>
+            );
+          })}
+
+        {/* Page Number Folio */}
+        <text
+          x={W - 22}
+          y={H - 18}
+          textAnchor="end"
+          fontSize="10"
+          fontFamily="JetBrains Mono, monospace"
+          fontWeight="700"
+          fill="#52525B"
+        >
+          {String(page.pageNumber).padStart(2, '0')}
+        </text>
+      </svg>
+    </div>
+  );
+};
+
+export const MangaReader: React.FC<MangaReaderProps> = ({
+  book,
+  onClose,
+  onUpdateProgress,
+}) => {
+  const pages = useMemo(() => book.mangaPages ?? [], [book.mangaPages]);
+  const [pageIdx, setPageIdx] = useState(0);
+  const [spreadHalfStep, setSpreadHalfStep] = useState<'right' | 'left'>('right');
+  const [direction, setDirection] = useState<ReadDirection>('rtl');
+  const [dualSpreadEnabled, setDualSpreadEnabled] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth >= 768
+  );
+  const [isWideViewport, setIsWideViewport] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth >= 768
+  );
+  const [hudVisible, setHudVisible] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Display & Zoom states
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [contrastBoost, setContrastBoost] = useState(108);
+  const [trimMargins, setTrimMargins] = useState(false);
+  const [rotationLock, setRotationLock] = useState<RotationLock>('auto');
+
+  const lastTapRef = useRef<number>(0);
+  const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const touchSwipeStartX = useRef<number | null>(null);
+
+  useEffect(() => {
+    const onResize = () => {
+      const wide = window.innerWidth >= 768;
+      setIsWideViewport(wide);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Memory Pre-fetching Engine: Pre-loads 3 pages ahead & 1 page behind
+  const prefetchedIndices = useMemo(() => {
+    const set = new Set<number>();
+    for (let offset = -1; offset <= 3; offset++) {
+      const idx = pageIdx + offset;
+      if (idx >= 0 && idx < pages.length) set.add(idx);
+    }
+    return set;
+  }, [pageIdx, pages.length]);
+
+  const activePage = pages[pageIdx] ?? pages[0];
+  const isDualMode =
+    direction !== 'webtoon' &&
+    dualSpreadEnabled &&
+    (rotationLock === 'landscape' || (rotationLock === 'auto' && isWideViewport));
+
+  const nextPageCandidate =
+    isDualMode && !activePage?.isDoubleSpread && pageIdx + 1 < pages.length && !pages[pageIdx + 1]?.isDoubleSpread
+      ? pages[pageIdx + 1]
+      : null;
+
+  const isMobileSplitSpread = !isDualMode && !!activePage?.isDoubleSpread;
+
+  // Report reading progress back to Library
+  useEffect(() => {
+    if (pages.length === 0) return;
+    const pct = Math.round(((pageIdx + 1) / pages.length) * 100);
+    onUpdateProgress(book.id, pct);
+  }, [pageIdx, pages.length, book.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const goForward = () => {
+    if (isMobileSplitSpread) {
+      const firstHalf = direction === 'rtl' ? 'right' : 'left';
+      const secondHalf = direction === 'rtl' ? 'left' : 'right';
+      if (spreadHalfStep === firstHalf) {
+        setSpreadHalfStep(secondHalf);
+        return;
+      }
+    }
+    const step = nextPageCandidate ? 2 : 1;
+    setPageIdx((p) => Math.min(pages.length - 1, p + step));
+    setSpreadHalfStep(direction === 'rtl' ? 'right' : 'left');
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const goBackward = () => {
+    if (isMobileSplitSpread) {
+      const firstHalf = direction === 'rtl' ? 'right' : 'left';
+      const secondHalf = direction === 'rtl' ? 'left' : 'right';
+      if (spreadHalfStep === secondHalf) {
+        setSpreadHalfStep(firstHalf);
+        return;
+      }
+    }
+    const step = isDualMode ? 2 : 1;
+    setPageIdx((p) => Math.max(0, p - step));
+    setSpreadHalfStep(direction === 'rtl' ? 'right' : 'left');
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  // Keyboard support respecting RTL/LTR
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (settingsOpen) setSettingsOpen(false);
+        else onClose();
+      } else if (e.key === 'ArrowLeft') {
+        if (direction === 'rtl') goForward();
+        else goBackward();
+      } else if (e.key === 'ArrowRight') {
+        if (direction === 'rtl') goBackward();
+        else goForward();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  // Tap Zones (30% Left / 40% Center / 30% Right) + Double-Tap Panel Zoom
+  const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const now = Date.now();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / rect.width;
+    const relY = (e.clientY - rect.top) / rect.height;
+
+    if (now - lastTapRef.current < 280) {
+      // Double-tap zoom to panel!
+      lastTapRef.current = 0;
+      if (zoom > 1.05) {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      } else {
+        setZoom(2.1);
+        setPan({
+          x: Math.max(-180, Math.min(180, (0.5 - relX) * rect.width * 0.7)),
+          y: Math.max(-200, Math.min(200, (0.5 - relY) * rect.height * 0.7)),
+        });
+      }
+      return;
+    }
+    lastTapRef.current = now;
+
+    if (zoom > 1.05) return; // Don't flip page while zoomed in
+    if (direction === 'webtoon') {
+      setHudVisible((v) => !v);
+      return;
+    }
+
+    if (relX < 0.3) {
+      if (direction === 'rtl') goForward();
+      else goBackward();
+    } else if (relX > 0.7) {
+      if (direction === 'rtl') goBackward();
+      else goForward();
+    } else {
+      setHudVisible((v) => !v);
+    }
+  };
+
+  if (!activePage) {
+    return null;
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-[#05060C] text-white flex flex-col select-none">
+      {/* Top Overlay HUD */}
+      <header
+        className={`fixed top-0 inset-x-0 z-30 bg-[#0B0D17]/88 backdrop-blur-md border-b border-[#252B4A] transition-all duration-200 ${
+          hudVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="max-w-6xl mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Exit Manga Reader"
+              className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center hover:bg-white/10 cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <p className="text-sm font-bold truncate">{book.title}</p>
+              <p className="text-[11px] font-mono-tech text-[#C084FC] truncate">
+                {activePage.chapterTitle} · {direction.toUpperCase()}
+                {isMobileSplitSpread
+                  ? ` · Spread ${spreadHalfStep === (direction === 'rtl' ? 'right' : 'left') ? '1/2' : '2/2'}`
+                  : ''}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Quick Direction Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                const nextDir: ReadDirection =
+                  direction === 'rtl' ? 'webtoon' : direction === 'webtoon' ? 'ltr' : 'rtl';
+                setDirection(nextDir);
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              }}
+              className="min-h-[36px] px-2.5 rounded-lg bg-[#161B36] border border-[#2D3359] text-[11px] font-mono-tech text-[#00F2FE] cursor-pointer"
+            >
+              {direction === 'rtl' ? 'RTL Manga' : direction === 'webtoon' ? 'Webtoon' : 'LTR Comic'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(3, +(z + 0.5).toFixed(1)))}
+              aria-label="Zoom in"
+              className="min-w-[38px] min-h-[38px] rounded-xl hover:bg-white/10 flex items-center justify-center cursor-pointer"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              }}
+              aria-label="Reset zoom"
+              className="min-w-[38px] min-h-[38px] rounded-xl hover:bg-white/10 flex items-center justify-center cursor-pointer"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen((v) => !v)}
+              aria-label="Manga display settings"
+              className={`min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center cursor-pointer ${
+                settingsOpen ? 'bg-violet-500/25 text-[#C084FC]' : 'hover:bg-white/10'
+              }`}
+            >
+              <Settings2 className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Settings Popover */}
+      {settingsOpen && (
+        <div
+          className="fixed top-14 inset-x-0 z-40 bg-[#10142A]/95 backdrop-blur-xl border-b border-violet-500/45 shadow-2xl"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="max-w-3xl mx-auto p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-bold text-white">
+                Engine B · Manga &amp; Comic Controls
+              </span>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="min-w-[34px] min-h-[34px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              {/* Reading Mode */}
+              <div className="space-y-1.5">
+                <p className="text-xs text-slate-400 font-semibold">Reading Mode</p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'rtl', label: 'RTL' },
+                      { id: 'ltr', label: 'LTR' },
+                      { id: 'webtoon', label: 'Webtoon' },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setDirection(m.id)}
+                      className={`min-h-[36px] rounded-lg text-xs font-semibold border cursor-pointer ${
+                        direction === m.id
+                          ? 'bg-violet-500/25 border-[#A855F7] text-white'
+                          : 'border-[#2D3359] text-slate-400'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Rotation Lock */}
+              <div className="space-y-1.5">
+                <p className="text-xs text-slate-400 font-semibold flex items-center gap-1">
+                  <RotateCw className="w-3.5 h-3.5" /> Rotation Lock
+                </p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(['auto', 'portrait', 'landscape'] as RotationLock[]).map((rot) => (
+                    <button
+                      key={rot}
+                      type="button"
+                      onClick={() => setRotationLock(rot)}
+                      className={`min-h-[36px] rounded-lg text-xs font-semibold capitalize border cursor-pointer ${
+                        rotationLock === rot
+                          ? 'bg-cyan-500/20 border-[#00F2FE] text-[#00F2FE]'
+                          : 'border-[#2D3359] text-slate-400'
+                      }`}
+                    >
+                      {rot}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Dual-Page Spread & Page Trim */}
+              <div className="space-y-1.5">
+                <p className="text-xs text-slate-400 font-semibold">Spread &amp; Trim</p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDualSpreadEnabled((v) => !v)}
+                    className={`min-h-[36px] px-2 rounded-lg text-xs font-semibold border flex items-center justify-center gap-1 cursor-pointer ${
+                      dualSpreadEnabled
+                        ? 'bg-violet-500/25 border-[#A855F7] text-white'
+                        : 'border-[#2D3359] text-slate-400'
+                    }`}
+                  >
+                    {dualSpreadEnabled ? <Columns2 className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
+                    <span>2-Page</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTrimMargins((v) => !v)}
+                    className={`min-h-[36px] px-2 rounded-lg text-xs font-semibold border flex items-center justify-center gap-1 cursor-pointer ${
+                      trimMargins
+                        ? 'bg-cyan-500/20 border-[#00F2FE] text-[#00F2FE]'
+                        : 'border-[#2D3359] text-slate-400'
+                    }`}
+                  >
+                    <Crop className="w-3.5 h-3.5" />
+                    <span>Trim</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Contrast Booster & Pre-fetch Buffer */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#22263F] items-center">
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs font-mono-tech">
+                  <span className="flex items-center gap-1.5 text-slate-300">
+                    <Contrast className="w-3.5 h-3.5 text-[#00F2FE]" /> Ink Contrast Booster
+                  </span>
+                  <span className="text-[#00F2FE]">{contrastBoost}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={90}
+                  max={145}
+                  value={contrastBoost}
+                  onChange={(e) => setContrastBoost(Number(e.target.value))}
+                  className="w-full nocturne-range"
+                />
+              </div>
+
+              <div className="text-xs font-mono-tech text-slate-400 flex items-center justify-between bg-[#0B0E1D] px-3 py-2 rounded-xl border border-[#22263F]">
+                <span>Pre-Fetch Buffer (-1 / +3)</span>
+                <span className="text-[#00E676]">
+                  {prefetchedIndices.size} Pages Ready
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Manga Stage */}
+      {direction === 'webtoon' ? (
+        /* Continuous Vertical Infinite Scroll Mode */
+        <main
+          className="flex-1 overflow-y-auto pt-14 pb-28"
+          onClick={() => setHudVisible((v) => !v)}
+        >
+          <div className="max-w-2xl mx-auto space-y-1.5 px-1 sm:px-4">
+            {pages.map((p) => (
+              <div key={p.id} className="w-full shadow-2xl">
+                <MangaPageCanvas
+                  page={p}
+                  contrastBoost={contrastBoost}
+                  trimMargins={trimMargins}
+                />
+              </div>
+            ))}
+          </div>
+        </main>
+      ) : (
+        /* Paginated RTL / LTR Canvas with Zoom, Pan, and Tap-Zones */
+        <main
+          className="flex-1 overflow-hidden flex items-center justify-center relative cursor-pointer"
+          onClick={handleStageClick}
+          onWheel={(e) => {
+            if (e.ctrlKey || e.metaKey) {
+              e.preventDefault();
+              setZoom((z) => Math.max(1, Math.min(3, +(z - e.deltaY * 0.002).toFixed(2))));
+            }
+          }}
+          onPointerDown={(e) => {
+            touchSwipeStartX.current = e.clientX;
+            if (zoom > 1.05) {
+              dragStartRef.current = {
+                x: e.clientX,
+                y: e.clientY,
+                panX: pan.x,
+                panY: pan.y,
+              };
+            }
+          }}
+          onPointerMove={(e) => {
+            if (dragStartRef.current && zoom > 1.05) {
+              const dx = e.clientX - dragStartRef.current.x;
+              const dy = e.clientY - dragStartRef.current.y;
+              setPan({
+                x: Math.max(-260, Math.min(260, dragStartRef.current.panX + dx)),
+                y: Math.max(-260, Math.min(260, dragStartRef.current.panY + dy)),
+              });
+            }
+          }}
+          onPointerUp={(e) => {
+            dragStartRef.current = null;
+            if (zoom <= 1.05 && touchSwipeStartX.current !== null) {
+              const dx = e.clientX - touchSwipeStartX.current;
+              touchSwipeStartX.current = null;
+              if (Math.abs(dx) > 55) {
+                if (direction === 'rtl') {
+                  if (dx > 0) goForward();
+                  else goBackward();
+                } else {
+                  if (dx < 0) goForward();
+                  else goBackward();
+                }
+              }
+            }
+          }}
+        >
+          <div
+            className="flex items-center justify-center gap-0.5 transition-transform duration-150 ease-out max-w-full max-h-full px-1 sm:px-4"
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+            }}
+          >
+            {isDualMode && nextPageCandidate ? (
+              /* Dual-Page Spread on Tablet Landscape (RTL puts page N on right, N+1 on left) */
+              <div className="flex items-center justify-center gap-1 max-h-[80dvh]">
+                {direction === 'rtl' ? (
+                  <>
+                    <div className="h-[74dvh] max-w-[46vw]">
+                      <MangaPageCanvas
+                        page={nextPageCandidate}
+                        contrastBoost={contrastBoost}
+                        trimMargins={trimMargins}
+                      />
+                    </div>
+                    <div className="h-[74dvh] max-w-[46vw]">
+                      <MangaPageCanvas
+                        page={activePage}
+                        contrastBoost={contrastBoost}
+                        trimMargins={trimMargins}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="h-[74dvh] max-w-[46vw]">
+                      <MangaPageCanvas
+                        page={activePage}
+                        contrastBoost={contrastBoost}
+                        trimMargins={trimMargins}
+                      />
+                    </div>
+                    <div className="h-[74dvh] max-w-[46vw]">
+                      <MangaPageCanvas
+                        page={nextPageCandidate}
+                        contrastBoost={contrastBoost}
+                        trimMargins={trimMargins}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div
+                className={
+                  activePage.isDoubleSpread && !isMobileSplitSpread
+                    ? 'w-[94vw] max-w-5xl max-h-[78dvh]'
+                    : 'h-[76dvh] sm:h-[80dvh] max-w-[96vw]'
+                }
+              >
+                <MangaPageCanvas
+                  page={activePage}
+                  contrastBoost={contrastBoost}
+                  trimMargins={trimMargins}
+                  splitHalf={isMobileSplitSpread ? spreadHalfStep : null}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Subtle Tap Zone Hint when HUD visible */}
+          {hudVisible && zoom === 1 && (
+            <div className="pointer-events-none fixed inset-x-0 top-16 flex justify-center z-20">
+              <div className="px-3 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/10 text-[10px] font-mono-tech text-slate-300 flex items-center gap-2">
+                <Maximize2 className="w-3 h-3 text-[#C084FC]" />
+                <span>
+                  {direction === 'rtl'
+                    ? 'Tap Left: Next · Center: HUD · Right: Prev · Double-Tap: Zoom'
+                    : 'Tap Left: Prev · Center: HUD · Right: Next · Double-Tap: Zoom'}
+                </span>
+              </div>
+            </div>
+          )}
+        </main>
+      )}
+
+      {/* Discrete Bottom Page-Slider + Visual Thumbnail Tray Preview */}
+      <footer
+        className={`fixed bottom-0 inset-x-0 z-30 bg-[#0B0D17]/92 backdrop-blur-xl border-t border-[#252B4A] transition-all duration-200 ${
+          hudVisible ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="max-w-5xl mx-auto px-3 sm:px-5 py-2.5 space-y-2.5">
+          {/* Visual Thumbnail Tray */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            {pages.map((p, idx) => {
+              const isCurrent =
+                idx === pageIdx || (nextPageCandidate && idx === pageIdx + 1);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setPageIdx(idx);
+                    setSpreadHalfStep(direction === 'rtl' ? 'right' : 'left');
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  aria-label={`Jump to page ${p.pageNumber}`}
+                  className={`relative shrink-0 h-12 rounded-md overflow-hidden border-2 transition-all cursor-pointer ${
+                    isCurrent
+                      ? 'border-[#00F2FE] scale-105 shadow-[0_0_10px_rgba(0,242,254,0.5)]'
+                      : prefetchedIndices.has(idx)
+                      ? 'border-[#7F00FF]/60 opacity-85'
+                      : 'border-transparent opacity-50 hover:opacity-85'
+                  }`}
+                >
+                  <MangaPageCanvas
+                    page={p}
+                    contrastBoost={100}
+                    trimMargins
+                    thumbnail
+                  />
+                  <span className="absolute bottom-0 inset-x-0 bg-black/75 text-[9px] font-mono-tech text-center">
+                    {p.pageNumber}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Discrete Page Slider */}
+          <div className="flex items-center gap-3">
+            <span className="text-[11px] font-mono-tech text-[#00F2FE] shrink-0">
+              Pg {pageIdx + 1} / {pages.length}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(0, pages.length - 1)}
+              value={pageIdx}
+              onChange={(e) => {
+                setPageIdx(Number(e.target.value));
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              }}
+              aria-label="Manga page slider"
+              className="flex-1 nocturne-range"
+              dir={direction === 'rtl' ? 'rtl' : 'ltr'}
+            />
+            <span className="text-[11px] font-mono-tech text-slate-400 shrink-0 hidden sm:inline">
+              {activePage.chapterTitle}
+            </span>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+};

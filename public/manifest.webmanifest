@@ -1,0 +1,23 @@
+{
+  "name": "Nocturne",
+  "short_name": "Nocturne",
+  "description": "Self-hosted book, manga, and audiobook companion app.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0D17",
+  "theme_color": "#0B0D17",
+  "icons": [
+    {
+      "src": "/nocturne-logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/nocturne-logo.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

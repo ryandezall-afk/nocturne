@@ -1,0 +1,1199 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AppSettings,
+  AudioPlayerState,
+  BookmarkItem,
+  ConnectionMode,
+  DiscoverItem,
+  HighlightItem,
+  LibraryBook,
+  PowerOfSimpleSession,
+  QueueItem,
+  QueueOrigin,
+  SearchSource,
+  SeriesCollection,
+  SmartRoutingRules,
+  SourcePreset,
+  SourceReleaseOption,
+  StorageSnapshot,
+  TabId,
+  ToastMessage,
+} from './types/nocturne';
+import {
+  authService,
+  CreateSourceInput,
+  discoverService,
+  libraryService,
+  queueService,
+  storageService,
+  USE_MOCK_DATA,
+} from './services/api';
+import { DEFAULT_SMART_ROUTING } from './data/mockData';
+import { NavigationShell } from './components/NavigationShell';
+import { PowerOfSimpleModal } from './components/PowerOfSimpleModal';
+import { DiscoverScreen } from './components/DiscoverScreen';
+import { LibraryScreen } from './components/LibraryScreen';
+import { AudioScreen } from './components/AudioScreen';
+import { QueueScreen } from './components/QueueScreen';
+import { SettingsScreen, SettingsSubTab } from './components/SettingsScreen';
+import { EpubReader } from './components/EpubReader';
+import { MangaReader } from './components/MangaReader';
+
+const STORAGE_KEY = 'nocturne_companion_v2';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  appearance: 'dark',
+  textSize: 'default',
+  autoCacheActiveBooks: true,
+  autoOffloadFinishedManga: true,
+  wifiOnlySync: true,
+  smartRouting: DEFAULT_SMART_ROUTING,
+};
+
+const EMPTY_STORAGE_SNAPSHOT: StorageSnapshot = {
+  localCapacityGb: 128,
+  localBaselineEpubGb: 0,
+  localBaselineMangaGb: 0,
+  localBaselineAudioGb: 0,
+  localMountLabel: 'On-Device App Vault',
+  serverMountPath: '/mnt/media',
+  serverUsedTb: 0,
+  serverTotalTb: 0,
+};
+
+interface PersistedPreferences {
+  connectionMode: ConnectionMode;
+  session: PowerOfSimpleSession | null;
+  settings: AppSettings;
+  highlights: HighlightItem[];
+  bookmarks: BookmarkItem[];
+}
+
+function loadPreferences(): PersistedPreferences {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedPreferences>;
+      return {
+        connectionMode:
+          parsed.connectionMode === 'connected' && parsed.session
+            ? 'connected'
+            : 'standalone',
+        session: parsed.session ?? null,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...(parsed.settings ?? {}),
+          smartRouting: {
+            ...DEFAULT_SMART_ROUTING,
+            ...(parsed.settings?.smartRouting ?? {}),
+          },
+        },
+        highlights: parsed.highlights ?? [],
+        bookmarks: parsed.bookmarks ?? [],
+      };
+    }
+  } catch {
+    // Fallback to clean standalone defaults
+  }
+  return {
+    connectionMode: 'standalone',
+    session: null,
+    settings: DEFAULT_SETTINGS,
+    highlights: [],
+    bookmarks: [],
+  };
+}
+
+export default function App() {
+  const initialPrefs = useMemo(() => loadPreferences(), []);
+
+  const [activeTab, setActiveTab] = useState<TabId>('discover');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>(
+    initialPrefs.connectionMode
+  );
+  const [session, setSession] = useState<PowerOfSimpleSession | null>(initialPrefs.session);
+  const [connectModalOpen, setConnectModalOpen] = useState(false);
+
+  const [isLoadingData, setIsLoadingData] = useState(true);
+  const [sources, setSources] = useState<SearchSource[]>([]);
+  const [presets, setPresets] = useState<SourcePreset[]>([]);
+  const [catalog, setCatalog] = useState<DiscoverItem[]>([]);
+  const [library, setLibrary] = useState<LibraryBook[]>([]);
+  const [series, setSeries] = useState<SeriesCollection[]>([]);
+  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [storageSnapshot, setStorageSnapshot] = useState<StorageSnapshot>(
+    EMPTY_STORAGE_SNAPSHOT
+  );
+
+  const [settings, setSettings] = useState<AppSettings>(initialPrefs.settings);
+  const [highlights, setHighlights] = useState<HighlightItem[]>(initialPrefs.highlights);
+  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(initialPrefs.bookmarks);
+
+  const [activeReaderBookId, setActiveReaderBookId] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  const [audioPlayer, setAudioPlayer] = useState<AudioPlayerState>({
+    activeBookId: null,
+    isPlaying: false,
+    playbackRate: 1.0,
+    sleepTimerMinutes: null,
+    sleepTimerRemainingSec: null,
+    isSheetOpen: false,
+  });
+
+  const pushToast = useCallback((msg: Omit<ToastMessage, 'id'>) => {
+    setToast({ id: `toast-${Date.now()}`, ...msg });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3400);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  // Hydrate all screens through the typed API service layer
+  useEffect(() => {
+    let cancelled = false;
+    async function hydrate() {
+      setIsLoadingData(true);
+      try {
+        const [srcs, presetList, cat, lib, ser, q, snap] = await Promise.all([
+          discoverService.getSources(),
+          discoverService.getSourcePresets(),
+          discoverService.searchCatalog(),
+          libraryService.getLibrary(),
+          libraryService.getSeries(),
+          queueService.getQueue(),
+          storageService.getSnapshot(),
+        ]);
+        if (cancelled) return;
+        setSources(srcs);
+        setPresets(presetList);
+        setCatalog(cat);
+        setLibrary(lib);
+        setSeries(ser);
+        setQueue(q);
+        setStorageSnapshot(snap);
+        const firstLocalAudio = lib.find(
+          (b) => b.kind === 'audiobook' && (b.cachedLocally || b.location === 'local')
+        );
+        const firstAnyAudio = lib.find((b) => b.kind === 'audiobook');
+        setAudioPlayer((p) => ({
+          ...p,
+          activeBookId: p.activeBookId ?? firstLocalAudio?.id ?? firstAnyAudio?.id ?? null,
+        }));
+      } finally {
+        if (!cancelled) setIsLoadingData(false);
+      }
+    }
+    hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist user preferences, session, highlights, bookmarks
+  useEffect(() => {
+    try {
+      const payload: PersistedPreferences = {
+        connectionMode,
+        session,
+        settings,
+        highlights,
+        bookmarks,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors gracefully
+    }
+  }, [connectionMode, session, settings, highlights, bookmarks]);
+
+  // Sync Dark / Light / System appearance class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    const apply = () => {
+      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const shouldBeDark =
+        settings.appearance === 'dark' ||
+        (settings.appearance === 'system' && prefersDark);
+      root.classList.toggle('dark', shouldBeDark);
+    };
+    apply();
+    if (settings.appearance === 'system') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq.addEventListener('change', apply);
+      return () => mq.removeEventListener('change', apply);
+    }
+  }, [settings.appearance]);
+
+  // Sync Text Size scale on root html font-size
+  useEffect(() => {
+    const sizeMap: Record<AppSettings['textSize'], string> = {
+      system: '16px',
+      small: '14.5px',
+      default: '16px',
+      large: '17.5px',
+      xlarge: '19px',
+    };
+    document.documentElement.style.fontSize = sizeMap[settings.textSize] ?? '16px';
+  }, [settings.textSize]);
+
+  // Live Download Queue Simulation Engine (when USE_MOCK_DATA is active)
+  useEffect(() => {
+    if (!USE_MOCK_DATA) return;
+    const interval = window.setInterval(() => {
+      setQueue((prev) => {
+        const activePredicate = (q: QueueItem) =>
+          connectionMode === 'connected' || q.origin === 'device';
+        const hasDownloading = prev.some(
+          (q) => q.status === 'downloading' && activePredicate(q)
+        );
+        if (!hasDownloading) {
+          const firstQueuedIdx = prev.findIndex(
+            (q) => q.status === 'queued' && activePredicate(q)
+          );
+          if (firstQueuedIdx === -1) return prev;
+          return prev.map((item, idx) =>
+            idx === firstQueuedIdx
+              ? {
+                  ...item,
+                  status: 'downloading',
+                  speedMbps: +(2.8 + Math.random() * 2.4).toFixed(1),
+                  etaLabel: '00:22 left',
+                }
+              : item
+          );
+        }
+
+        const newlyCompleted: QueueItem[] = [];
+        const next = prev.map((item) => {
+          if (item.status !== 'downloading' || !activePredicate(item)) return item;
+          const step = item.kind === 'audiobook' ? 2.6 : 4.2;
+          const nextProg = Math.min(100, item.progress + step);
+          const nextSpeed = +(3.4 + Math.random() * 1.8).toFixed(1);
+          const remainingSec = Math.max(1, Math.round((100 - nextProg) / step));
+          if (nextProg >= 100) {
+            const doneItem: QueueItem = {
+              ...item,
+              status: 'completed',
+              progress: 100,
+              speedMbps: 0,
+              etaLabel: 'Completed',
+            };
+            newlyCompleted.push(doneItem);
+            return doneItem;
+          }
+          return {
+            ...item,
+            progress: nextProg,
+            speedMbps: nextSpeed,
+            etaLabel: `00:${String(remainingSec).padStart(2, '0')} left`,
+          };
+        });
+
+        if (newlyCompleted.length > 0) {
+          setLibrary((libPrev) => {
+            const additions: LibraryBook[] = [];
+            newlyCompleted.forEach((done) => {
+              const exists = libPrev.some(
+                (b) =>
+                  b.title.toLowerCase() === done.title.toLowerCase() &&
+                  b.format === done.format
+              );
+              if (!exists) {
+                const isAudio = done.format === 'M4B' || done.format === 'MP3';
+                const isManga = done.format === 'CBZ' || done.format === 'CBR';
+                const isDevice = done.origin === 'device';
+                additions.push({
+                  id: `lib-imp-${done.id}-${Date.now()}`,
+                  title: done.title,
+                  author: done.author,
+                  kind: isAudio ? 'audiobook' : isManga ? 'manga' : 'book',
+                  format: done.format,
+                  sizeLabel: done.sizeLabel,
+                  sizeMb: done.sizeMb,
+                  durationLabel: isAudio ? '12h 40m' : undefined,
+                  durationSeconds: isAudio ? 45600 : undefined,
+                  currentSeconds: isAudio ? 0 : undefined,
+                  currentChapter: isAudio ? 1 : undefined,
+                  totalChapters: isAudio ? 20 : undefined,
+                  progress: 0,
+                  statusLabel: 'NEW',
+                  coverTheme: done.coverTheme,
+                  location: isDevice ? 'local' : settings.autoCacheActiveBooks ? 'both' : 'server',
+                  cachedLocally: isDevice ? true : settings.autoCacheActiveBooks,
+                  bitrate: isAudio ? '128kbps' : undefined,
+                  synopsis: `Acquired from ${done.sourceName} and indexed into your Nocturne shelf.`,
+                  year: new Date().getFullYear(),
+                  lastOpenedAt: Date.now(),
+                  chapters: libPrev.find((b) => b.chapters)?.chapters,
+                  mangaPages: isManga
+                    ? libPrev.find((b) => b.kind === 'manga')?.mangaPages
+                    : undefined,
+                });
+              }
+            });
+            return additions.length > 0 ? [...additions, ...libPrev] : libPrev;
+          });
+        }
+
+        return next;
+      });
+    }, 1400);
+
+    return () => window.clearInterval(interval);
+  }, [connectionMode, settings.autoCacheActiveBooks]);
+
+  // Live Audiobook Playback Timer & Sleep Timer Engine
+  useEffect(() => {
+    if (!audioPlayer.isPlaying || !audioPlayer.activeBookId) return;
+    const interval = window.setInterval(() => {
+      setLibrary((prev) =>
+        prev.map((b) => {
+          if (b.id !== audioPlayer.activeBookId) return b;
+          const total = b.durationSeconds ?? 36000;
+          const nextSec = Math.min(total, (b.currentSeconds ?? 0) + audioPlayer.playbackRate);
+          const pct = Math.min(100, Math.round((nextSec / total) * 100));
+          return {
+            ...b,
+            currentSeconds: nextSec,
+            progress: pct,
+            statusLabel: pct >= 100 ? '100% DONE' : `${pct}% LISTENED`,
+          };
+        })
+      );
+
+      setAudioPlayer((prev) => {
+        if (prev.sleepTimerRemainingSec === null) return prev;
+        const nextRem = prev.sleepTimerRemainingSec - 1;
+        if (nextRem <= 0) {
+          return {
+            ...prev,
+            isPlaying: false,
+            sleepTimerMinutes: null,
+            sleepTimerRemainingSec: null,
+          };
+        }
+        return { ...prev, sleepTimerRemainingSec: nextRem };
+      });
+    }, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [audioPlayer.isPlaying, audioPlayer.activeBookId, audioPlayer.playbackRate]);
+
+  const audiobooks = useMemo(
+    () => library.filter((b) => b.kind === 'audiobook'),
+    [library]
+  );
+
+  const activeAudioTrack = useMemo(() => {
+    const visible =
+      connectionMode === 'connected'
+        ? audiobooks
+        : audiobooks.filter((b) => b.cachedLocally || b.location === 'local');
+    return visible.find((b) => b.id === audioPlayer.activeBookId) ?? visible[0] ?? null;
+  }, [audiobooks, audioPlayer.activeBookId, connectionMode]);
+
+  const activeQueueCount = useMemo(
+    () =>
+      queue.filter(
+        (q) =>
+          (connectionMode === 'connected' || q.origin === 'device') &&
+          (q.status === 'downloading' || q.status === 'queued' || q.status === 'paused')
+      ).length,
+    [queue, connectionMode]
+  );
+
+  const activeReaderBook = useMemo(
+    () => library.find((b) => b.id === activeReaderBookId) ?? null,
+    [library, activeReaderBookId]
+  );
+
+  // Unified Power of Simple Auth Handlers
+  const handleSignInCredentials = async (payload: {
+    serverUrl: string;
+    username: string;
+    password: string;
+  }) => {
+    const nextSession = await authService.signInWithCredentials(payload);
+    setSession(nextSession);
+    setConnectionMode('connected');
+    pushToast({
+      message: `Connected to ${nextSession.serverName}`,
+      detail: 'Readarr, Audiobookshelf & ProtonVPN unlocked.',
+      tone: 'emerald',
+    });
+  };
+
+  const handleSignInQr = async (token: string) => {
+    const nextSession = await authService.signInWithQr(token);
+    setSession(nextSession);
+    setConnectionMode('connected');
+    pushToast({
+      message: 'Quick Phone Sign-In complete',
+      detail: `Paired with ${nextSession.serverName} (${nextSession.latencyMs}ms)`,
+      tone: 'emerald',
+    });
+  };
+
+  const handleDemoQuickConnect = async () => {
+    const nextSession = await authService.demoQuickConnect();
+    setSession(nextSession);
+    setConnectionMode('connected');
+    pushToast({
+      message: 'Power of Simple Connected',
+      detail: 'Server indexers, Audiobookshelf & /mnt/media unlocked.',
+      tone: 'emerald',
+    });
+  };
+
+  const handleSwitchToStandalone = async () => {
+    await authService.disconnect();
+    setConnectionMode('standalone');
+    pushToast({
+      message: 'Switched to Standalone Mode',
+      detail: 'Using on-device vault & direct mirrors.',
+      tone: 'cyan',
+    });
+  };
+
+  const handleTestConnection = async () => {
+    if (!session) return;
+    const res = await authService.testConnection(session);
+    if (res.ok) {
+      setSession((prev) => (prev ? { ...prev, latencyMs: res.latencyMs } : prev));
+      pushToast({
+        message: `Home Server verified (${res.latencyMs}ms)`,
+        detail: 'Tailscale Mesh + ProtonVPN Killswitch active.',
+        tone: 'emerald',
+      });
+    } else {
+      pushToast({
+        message: 'Server unreachable',
+        detail: 'Check your Tailscale mesh or switch to Standalone Mode.',
+        tone: 'amber',
+      });
+    }
+  };
+
+  // Discover / Queue / Library Handlers
+  const handleToggleSource = (sourceId: string) => {
+    setSources((prev) =>
+      prev.map((s) => (s.id === sourceId ? { ...s, enabled: !s.enabled } : s))
+    );
+  };
+
+  const handleSelectAllSourcesByTier = (
+    tier: 'direct' | 'server',
+    enableAll: boolean
+  ) => {
+    setSources((prev) =>
+      prev.map((s) => (s.tier === tier ? { ...s, enabled: enableAll } : s))
+    );
+  };
+
+  const handleUpdateSmartRouting = (patch: Partial<SmartRoutingRules>) => {
+    setSettings((prev) => ({
+      ...prev,
+      smartRouting: { ...prev.smartRouting, ...patch },
+    }));
+  };
+
+  const handleMoveSourcePriority = (
+    sourceId: string,
+    direction: 'up' | 'down'
+  ) => {
+    setSources((prev) => {
+      const target = prev.find((s) => s.id === sourceId);
+      if (!target) return prev;
+      const sameTier = prev
+        .filter((s) => s.tier === target.tier)
+        .sort((a, b) => a.priority - b.priority);
+      const idx = sameTier.findIndex((s) => s.id === sourceId);
+      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (idx === -1 || swapIdx < 0 || swapIdx >= sameTier.length) return prev;
+
+      const reordered = [...sameTier];
+      [reordered[idx], reordered[swapIdx]] = [reordered[swapIdx], reordered[idx]];
+      const priorityMap = new Map(reordered.map((s, i) => [s.id, i + 1]));
+
+      return prev.map((s) =>
+        priorityMap.has(s.id) ? { ...s, priority: priorityMap.get(s.id)! } : s
+      );
+    });
+  };
+
+  const handleTestSource = async (source: SearchSource) => {
+    setSources((prev) =>
+      prev.map((s) => (s.id === source.id ? { ...s, status: 'testing' } : s))
+    );
+    const res = await discoverService.testSource(source);
+    setSources((prev) =>
+      prev.map((s) =>
+        s.id === source.id
+          ? { ...s, status: res.status, latencyMs: res.latencyMs }
+          : s
+      )
+    );
+    pushToast({
+      message:
+        res.status === 'online'
+          ? `${source.name} Online (${res.latencyMs}ms)`
+          : `${source.name} Test Failed`,
+      detail:
+        res.status === 'online'
+          ? 'Verified reachable for Smart Search.'
+          : 'Check the indexer URL or API key.',
+      tone: res.status === 'online' ? 'emerald' : 'amber',
+    });
+  };
+
+  const handleAddSource = async (input: CreateSourceInput) => {
+    const nextPriority =
+      sources.filter((s) => s.tier === input.tier).length + 1;
+    const created = await discoverService.createSource(input, nextPriority);
+    setSources((prev) => [...prev, created]);
+    pushToast({
+      message: `Added ${created.name}`,
+      detail: `Now active in Discover Smart Search (${created.tier === 'server' ? 'Server Indexer' : 'Direct Site'}).`,
+      tone: 'emerald',
+    });
+  };
+
+  const handleUpdateSource = async (updated: SearchSource) => {
+    const saved = await discoverService.updateSource(updated);
+    setSources((prev) => prev.map((s) => (s.id === saved.id ? saved : s)));
+    pushToast({
+      message: `Updated ${saved.name}`,
+      tone: 'cyan',
+    });
+  };
+
+  const handleDeleteSource = async (sourceId: string) => {
+    const target = sources.find((s) => s.id === sourceId);
+    await discoverService.deleteSource(sourceId);
+    setSources((prev) => {
+      const remaining = prev.filter((s) => s.id !== sourceId);
+      if (!target) return remaining;
+      const sameTier = remaining
+        .filter((s) => s.tier === target.tier)
+        .sort((a, b) => a.priority - b.priority);
+      const priorityMap = new Map(sameTier.map((s, i) => [s.id, i + 1]));
+      return remaining.map((s) =>
+        priorityMap.has(s.id) ? { ...s, priority: priorityMap.get(s.id)! } : s
+      );
+    });
+    pushToast({
+      message: target ? `Removed ${target.name}` : 'Source removed',
+      tone: 'amber',
+    });
+  };
+
+  const handleAddPreset = async (preset: SourcePreset) => {
+    if (preset.isProwlarrBundle) {
+      const bundleTargets = presets.filter(
+        (p) => !p.isProwlarrBundle && p.tier === 'server'
+      );
+      const existingNames = new Set(sources.map((s) => s.name.toLowerCase()));
+      const additions: SearchSource[] = [];
+      let nextPrio = sources.filter((s) => s.tier === 'server').length + 1;
+
+      for (const p of bundleTargets) {
+        if (existingNames.has(p.name.toLowerCase())) continue;
+        const created = await discoverService.createSource(
+          {
+            name: p.name,
+            subtitle: p.subtitle,
+            url: p.url,
+            tier: p.tier,
+            protocol: p.protocol,
+            mediaTypes: p.mediaTypes,
+            vpnProtected: p.vpnProtected,
+          },
+          nextPrio++
+        );
+        additions.push(created);
+      }
+
+      if (additions.length > 0) {
+        setSources((prev) => [...prev, ...additions]);
+        pushToast({
+          message: `Synced ${additions.length} Prowlarr indexers`,
+          detail: additions.map((a) => a.name).join(', '),
+          tone: 'emerald',
+        });
+      } else {
+        pushToast({
+          message: 'All Prowlarr indexers already synced',
+          tone: 'cyan',
+        });
+      }
+      return;
+    }
+
+    const nextPriority =
+      sources.filter((s) => s.tier === preset.tier).length + 1;
+    const created = await discoverService.createSource(
+      {
+        name: preset.name,
+        subtitle: preset.subtitle,
+        url: preset.url,
+        tier: preset.tier,
+        protocol: preset.protocol,
+        mediaTypes: preset.mediaTypes,
+        vpnProtected: preset.vpnProtected,
+      },
+      nextPriority
+    );
+    setSources((prev) => [...prev, created]);
+    pushToast({
+      message: `Added ${created.name}`,
+      detail: 'Active immediately in Discover Smart Search.',
+      tone: 'emerald',
+    });
+  };
+
+  const handleDownloadDiscoverItem = (
+    item: DiscoverItem,
+    target: QueueOrigin,
+    release?: SourceReleaseOption
+  ) => {
+    const hasActive = queue.some(
+      (q) => q.status === 'downloading' && q.origin === target
+    );
+    const newItem = queueService.buildQueueItem(item, target, hasActive, release);
+    setQueue((prev) => [newItem, ...prev]);
+    const sourceLabel = release?.sourceName ?? item.sourceName;
+    const formatLabel = release?.format ?? item.format;
+    pushToast({
+      message: 'Added to Queue',
+      detail:
+        target === 'server'
+          ? `${item.title} (${formatLabel}) via ${sourceLabel} · Home Server VPN`
+          : `${item.title} (${formatLabel}) via ${sourceLabel} · Direct to Device`,
+      tone: target === 'server' ? 'violet' : 'cyan',
+      actionLabel: 'View Queue',
+      onAction: () => setActiveTab('queue'),
+    });
+  };
+
+  const handleOpenBook = (book: LibraryBook) => {
+    if (book.kind === 'audiobook') {
+      setAudioPlayer((p) => ({ ...p, activeBookId: book.id, isPlaying: true }));
+      setActiveTab('audio');
+      return;
+    }
+    setActiveReaderBookId(book.id);
+  };
+
+  const handleUpdateBookProgress = useCallback((bookId: string, progress: number) => {
+    setLibrary((prev) =>
+      prev.map((b) => {
+        if (b.id !== bookId || b.progress === progress) return b;
+        const label =
+          progress >= 100
+            ? '100% DONE'
+            : progress <= 0
+            ? 'NEW'
+            : b.kind === 'audiobook'
+            ? `${progress}% LISTENED`
+            : `${progress}% READ`;
+        return { ...b, progress, statusLabel: label, lastOpenedAt: Date.now() };
+      })
+    );
+  }, []);
+
+  const handleTogglePinOffline = (bookId: string) => {
+    setLibrary((prev) =>
+      prev.map((b) => {
+        if (b.id !== bookId) return b;
+        const nextCached = !b.cachedLocally;
+        const nextLocation =
+          b.location === 'local' && !nextCached && connectionMode === 'connected'
+            ? 'server'
+            : nextCached && (b.location === 'server' || b.location === 'both')
+            ? 'both'
+            : !nextCached && b.location === 'both'
+            ? 'server'
+            : b.location;
+        return { ...b, cachedLocally: nextCached, location: nextLocation };
+      })
+    );
+    pushToast({
+      message: 'Offline pin updated',
+      tone: 'cyan',
+    });
+  };
+
+  const handleReorderQueue = (fromId: string, toId: string) => {
+    setQueue((prev) => {
+      const next = [...prev];
+      const fromIdx = next.findIndex((i) => i.id === fromId);
+      const toIdx = next.findIndex((i) => i.id === toId);
+      if (fromIdx === -1 || toIdx === -1) return prev;
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const handleMoveQueueStep = (id: string, direction: 'up' | 'down') => {
+    setQueue((prev) => {
+      const queuedIndices = prev
+        .map((item, idx) => (item.status === 'queued' ? idx : -1))
+        .filter((idx) => idx !== -1);
+      const posInQueued = queuedIndices.findIndex((idx) => prev[idx].id === id);
+      if (posInQueued === -1) return prev;
+      const targetPos = direction === 'up' ? posInQueued - 1 : posInQueued + 1;
+      if (targetPos < 0 || targetPos >= queuedIndices.length) return prev;
+      const next = [...prev];
+      const a = queuedIndices[posInQueued];
+      const b = queuedIndices[targetPos];
+      [next[a], next[b]] = [next[b], next[a]];
+      return next;
+    });
+  };
+
+  const handleExportBackup = () => {
+    const json = storageService.buildBackupPayload(library);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `nocturne-vault-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast({
+      message: 'Local backup exported',
+      detail: 'Vault manifest & reading positions saved as JSON.',
+      tone: 'emerald',
+    });
+  };
+
+  return (
+    <>
+      <NavigationShell
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        connectionMode={connectionMode}
+        session={session}
+        onOpenConnectModal={() => setConnectModalOpen(true)}
+        activeQueueCount={activeQueueCount}
+        activeAudioTrack={activeAudioTrack}
+        audioPlayer={audioPlayer}
+        onToggleAudioPlay={() =>
+          setAudioPlayer((p) => ({ ...p, isPlaying: !p.isPlaying }))
+        }
+      >
+        {activeTab === 'discover' && (
+          <DiscoverScreen
+            connectionMode={connectionMode}
+            isLoading={isLoadingData}
+            sources={sources}
+            smartRouting={settings.smartRouting}
+            onToggleSource={handleToggleSource}
+            onSelectAllSourcesByTier={handleSelectAllSourcesByTier}
+            catalog={catalog}
+            queue={queue}
+            library={library}
+            onDownloadItem={handleDownloadDiscoverItem}
+            onOpenConnectModal={() => setConnectModalOpen(true)}
+            onManageSources={() => {
+              setSettingsSubTab('sources');
+              setActiveTab('settings');
+            }}
+            onNavigateTab={(tab) => setActiveTab(tab)}
+          />
+        )}
+
+        {activeTab === 'library' && (
+          <LibraryScreen
+            connectionMode={connectionMode}
+            isLoading={isLoadingData}
+            books={library}
+            series={series}
+            onOpenBook={handleOpenBook}
+            onPlayAudio={(book) => {
+              setAudioPlayer((p) => ({ ...p, activeBookId: book.id, isPlaying: true }));
+              setActiveTab('audio');
+            }}
+            onImportFile={async (input) => {
+              const created = await libraryService.createImportedBook(input);
+              setLibrary((prev) => [created, ...prev]);
+              pushToast({
+                message: 'Imported to On-Device Vault',
+                detail: `${created.title} (${created.format})`,
+                tone: 'cyan',
+              });
+            }}
+            onTogglePinOffline={handleTogglePinOffline}
+            onMarkFinished={(bookId) => {
+              setLibrary((prev) =>
+                prev.map((b) => {
+                  if (b.id !== bookId) return b;
+                  const nextDone = b.progress < 100;
+                  const shouldOffloadManga =
+                    nextDone &&
+                    connectionMode === 'connected' &&
+                    settings.autoOffloadFinishedManga &&
+                    b.kind === 'manga' &&
+                    (b.location === 'both' || b.location === 'server');
+                  return {
+                    ...b,
+                    progress: nextDone ? 100 : 0,
+                    statusLabel: nextDone ? '100% DONE' : 'NEW',
+                    cachedLocally: shouldOffloadManga ? false : b.cachedLocally,
+                    location: shouldOffloadManga ? 'server' : b.location,
+                  };
+                })
+              );
+            }}
+            onSyncLibrary={async () => {
+              await libraryService.syncLibrary(connectionMode);
+              pushToast({
+                message:
+                  connectionMode === 'connected'
+                    ? `Synced with ${session?.serverName ?? 'Home Server'}`
+                    : 'Local vault rescanned',
+                tone: 'emerald',
+              });
+            }}
+            onOpenConnectModal={() => setConnectModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'audio' && (
+          <AudioScreen
+            connectionMode={connectionMode}
+            isLoading={isLoadingData}
+            audiobooks={audiobooks}
+            player={audioPlayer}
+            onSelectTrack={(bookId, autoPlay = true) => {
+              setAudioPlayer((p) => ({
+                ...p,
+                activeBookId: bookId,
+                isPlaying: autoPlay ? true : p.isPlaying,
+              }));
+            }}
+            onTogglePlay={() =>
+              setAudioPlayer((p) => ({ ...p, isPlaying: !p.isPlaying }))
+            }
+            onSeek={(bookId, seconds) => {
+              setLibrary((prev) =>
+                prev.map((b) => {
+                  if (b.id !== bookId) return b;
+                  const total = b.durationSeconds ?? 36000;
+                  const clamped = Math.max(0, Math.min(total, seconds));
+                  const pct = Math.round((clamped / total) * 100);
+                  return {
+                    ...b,
+                    currentSeconds: clamped,
+                    progress: pct,
+                    statusLabel: pct >= 100 ? '100% DONE' : `${pct}% LISTENED`,
+                  };
+                })
+              );
+            }}
+            onSkip={(deltaSeconds) => {
+              if (!activeAudioTrack) return;
+              const nextSec = (activeAudioTrack.currentSeconds ?? 0) + deltaSeconds;
+              setLibrary((prev) =>
+                prev.map((b) => {
+                  if (b.id !== activeAudioTrack.id) return b;
+                  const total = b.durationSeconds ?? 36000;
+                  const clamped = Math.max(0, Math.min(total, nextSec));
+                  const pct = Math.round((clamped / total) * 100);
+                  return {
+                    ...b,
+                    currentSeconds: clamped,
+                    progress: pct,
+                    statusLabel: `${pct}% LISTENED`,
+                  };
+                })
+              );
+            }}
+            onChangeRate={(rate) => {
+              setAudioPlayer((p) => ({ ...p, playbackRate: rate }));
+              pushToast({ message: `Playback speed: ${rate}x`, tone: 'cyan' });
+            }}
+            onSetSleepTimer={(minutes) => {
+              setAudioPlayer((p) => ({
+                ...p,
+                sleepTimerMinutes: minutes,
+                sleepTimerRemainingSec: minutes ? minutes * 60 : null,
+              }));
+              pushToast({
+                message: minutes ? `Sleep timer set (${minutes}m)` : 'Sleep timer off',
+                tone: 'violet',
+              });
+            }}
+            onSelectChapter={(bookId, chapterNum) => {
+              setLibrary((prev) =>
+                prev.map((b) => {
+                  if (b.id !== bookId) return b;
+                  const total = b.durationSeconds ?? 36000;
+                  const count = b.totalChapters ?? 18;
+                  const sec = Math.floor(((chapterNum - 1) / count) * total);
+                  const pct = Math.round((sec / total) * 100);
+                  return {
+                    ...b,
+                    currentChapter: chapterNum,
+                    currentSeconds: sec,
+                    progress: pct,
+                    statusLabel: `${pct}% LISTENED`,
+                  };
+                })
+              );
+            }}
+            onImportAudiobook={async (title, author, durationHours) => {
+              const created = await libraryService.createImportedBook({
+                title,
+                author,
+                format: 'M4B',
+                durationHours,
+                sizeMb: durationHours * 58,
+              });
+              setLibrary((prev) => [created, ...prev]);
+              setAudioPlayer((p) => ({ ...p, activeBookId: created.id, isPlaying: true }));
+              pushToast({
+                message: 'Audiobook imported locally',
+                detail: `${title} ready for offline playback`,
+                tone: 'emerald',
+              });
+            }}
+            onTogglePinOffline={handleTogglePinOffline}
+            onOpenConnectModal={() => setConnectModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'queue' && (
+          <QueueScreen
+            connectionMode={connectionMode}
+            isLoading={isLoadingData}
+            queue={queue}
+            onTogglePause={(id) => {
+              setQueue((prev) =>
+                prev.map((item) =>
+                  item.id === id
+                    ? {
+                        ...item,
+                        status: item.status === 'paused' ? 'downloading' : 'paused',
+                      }
+                    : item
+                )
+              );
+            }}
+            onCancelItem={(id) => {
+              setQueue((prev) => prev.filter((item) => item.id !== id));
+              pushToast({ message: 'Removed from queue', tone: 'amber' });
+            }}
+            onPromoteRequested={(id) => {
+              setQueue((prev) =>
+                prev.map((item) =>
+                  item.id === id
+                    ? {
+                        ...item,
+                        status: prev.some(
+                          (q) => q.status === 'downloading' && q.origin === item.origin
+                        )
+                          ? 'queued'
+                          : 'downloading',
+                        speedMbps: item.origin === 'server' ? 5.8 : 3.9,
+                        etaLabel: '00:18 left',
+                      }
+                    : item
+                )
+              );
+              pushToast({ message: 'Moved to active downloads', tone: 'cyan' });
+            }}
+            onReorderQueue={handleReorderQueue}
+            onMoveQueueStep={handleMoveQueueStep}
+            onCleanUpQueue={() => {
+              setQueue((prev) => prev.filter((i) => i.status !== 'completed'));
+              pushToast({ message: 'Completed transfers cleared', tone: 'cyan' });
+            }}
+            onRefreshQueue={() => {
+              pushToast({
+                message: 'Queue refreshed',
+                detail:
+                  connectionMode === 'connected'
+                    ? 'Synced device + Home Server (ProtonVPN) transfers'
+                    : 'Refreshed direct on-device transfers',
+                tone: 'emerald',
+              });
+            }}
+            onOpenConnectModal={() => setConnectModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsScreen
+            key={settingsSubTab}
+            initialSubTab={settingsSubTab}
+            connectionMode={connectionMode}
+            isLoading={isLoadingData}
+            session={session}
+            books={library}
+            snapshot={storageSnapshot}
+            sources={sources}
+            presets={presets}
+            settings={settings}
+            onUpdateSettings={(patch) =>
+              setSettings((prev) => ({ ...prev, ...patch }))
+            }
+            onUpdateSmartRouting={handleUpdateSmartRouting}
+            onToggleSource={handleToggleSource}
+            onMoveSourcePriority={handleMoveSourcePriority}
+            onTestSource={handleTestSource}
+            onAddSource={handleAddSource}
+            onUpdateSource={handleUpdateSource}
+            onDeleteSource={handleDeleteSource}
+            onAddPreset={handleAddPreset}
+            onSignInCredentials={handleSignInCredentials}
+            onDemoQuickConnect={handleDemoQuickConnect}
+            onTestConnection={handleTestConnection}
+            onDisconnect={handleSwitchToStandalone}
+            onOpenConnectModal={() => setConnectModalOpen(true)}
+            onEvictCache={(bookId) => {
+              setLibrary((prev) =>
+                prev.map((b) =>
+                  b.id === bookId
+                    ? {
+                        ...b,
+                        cachedLocally: false,
+                        location: b.location === 'both' ? 'server' : b.location,
+                      }
+                    : b
+                )
+              );
+              pushToast({
+                message: 'Removed local copy',
+                detail:
+                  connectionMode === 'connected'
+                    ? 'Archive remains stored safely on Home Server.'
+                    : 'Freed space from your device vault.',
+                tone: 'cyan',
+              });
+            }}
+            onCleanUpFiles={() => {
+              setLibrary((prev) =>
+                prev.map((b) =>
+                  b.progress === 100
+                    ? {
+                        ...b,
+                        cachedLocally: false,
+                        location: b.location === 'both' ? 'server' : b.location,
+                      }
+                    : b
+                )
+              );
+              pushToast({
+                message: 'Finished cache cleaned up',
+                detail: 'Freed local storage from 100% completed titles.',
+                tone: 'emerald',
+              });
+            }}
+            onExportBackup={handleExportBackup}
+            onSyncNow={() => {
+              pushToast({
+                message: 'Vault synchronized (100%)',
+                detail: `${session?.serverName ?? 'Home Server'} · ${storageSnapshot.serverMountPath}`,
+                tone: 'emerald',
+              });
+            }}
+            onOpenBook={handleOpenBook}
+          />
+        )}
+      </NavigationShell>
+
+      {/* UNIFIED SIGN IN WITH POWER OF SIMPLE / MODE SWITCHER MODAL */}
+      <PowerOfSimpleModal
+        open={connectModalOpen}
+        connectionMode={connectionMode}
+        session={session}
+        onClose={() => setConnectModalOpen(false)}
+        onSignInCredentials={handleSignInCredentials}
+        onSignInQr={handleSignInQr}
+        onDemoQuickConnect={handleDemoQuickConnect}
+        onSwitchToStandalone={handleSwitchToStandalone}
+        onOpenSettingsTab={() => {
+          setSettingsSubTab('power-of-simple');
+          setActiveTab('settings');
+        }}
+      />
+
+      {/* SPECIALIZED DUAL-ENGINE READERS */}
+      {activeReaderBook && activeReaderBook.kind === 'manga' && (
+        <MangaReader
+          book={activeReaderBook}
+          onClose={() => setActiveReaderBookId(null)}
+          onUpdateProgress={handleUpdateBookProgress}
+        />
+      )}
+
+      {activeReaderBook && activeReaderBook.kind === 'book' && (
+        <EpubReader
+          book={activeReaderBook}
+          highlights={highlights}
+          bookmarks={bookmarks}
+          onClose={() => setActiveReaderBookId(null)}
+          onUpdateProgress={handleUpdateBookProgress}
+          onAddHighlight={(item) => {
+            setHighlights((prev) => [item, ...prev]);
+            pushToast({ message: 'Highlight saved', tone: 'cyan' });
+          }}
+          onRemoveHighlight={(id) =>
+            setHighlights((prev) => prev.filter((h) => h.id !== id))
+          }
+          onToggleBookmark={(item) => {
+            setBookmarks((prev) => {
+              const exists = prev.some(
+                (b) => b.bookId === item.bookId && b.pageIndex === item.pageIndex
+              );
+              if (exists) {
+                pushToast({ message: 'Bookmark removed', tone: 'amber' });
+                return prev.filter(
+                  (b) => !(b.bookId === item.bookId && b.pageIndex === item.pageIndex)
+                );
+              }
+              pushToast({ message: 'Page bookmarked', tone: 'cyan' });
+              return [item, ...prev];
+            });
+          }}
+        />
+      )}
+
+      {/* LIVE GLASS TOAST NOTIFICATION */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed top-16 md:top-5 right-4 z-[60] max-w-sm glass-panel-elevated rounded-2xl px-4 py-3 border border-cyan-500/55 shadow-[0_12px_34px_rgba(0,0,0,0.5)] flex items-center justify-between gap-3"
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-bold text-slate-900 dark:text-white">
+              {toast.message}
+            </p>
+            {toast.detail && (
+              <p className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-300 truncate mt-0.5">
+                {toast.detail}
+              </p>
+            )}
+          </div>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              onClick={() => {
+                toast.onAction?.();
+                setToast(null);
+              }}
+              className="min-h-[34px] px-3 py-1 rounded-lg grad-cyan text-slate-950 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {toast.actionLabel}
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,277 @@
+export type TabId = 'discover' | 'library' | 'audio' | 'queue' | 'settings';
+
+export type ConnectionMode = 'standalone' | 'connected';
+
+export type MediaKind = 'book' | 'audiobook' | 'series' | 'manga';
+
+export type FileFormat = 'EPUB' | 'PDF' | 'M4B' | 'MP3' | 'CBZ' | 'CBR';
+
+export type SourceTier = 'direct' | 'server';
+
+export type SourceMediaType = 'books' | 'audiobooks' | 'manga';
+
+export type BookLocation = 'local' | 'server' | 'both';
+
+export type QueueOrigin = 'device' | 'server';
+
+export type CoverTheme =
+  | 'dune'
+  | 'hail-mary'
+  | 'neuromancer'
+  | 'foundation'
+  | 'snow-crash'
+  | 'hobbit'
+  | 'expanse'
+  | 'hyperion'
+  | 'akira'
+  | 'blame'
+  | 'three-body'
+  | 'frankenstein'
+  | 'children-time'
+  | 'piranesi';
+
+export interface SearchSource {
+  id: string;
+  name: string;
+  subtitle: string;
+  url: string;
+  tier: SourceTier;
+  protocol: 'HTTP' | 'Usenet' | 'Torrents' | 'Torznab' | 'OPDS' | 'API';
+  mediaTypes: SourceMediaType[];
+  priority: number;
+  enabled: boolean;
+  latencyMs: number;
+  status: 'online' | 'error' | 'testing';
+  vpnProtected?: boolean;
+  apiKey?: string;
+  isCustom?: boolean;
+}
+
+export interface SourcePreset {
+  id: string;
+  name: string;
+  subtitle: string;
+  url: string;
+  tier: SourceTier;
+  protocol: SearchSource['protocol'];
+  mediaTypes: SourceMediaType[];
+  vpnProtected?: boolean;
+  badge?: string;
+  isProwlarrBundle?: boolean;
+}
+
+export interface SmartRoutingRules {
+  preferredBookFormat: 'EPUB' | 'PDF' | 'ANY';
+  preferredAudioFormat: 'M4B' | 'MP3';
+  connectedPreference: 'server-torrents' | 'fast-direct';
+  minTorrentSeeds: number;
+}
+
+export interface SourceReleaseOption {
+  id: string;
+  sourceId: string;
+  sourceName: string;
+  sourceTier: SourceTier;
+  format: FileFormat;
+  sizeLabel: string;
+  sizeMb: number;
+  durationLabel?: string;
+  seeds?: number;
+  peers?: number;
+  isDirect?: boolean;
+  vpnProtected?: boolean;
+  qualityNote?: string;
+}
+
+export interface DiscoverItem {
+  id: string;
+  title: string;
+  author: string;
+  kind: MediaKind;
+  format: FileFormat;
+  sizeLabel: string;
+  sizeMb: number;
+  durationLabel?: string;
+  sourceId: string;
+  sourceName: string;
+  sourceTier: SourceTier;
+  sourcesCount: number;
+  seeds: number;
+  coverTheme: CoverTheme;
+  synopsis: string;
+  volumeCount?: number;
+  year: number;
+  releases: SourceReleaseOption[];
+}
+
+export interface BookChapter {
+  id: string;
+  title: string;
+  paragraphs: string[];
+}
+
+export interface HighlightItem {
+  id: string;
+  bookId: string;
+  chapterIndex: number;
+  paragraphIndex: number;
+  excerpt: string;
+  note: string;
+  color: 'cyan' | 'violet' | 'amber' | 'emerald';
+  createdAt: string;
+}
+
+export interface BookmarkItem {
+  id: string;
+  bookId: string;
+  chapterIndex: number;
+  pageIndex: number;
+  label: string;
+  createdAt: string;
+}
+
+export interface MangaPageSpec {
+  id: string;
+  pageNumber: number;
+  chapterTitle: string;
+  isDoubleSpread?: boolean;
+  sceneType:
+    | 'cityscape'
+    | 'confrontation'
+    | 'cockpit'
+    | 'spread-bridge'
+    | 'dialogue'
+    | 'action-slash'
+    | 'monolith'
+    | 'orbital-drop'
+    | 'alley'
+    | 'spread-megastructure'
+    | 'reactor'
+    | 'epilogue';
+  caption?: string;
+  sfx?: string;
+  bubbles: { text: string; x: number; y: number; align?: 'left' | 'right' }[];
+}
+
+export interface LibraryBook {
+  id: string;
+  title: string;
+  author: string;
+  kind: 'book' | 'audiobook' | 'manga';
+  format: FileFormat;
+  sizeLabel: string;
+  sizeMb: number;
+  durationLabel?: string;
+  durationSeconds?: number;
+  currentSeconds?: number;
+  currentChapter?: number;
+  totalChapters?: number;
+  progress: number; // 0 to 100
+  statusLabel: string;
+  coverTheme: CoverTheme;
+  seriesId?: string;
+  seriesOrder?: number;
+  location: BookLocation;
+  cachedLocally: boolean;
+  bitrate?: string;
+  synopsis: string;
+  year: number;
+  lastOpenedAt: number;
+  chapters?: BookChapter[];
+  mangaPages?: MangaPageSpec[];
+}
+
+export interface SeriesCollection {
+  id: string;
+  title: string;
+  author: string;
+  totalVolumes: number;
+  completedVolumes: number;
+  format: FileFormat;
+  coverTheme: CoverTheme;
+  description: string;
+  volumeIds: string[];
+}
+
+export interface QueueItem {
+  id: string;
+  discoverId?: string;
+  title: string;
+  author: string;
+  kind: MediaKind;
+  format: FileFormat;
+  sizeLabel: string;
+  sizeMb: number;
+  sourceName: string;
+  origin: QueueOrigin;
+  seeds: number;
+  status: 'downloading' | 'paused' | 'queued' | 'requested' | 'completed';
+  progress: number;
+  speedMbps: number;
+  etaLabel: string;
+  coverTheme: CoverTheme;
+}
+
+export interface SyncedServiceStatus {
+  id: 'readarr' | 'audiobookshelf' | 'qbittorrent';
+  name: string;
+  role: string;
+  status: 'online' | 'syncing' | 'standby';
+  detail: string;
+}
+
+export interface PowerOfSimpleSession {
+  serverName: string;
+  serverUrl: string;
+  username: string;
+  latencyMs: number;
+  tailscaleMeshActive: boolean;
+  tailscaleIp: string;
+  protonVpnKillswitch: boolean;
+  vpnExitNode: string;
+  storageUsedTb: number;
+  storageTotalTb: number;
+  mountPath: string;
+  services: SyncedServiceStatus[];
+}
+
+export interface StorageSnapshot {
+  localCapacityGb: number;
+  localBaselineEpubGb: number;
+  localBaselineMangaGb: number;
+  localBaselineAudioGb: number;
+  localMountLabel: string;
+  serverMountPath: string;
+  serverUsedTb: number;
+  serverTotalTb: number;
+}
+
+export type AppearanceMode = 'light' | 'dark' | 'system';
+export type TextSizeScale = 'system' | 'small' | 'default' | 'large' | 'xlarge';
+
+export interface AppSettings {
+  appearance: AppearanceMode;
+  textSize: TextSizeScale;
+  autoCacheActiveBooks: boolean;
+  autoOffloadFinishedManga: boolean;
+  wifiOnlySync: boolean;
+  smartRouting: SmartRoutingRules;
+}
+
+export interface AudioPlayerState {
+  activeBookId: string | null;
+  isPlaying: boolean;
+  playbackRate: number;
+  sleepTimerMinutes: number | null;
+  sleepTimerRemainingSec: number | null;
+  isSheetOpen: boolean;
+}
+
+export interface ToastMessage {
+  id: string;
+  message: string;
+  detail?: string;
+  tone?: 'cyan' | 'violet' | 'emerald' | 'amber';
+  actionLabel?: string;
+  onAction?: () => void;
+}

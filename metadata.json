@@ -1,0 +1,6 @@
+{
+  "name": "Nocturne",
+  "description": "Self-hosted book, manga, and audiobook companion app with multi-site discovery, server queue management, and dual-engine EPUB and Manga readers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
