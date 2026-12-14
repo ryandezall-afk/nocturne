@@ -552,11 +552,12 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
 
   if (!activePage) {
     return (
-      <div className="fixed inset-0 z-50 bg-[#05060C] text-white flex flex-col items-center justify-center p-6 text-center gap-4">
+      <div className="fixed inset-0 z-50 pt-safe pb-safe bg-[#05060C] text-white flex flex-col items-center justify-center p-6 text-center gap-4">
         <button
           type="button"
           onClick={onClose}
-          className="fixed top-4 left-4 min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center hover:bg-white/10 cursor-pointer"
+          style={{ top: 'calc(1rem + var(--safe-top))' }}
+          className="fixed left-4 min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center hover:bg-white/10 cursor-pointer"
           aria-label="Exit Manga Reader"
         >
           <ArrowLeft className="w-5 h-5" />
@@ -575,7 +576,7 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
     <div className="fixed inset-0 z-50 bg-[#05060C] text-white flex flex-col select-none">
       {/* Top Overlay HUD */}
       <header
-        className={`fixed top-0 inset-x-0 z-30 bg-[#0B0D17]/88 backdrop-blur-md border-b border-[#252B4A] transition-all duration-200 ${
+        className={`fixed top-0 inset-x-0 z-30 pt-safe bg-[#0B0D17]/88 backdrop-blur-md border-b border-[#252B4A] transition-all duration-200 ${
           hudVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0 pointer-events-none'
         }`}
       >
@@ -652,7 +653,7 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
       {/* Settings Popover */}
       {settingsOpen && (
         <div
-          className="fixed top-14 inset-x-0 z-40 bg-[#10142A]/95 backdrop-blur-xl border-b border-violet-500/45 shadow-2xl"
+          className="fixed reader-drawer-top inset-x-0 z-40 bg-[#10142A]/95 backdrop-blur-xl border-b border-violet-500/45 shadow-2xl"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="max-w-3xl mx-auto p-4 sm:p-5 space-y-4">
@@ -915,7 +916,7 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
 
           {/* Subtle Tap Zone Hint when HUD visible */}
           {hudVisible && zoom === 1 && (
-            <div className="pointer-events-none fixed inset-x-0 top-16 flex justify-center z-20">
+            <div className="pointer-events-none fixed inset-x-0 reader-hint-top flex justify-center z-20">
               <div className="px-3 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/10 text-[10px] font-mono-tech text-slate-300 flex items-center gap-2">
                 <Maximize2 className="w-3 h-3 text-[#C084FC]" />
                 <span>
@@ -931,7 +932,7 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
 
       {/* Discrete Bottom Page-Slider + Visual Thumbnail Tray Preview */}
       <footer
-        className={`fixed bottom-0 inset-x-0 z-30 bg-[#0B0D17]/92 backdrop-blur-xl border-t border-[#252B4A] transition-all duration-200 ${
+        className={`fixed bottom-0 inset-x-0 z-30 pb-safe bg-[#0B0D17]/92 backdrop-blur-xl border-t border-[#252B4A] transition-all duration-200 ${
           hudVisible ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0 pointer-events-none'
         }`}
       >

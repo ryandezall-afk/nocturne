@@ -17,6 +17,7 @@ import {
   SmartRoutingRules,
   SourcePreset,
   SourceReleaseOption,
+  SourceSearchStatus,
   StorageSnapshot,
   TabId,
   ToastMessage,
@@ -147,6 +148,13 @@ export default function App() {
   const sourcesRef = useRef<SearchSource[]>([]);
 
   const [isLoadingData, setIsLoadingData] = useState(true);
+  const [isSearching, setIsSearching] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [searchStatuses, setSearchStatuses] = useState<SourceSearchStatus[]>([]);
+  const [searchPage, setSearchPage] = useState(1);
+  const [searchHasMore, setSearchHasMore] = useState(false);
+  const searchRequestIdRef = useRef(0);
+  const activeSearchQueryRef = useRef('');
   const [sources, setSources] = useState<SearchSource[]>([]);
   const [presets, setPresets] = useState<SourcePreset[]>([]);
   const [catalog, setCatalog] = useState<DiscoverItem[]>([]);
@@ -316,11 +324,17 @@ export default function App() {
         setQueue(q);
         setStorageSnapshot(snap);
 
-        const cat = await discoverService.searchCatalog('', {
+        const catResult = await discoverService.searchCatalog('', {
           isServerConnected,
           enabledSources: srcs,
+          page: 1,
         });
-        if (!cancelled) setCatalog(cat);
+        if (!cancelled) {
+          setCatalog(catResult.items);
+          setSearchStatuses(catResult.sourceStatuses);
+          setSearchHasMore(catResult.hasMore);
+          setSearchPage(1);
+        }
 
         const firstLocalAudio = lib.find(
           (b) => b.kind === 'audiobook' && (b.cachedLocally || b.location === 'local')
@@ -662,17 +676,101 @@ export default function App() {
     [library, activeReaderBookId]
   );
 
-  // Live Smart Search handler (Direct sources + Home Server Readarr when connected)
-  const handleSearchCatalog = useCallback(
-    async (query: string) => {
-      const results = await discoverService.searchCatalog(query, {
-        isServerConnected: ecosystemState === 'server_connected',
-        enabledSources: sourcesRef.current,
-      });
-      setCatalog(results);
+  // Live Smart Search handler (Direct standalone sources + Home Server when connected)
+  const executeCatalogSearch = useCallback(
+    async (
+      query: string,
+      opts?: { page?: number; append?: boolean; sourcesOverride?: SearchSource[] }
+    ) => {
+      const page = opts?.page ?? 1;
+      const append = opts?.append ?? false;
+      const reqId = ++searchRequestIdRef.current;
+      activeSearchQueryRef.current = query;
+
+      if (append) {
+        setIsLoadingMore(true);
+      } else {
+        setIsSearching(true);
+      }
+
+      try {
+        const result = await discoverService.searchCatalog(query, {
+          isServerConnected: ecosystemState === 'server_connected',
+          enabledSources: opts?.sourcesOverride ?? sourcesRef.current,
+          page,
+        });
+        if (reqId !== searchRequestIdRef.current) return;
+
+        setSearchStatuses(result.sourceStatuses);
+        setSearchHasMore(result.hasMore);
+        setSearchPage(page);
+
+        if (append) {
+          setCatalog((prev) => {
+            const seen = new Set(prev.map((item) => item.id));
+            const additions = result.items.filter((item) => !seen.has(item.id));
+            return [...prev, ...additions];
+          });
+        } else {
+          setCatalog(result.items);
+        }
+
+        // Update per-source live latency & health passively
+        if (result.sourceStatuses.length > 0) {
+          const statusById = new Map(result.sourceStatuses.map((s) => [s.sourceId, s]));
+          setSources((prev) =>
+            prev.map((s) => {
+              const st = statusById.get(s.id);
+              if (!st) return s;
+              return {
+                ...s,
+                status: st.status === 'error' ? 'error' : 'online',
+                latencyMs: st.latencyMs || s.latencyMs,
+              };
+            })
+          );
+        }
+
+        // Surface explicit per-source error toast (never silent mock fallback)
+        const failed = result.sourceStatuses.filter((s) => s.status === 'error');
+        if (failed.length > 0 && (query.trim().length > 0 || result.items.length === 0)) {
+          const failedSummary = failed
+            .slice(0, 2)
+            .map((f) => `${f.sourceName}${f.error ? ` (${f.error})` : ''}`)
+            .join(', ');
+          pushToast({
+            message:
+              failed.length === result.sourceStatuses.length
+                ? 'All search sources offline'
+                : `${failed.length} source${failed.length > 1 ? 's' : ''} unavailable`,
+            detail: failedSummary,
+            tone: 'amber',
+          });
+        }
+      } finally {
+        if (reqId === searchRequestIdRef.current) {
+          setIsSearching(false);
+          setIsLoadingMore(false);
+        }
+      }
     },
-    [ecosystemState]
+    [ecosystemState, pushToast]
   );
+
+  const handleSearchCatalog = useCallback(
+    (query: string) => {
+      void executeCatalogSearch(query, { page: 1, append: false });
+    },
+    [executeCatalogSearch]
+  );
+
+  const handleLoadMoreCatalog = useCallback(() => {
+    if (isLoadingMore || isSearching || !searchHasMore) return;
+    void executeCatalogSearch(activeSearchQueryRef.current, {
+      page: searchPage + 1,
+      append: true,
+    });
+  }, [executeCatalogSearch, isLoadingMore, isSearching, searchHasMore, searchPage]);
 
   // Unified Power of Simple Auth Handlers
   const handleSignInCredentials = async (payload: {
@@ -839,10 +937,16 @@ export default function App() {
 
   // Discover / Queue / Library Handlers
   const handleToggleSource = (sourceId: string) => {
-    setSources((prev) => {
-      const next = prev.map((s) => (s.id === sourceId ? { ...s, enabled: !s.enabled } : s));
-      discoverService.saveSources(next);
-      return next;
+    const next = sourcesRef.current.map((s) =>
+      s.id === sourceId ? { ...s, enabled: !s.enabled } : s
+    );
+    sourcesRef.current = next;
+    setSources(next);
+    discoverService.saveSources(next);
+    void executeCatalogSearch(activeSearchQueryRef.current, {
+      page: 1,
+      append: false,
+      sourcesOverride: next,
     });
   };
 
@@ -850,10 +954,16 @@ export default function App() {
     tier: 'direct' | 'server',
     enableAll: boolean
   ) => {
-    setSources((prev) => {
-      const next = prev.map((s) => (s.tier === tier ? { ...s, enabled: enableAll } : s));
-      discoverService.saveSources(next);
-      return next;
+    const next = sourcesRef.current.map((s) =>
+      s.tier === tier ? { ...s, enabled: enableAll } : s
+    );
+    sourcesRef.current = next;
+    setSources(next);
+    discoverService.saveSources(next);
+    void executeCatalogSearch(activeSearchQueryRef.current, {
+      page: 1,
+      append: false,
+      sourcesOverride: next,
     });
   };
 
@@ -882,9 +992,11 @@ export default function App() {
       [reordered[idx], reordered[swapIdx]] = [reordered[swapIdx], reordered[idx]];
       const priorityMap = new Map(reordered.map((s, i) => [s.id, i + 1]));
 
-      return prev.map((s) =>
+      const updated = prev.map((s) =>
         priorityMap.has(s.id) ? { ...s, priority: priorityMap.get(s.id)! } : s
       );
+      discoverService.saveSources(updated);
+      return updated;
     });
   };
 
@@ -893,13 +1005,15 @@ export default function App() {
       prev.map((s) => (s.id === source.id ? { ...s, status: 'testing' } : s))
     );
     const res = await discoverService.testSource(source);
-    setSources((prev) =>
-      prev.map((s) =>
+    setSources((prev) => {
+      const next = prev.map((s) =>
         s.id === source.id
           ? { ...s, status: res.status, latencyMs: res.latencyMs }
           : s
-      )
-    );
+      );
+      discoverService.saveSources(next);
+      return next;
+    });
     pushToast({
       message:
         res.status === 'online'
@@ -908,49 +1022,91 @@ export default function App() {
       detail:
         res.status === 'online'
           ? 'Verified reachable for Smart Search.'
-          : 'Check the indexer URL or API key.',
+          : res.error || 'Check the source URL or network connection.',
       tone: res.status === 'online' ? 'emerald' : 'amber',
     });
   };
 
   const handleAddSource = async (input: CreateSourceInput) => {
     const nextPriority =
-      sources.filter((s) => s.tier === input.tier).length + 1;
+      sourcesRef.current.filter((s) => s.tier === input.tier).length + 1;
     const created = await discoverService.createSource(input, nextPriority);
-    setSources((prev) => [...prev, created]);
+    const testingSource: SearchSource = { ...created, status: 'testing' };
+    const withNew = [...sourcesRef.current.filter((s) => s.id !== created.id), testingSource];
+    sourcesRef.current = withNew;
+    setSources(withNew);
+
+    const probe = await discoverService.testSource(created);
+    const verified: SearchSource = {
+      ...created,
+      status: probe.status,
+      latencyMs: probe.latencyMs,
+    };
+    const finalSources = sourcesRef.current.map((s) => (s.id === created.id ? verified : s));
+    sourcesRef.current = finalSources;
+    setSources(finalSources);
+    discoverService.saveSources(finalSources);
+
     pushToast({
-      message: `Added ${created.name}`,
-      detail: `Now active in Discover Smart Search (${created.tier === 'server' ? 'Server Indexer' : 'Direct Site'}).`,
-      tone: 'emerald',
+      message:
+        probe.status === 'online'
+          ? `Added ${verified.name} (${probe.latencyMs}ms)`
+          : `Added ${verified.name} (Offline)`,
+      detail:
+        probe.status === 'online'
+          ? 'Reachability verified · Active immediately in Discover Smart Search.'
+          : probe.error || 'Saved, but live reachability test failed.',
+      tone: probe.status === 'online' ? 'emerald' : 'amber',
+    });
+
+    void executeCatalogSearch(activeSearchQueryRef.current, {
+      page: 1,
+      append: false,
+      sourcesOverride: finalSources,
     });
   };
 
   const handleUpdateSource = async (updated: SearchSource) => {
     const saved = await discoverService.updateSource(updated);
-    setSources((prev) => prev.map((s) => (s.id === saved.id ? saved : s)));
+    const next = sourcesRef.current.map((s) => (s.id === saved.id ? saved : s));
+    sourcesRef.current = next;
+    setSources(next);
     pushToast({
       message: `Updated ${saved.name}`,
       tone: 'cyan',
     });
+    void executeCatalogSearch(activeSearchQueryRef.current, {
+      page: 1,
+      append: false,
+      sourcesOverride: next,
+    });
   };
 
   const handleDeleteSource = async (sourceId: string) => {
-    const target = sources.find((s) => s.id === sourceId);
+    const target = sourcesRef.current.find((s) => s.id === sourceId);
     await discoverService.deleteSource(sourceId);
-    setSources((prev) => {
-      const remaining = prev.filter((s) => s.id !== sourceId);
-      if (!target) return remaining;
+    const remaining = sourcesRef.current.filter((s) => s.id !== sourceId);
+    let next = remaining;
+    if (target) {
       const sameTier = remaining
         .filter((s) => s.tier === target.tier)
         .sort((a, b) => a.priority - b.priority);
       const priorityMap = new Map(sameTier.map((s, i) => [s.id, i + 1]));
-      return remaining.map((s) =>
+      next = remaining.map((s) =>
         priorityMap.has(s.id) ? { ...s, priority: priorityMap.get(s.id)! } : s
       );
-    });
+    }
+    sourcesRef.current = next;
+    setSources(next);
+    discoverService.saveSources(next);
     pushToast({
       message: target ? `Removed ${target.name}` : 'Source removed',
       tone: 'amber',
+    });
+    void executeCatalogSearch(activeSearchQueryRef.current, {
+      page: 1,
+      append: false,
+      sourcesOverride: next,
     });
   };
 
@@ -959,17 +1115,19 @@ export default function App() {
       const bundleTargets = presets.filter(
         (p) => !p.isProwlarrBundle && p.tier === 'server'
       );
-      const existingNames = new Set(sources.map((s) => s.name.toLowerCase()));
+      const existingNames = new Set(sourcesRef.current.map((s) => s.name.toLowerCase()));
       const additions: SearchSource[] = [];
-      let nextPrio = sources.filter((s) => s.tier === 'server').length + 1;
+      let nextPrio = sourcesRef.current.filter((s) => s.tier === 'server').length + 1;
 
       for (const p of bundleTargets) {
         if (existingNames.has(p.name.toLowerCase())) continue;
         const created = await discoverService.createSource(
           {
+            id: p.sourceId,
             name: p.name,
             subtitle: p.subtitle,
             url: p.url,
+            searchUrlTemplate: p.searchUrlTemplate,
             tier: p.tier,
             protocol: p.protocol,
             mediaTypes: p.mediaTypes,
@@ -981,7 +1139,10 @@ export default function App() {
       }
 
       if (additions.length > 0) {
-        setSources((prev) => [...prev, ...additions]);
+        const next = [...sourcesRef.current, ...additions];
+        sourcesRef.current = next;
+        setSources(next);
+        discoverService.saveSources(next);
         pushToast({
           message: `Synced ${additions.length} Prowlarr indexers`,
           detail: additions.map((a) => a.name).join(', '),
@@ -996,13 +1157,75 @@ export default function App() {
       return;
     }
 
+    // 1-Tap Toggle if preset already exists in sources
+    const existing = sourcesRef.current.find(
+      (s) =>
+        (preset.sourceId && s.id === preset.sourceId) ||
+        s.name.toLowerCase() === preset.name.toLowerCase()
+    );
+    if (existing) {
+      const nextEnabled = !existing.enabled;
+      const toggledList = sourcesRef.current.map((s) =>
+        s.id === existing.id
+          ? { ...s, enabled: nextEnabled, status: nextEnabled ? ('testing' as const) : s.status }
+          : s
+      );
+      sourcesRef.current = toggledList;
+      setSources(toggledList);
+      discoverService.saveSources(toggledList);
+
+      if (!nextEnabled) {
+        pushToast({
+          message: `Disabled ${existing.name}`,
+          detail: 'Excluded from Discover Smart Search.',
+          tone: 'cyan',
+        });
+        void executeCatalogSearch(activeSearchQueryRef.current, {
+          page: 1,
+          append: false,
+          sourcesOverride: toggledList,
+        });
+        return;
+      }
+
+      const probe = await discoverService.testSource(existing);
+      const verifiedList = sourcesRef.current.map((s) =>
+        s.id === existing.id
+          ? { ...s, enabled: true, status: probe.status, latencyMs: probe.latencyMs }
+          : s
+      );
+      sourcesRef.current = verifiedList;
+      setSources(verifiedList);
+      discoverService.saveSources(verifiedList);
+      pushToast({
+        message:
+          probe.status === 'online'
+            ? `Enabled ${existing.name} (${probe.latencyMs}ms)`
+            : `Enabled ${existing.name} (Offline)`,
+        detail:
+          probe.status === 'online'
+            ? 'Verified reachable · Included in Discover Smart Search.'
+            : probe.error || 'Enabled, but reachability check failed.',
+        tone: probe.status === 'online' ? 'emerald' : 'amber',
+      });
+      void executeCatalogSearch(activeSearchQueryRef.current, {
+        page: 1,
+        append: false,
+        sourcesOverride: verifiedList,
+      });
+      return;
+    }
+
+    // 1-Tap Add + Live Reachability Test + Immediate Discover Search inclusion
     const nextPriority =
-      sources.filter((s) => s.tier === preset.tier).length + 1;
+      sourcesRef.current.filter((s) => s.tier === preset.tier).length + 1;
     const created = await discoverService.createSource(
       {
+        id: preset.sourceId,
         name: preset.name,
         subtitle: preset.subtitle,
         url: preset.url,
+        searchUrlTemplate: preset.searchUrlTemplate,
         tier: preset.tier,
         protocol: preset.protocol,
         mediaTypes: preset.mediaTypes,
@@ -1010,11 +1233,40 @@ export default function App() {
       },
       nextPriority
     );
-    setSources((prev) => [...prev, created]);
+
+    const pendingList = [
+      ...sourcesRef.current.filter((s) => s.id !== created.id),
+      { ...created, status: 'testing' as const },
+    ];
+    sourcesRef.current = pendingList;
+    setSources(pendingList);
+
+    const probe = await discoverService.testSource(created);
+    const verifiedList = sourcesRef.current.map((s) =>
+      s.id === created.id
+        ? { ...s, status: probe.status, latencyMs: probe.latencyMs }
+        : s
+    );
+    sourcesRef.current = verifiedList;
+    setSources(verifiedList);
+    discoverService.saveSources(verifiedList);
+
     pushToast({
-      message: `Added ${created.name}`,
-      detail: 'Active immediately in Discover Smart Search.',
-      tone: 'emerald',
+      message:
+        probe.status === 'online'
+          ? `Enabled ${created.name} (${probe.latencyMs}ms)`
+          : `Added ${created.name} (Reachability Error)`,
+      detail:
+        probe.status === 'online'
+          ? 'Live test passed · Active immediately in Discover Smart Search.'
+          : probe.error || 'Source added, but probe could not reach endpoint.',
+      tone: probe.status === 'online' ? 'emerald' : 'amber',
+    });
+
+    void executeCatalogSearch(activeSearchQueryRef.current, {
+      page: 1,
+      append: false,
+      sourcesOverride: verifiedList,
     });
   };
 
@@ -1258,6 +1510,10 @@ export default function App() {
           <DiscoverScreen
             connectionMode={connectionMode}
             isLoading={isLoadingData}
+            isSearching={isSearching}
+            isLoadingMore={isLoadingMore}
+            searchStatuses={searchStatuses}
+            hasMore={searchHasMore}
             sources={sources}
             smartRouting={settings.smartRouting}
             onToggleSource={handleToggleSource}
@@ -1273,6 +1529,7 @@ export default function App() {
             }}
             onNavigateTab={(tab) => setActiveTab(tab)}
             onSearchCatalog={handleSearchCatalog}
+            onLoadMore={handleLoadMoreCatalog}
           />
         )}
 
@@ -1719,7 +1976,7 @@ export default function App() {
       {toast && (
         <div
           role="status"
-          className="fixed top-16 md:top-5 right-4 z-[60] max-w-sm glass-panel-elevated rounded-2xl px-4 py-3 border border-cyan-500/55 shadow-[0_12px_34px_rgba(0,0,0,0.5)] flex items-center justify-between gap-3"
+          className="fixed toast-safe-top right-4 z-[60] max-w-sm glass-panel-elevated rounded-2xl px-4 py-3 border border-cyan-500/55 shadow-[0_12px_34px_rgba(0,0,0,0.5)] flex items-center justify-between gap-3"
         >
           <div className="min-w-0">
             <p className="text-xs font-bold text-slate-900 dark:text-white">

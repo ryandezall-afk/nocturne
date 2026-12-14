@@ -747,7 +747,7 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
       {/* Import Audiobook Modal */}
       {importOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+          className="fixed inset-0 z-50 pt-safe pb-safe flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
           onClick={() => setImportOpen(false)}
         >
           <form

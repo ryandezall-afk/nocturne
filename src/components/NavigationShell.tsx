@@ -176,7 +176,7 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
   return (
     <div className="min-h-[100dvh] nocturne-canvas flex flex-col md:flex-row">
       {/* TABLET / WIDE LEFT PERSISTENT TRANSLUCENT NAVIGATION RAIL (>= 768px) */}
-      <aside className="hidden md:flex md:flex-col md:w-[88px] lg:w-[238px] shrink-0 sticky top-0 h-[100dvh] glass-panel-elevated border-r border-slate-200 dark:border-[#22263F] z-30">
+      <aside className="hidden md:flex md:flex-col md:w-[88px] lg:w-[238px] shrink-0 sticky top-0 h-[100dvh] pt-safe pb-safe glass-panel-elevated border-r border-slate-200 dark:border-[#22263F] z-30">
         {/* Brand Lockup */}
         <div className="p-4 lg:px-5 flex items-center justify-center lg:justify-start gap-3 border-b border-slate-200/80 dark:border-[#22263F]">
           <img
@@ -310,7 +310,7 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
       <div className="flex-1 min-w-0 flex flex-col">
         {/* MOBILE TOP APP BAR (< 768px): Canvas-matched & auto-hides on scroll down / reappears on scroll up */}
         <header
-          className={`md:hidden sticky top-0 z-30 h-[56px] px-4 flex items-center justify-between gap-2 transition-[transform,opacity,background-color,border-color] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
+          className={`md:hidden sticky top-0 z-30 pt-safe transition-[transform,opacity,background-color,border-color] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
             headerVisible
               ? 'translate-y-0 opacity-100'
               : '-translate-y-full opacity-0 pointer-events-none'
@@ -320,29 +320,31 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
               : 'bg-[#F4F6FB]/80 dark:bg-[#0B0D17]/80 backdrop-blur-xl border-b border-slate-900/[0.06] dark:border-white/[0.06]'
           }`}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <img
-              src="/nocturne-logo.png"
-              alt="Nocturne"
-              className="w-8 h-8 object-contain shrink-0 drop-shadow-[0_0_10px_rgba(0,242,254,0.45)]"
-            />
-            <span className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-              Nocturne
-            </span>
-          </div>
+          <div className="h-[56px] px-4 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <img
+                src="/nocturne-logo.png"
+                alt="Nocturne"
+                className="w-8 h-8 object-contain shrink-0 drop-shadow-[0_0_10px_rgba(0,242,254,0.45)]"
+              />
+              <span className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+                Nocturne
+              </span>
+            </div>
 
-          {renderStatusPill(false)}
+            {renderStatusPill(false)}
+          </div>
         </header>
 
         {/* Scrollable Screen Container */}
-        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-3 sm:pt-6 pb-28 md:pb-8">
+        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-3 sm:pt-6 main-safe-bottom">
           {children}
         </main>
       </div>
 
       {/* MOBILE FLOATING MINI AUDIO PLAYER */}
       {showFloatingMiniPlayer && activeAudioTrack && (
-        <div className="md:hidden fixed bottom-[82px] left-3 right-3 z-30">
+        <div className="md:hidden fixed mini-player-safe left-3 right-3 z-30">
           <div className="glass-panel-elevated rounded-2xl px-3.5 py-2 border border-emerald-500/45 flex items-center justify-between gap-3 shadow-xl">
             <button
               type="button"
@@ -373,7 +375,7 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
 
       {/* MOBILE FLOATING 5-TAB TRANSLUCENT GLASS BOTTOM BAR (< 768px) */}
       <nav
-        className="md:hidden fixed bottom-2.5 left-2.5 right-2.5 z-40 rounded-2xl bg-white/92 dark:bg-[#161B36]/92 backdrop-blur-xl border border-slate-200 dark:border-[#2D3359] shadow-[0_12px_36px_rgba(0,0,0,0.45)] px-1"
+        className="md:hidden fixed bottom-nav-safe left-2.5 right-2.5 z-40 rounded-2xl bg-white/92 dark:bg-[#161B36]/92 backdrop-blur-xl border border-slate-200 dark:border-[#2D3359] shadow-[0_12px_36px_rgba(0,0,0,0.45)] px-1"
         aria-label="Mobile bottom navigation"
       >
         <div className="grid grid-cols-5 items-center h-[60px]">

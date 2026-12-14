@@ -35,6 +35,7 @@ export interface SearchSource {
   name: string;
   subtitle: string;
   url: string;
+  searchUrlTemplate?: string;
   tier: SourceTier;
   protocol: 'HTTP' | 'Usenet' | 'Torrents' | 'Torznab' | 'OPDS' | 'API';
   mediaTypes: SourceMediaType[];
@@ -49,15 +50,35 @@ export interface SearchSource {
 
 export interface SourcePreset {
   id: string;
+  sourceId?: string;
   name: string;
   subtitle: string;
   url: string;
+  searchUrlTemplate?: string;
   tier: SourceTier;
   protocol: SearchSource['protocol'];
   mediaTypes: SourceMediaType[];
   vpnProtected?: boolean;
   badge?: string;
   isProwlarrBundle?: boolean;
+  isCustomTemplate?: 'opds' | 'direct';
+}
+
+export interface SourceSearchStatus {
+  sourceId: string;
+  sourceName: string;
+  status: 'ok' | 'error' | 'empty';
+  count: number;
+  hasMore: boolean;
+  error?: string;
+  latencyMs: number;
+}
+
+export interface SearchCatalogResult {
+  items: DiscoverItem[];
+  sourceStatuses: SourceSearchStatus[];
+  hasMore: boolean;
+  page: number;
 }
 
 export interface SmartRoutingRules {
@@ -89,6 +110,8 @@ export interface SourceReleaseOption {
   readarrBookId?: number;
   foreignBookId?: string;
   mangadexChapterId?: string;
+  audioRssUrl?: string;
+  archiveIdentifier?: string;
 }
 
 export interface DiscoverItem {

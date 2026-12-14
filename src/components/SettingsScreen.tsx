@@ -204,7 +204,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             App Settings
           </h1>
           <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
-            v1.1.0 · Standalone-First · Power of Simple Companion
+            v1.0.2 · Standalone-First · Power of Simple Companion
           </p>
         </div>
 

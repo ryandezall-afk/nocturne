@@ -780,11 +780,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       {/* Mobile Book Detail Sheet */}
       {mobileDetailOpen && selectedBook && (
         <div
-          className="fixed inset-0 z-50 md:hidden flex items-end bg-black/65 backdrop-blur-sm"
+          className="fixed inset-0 z-50 md:hidden pt-safe flex items-end bg-black/65 backdrop-blur-sm"
           onClick={() => setMobileDetailOpen(false)}
         >
           <div
-            className="w-full max-h-[86dvh] overflow-y-auto glass-panel-elevated rounded-t-3xl p-5 pb-8 border-t border-cyan-500/40"
+            className="w-full max-h-[86dvh] overflow-y-auto glass-panel-elevated rounded-t-3xl p-5 pb-safe-lg border-t border-cyan-500/40"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1 rounded-full bg-slate-500/60 mx-auto mb-4" />
@@ -809,7 +809,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       {/* Import Local File Modal (EPUB, PDF, CBZ/CBR, M4B) */}
       {importModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+          className="fixed inset-0 z-50 pt-safe pb-safe flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
           onClick={() => setImportModalOpen(false)}
         >
           <form

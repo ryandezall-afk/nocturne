@@ -1,5 +1,6 @@
 import { getAccessToken, getSession } from './auth';
 import { getEcosystemClient, requireEcosystemClient } from './client';
+import { nativeFetch } from '../nativeFetch';
 import type {
   EcosystemConnectionDetails,
   EcosystemConnectionState,
@@ -158,7 +159,7 @@ export async function serverFetch(
 
   const timer = globalThis.setTimeout(() => controller.abort(new Error('Request timed out')), timeoutMs);
   try {
-    return await fetch(`${baseUrl}${cleanPath}`, {
+    return await nativeFetch(`${baseUrl}${cleanPath}`, {
       ...rest,
       headers,
       signal: controller.signal,

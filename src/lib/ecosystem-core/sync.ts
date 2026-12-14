@@ -111,6 +111,30 @@ export async function deleteNocturneBookmark(bookmarkId: string): Promise<void> 
   if (error) throw new Error(error.message);
 }
 
+export async function loadSyncedNocturneSources<T = unknown>(): Promise<T[] | null> {
+  const supabase = getEcosystemClient();
+  if (!supabase) return null;
+  const { data: sessionData } = await supabase.auth.getSession();
+  const meta = sessionData.session?.user?.user_metadata as
+    | { nocturne_sources?: unknown }
+    | undefined;
+  if (Array.isArray(meta?.nocturne_sources)) {
+    return meta.nocturne_sources as T[];
+  }
+  return null;
+}
+
+export async function saveSyncedNocturneSources<T = unknown>(sources: T[]): Promise<void> {
+  const supabase = getEcosystemClient();
+  if (!supabase) return;
+  const { data: sessionData } = await supabase.auth.getSession();
+  if (!sessionData.session?.user?.id) return;
+  const { error } = await supabase.auth.updateUser({
+    data: { nocturne_sources: sources },
+  });
+  if (error) throw new Error(error.message);
+}
+
 // ============================================================================
 // Music App Cloud Sync Helpers
 // ============================================================================

@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import { nativeFetch } from '../lib/nativeFetch';
+import { isTauriNative, nativeFetch, nativeFetchWithTimeout } from '../lib/nativeFetch';
 import {
   ClaimStatusResult,
   ConnectionMode,
@@ -10,11 +10,13 @@ import {
   PowerOfSimpleSession,
   QueueItem,
   QueueOrigin,
+  SearchCatalogResult,
   SearchSource,
   SeriesCollection,
   SourceMediaType,
   SourcePreset,
   SourceReleaseOption,
+  SourceSearchStatus,
   SourceTier,
   StorageSnapshot,
   SyncedServiceStatus,
@@ -30,13 +32,27 @@ import {
   probeAudioDurationSeconds,
 } from './archiveParser';
 import {
+  getDirectSourceProbeUrl,
+  mergeAndInterleaveDiscoverItems,
+  searchGutendex,
+  searchInternetArchive,
+  searchLibriVox,
+  searchMangaDex,
+  searchOpdsOrCustomSource,
+  searchOpenLibrary,
+  searchStandardEbooks,
+  type SourceSearchOutcome,
+} from './directSearch';
+import {
   claimQrSignInSession,
   createQrSignInSession,
   getConnectionDetails,
   getPrimaryServer,
   getSession,
+  loadSyncedNocturneSources,
   normalizeServerUrl,
   probeServerHealth,
+  saveSyncedNocturneSources,
   serverFetch,
   signIn,
   signOut,
@@ -53,7 +69,8 @@ import {
  */
 export const USE_MOCK_DATA = false;
 
-const LOCAL_SOURCES_KEY = 'nocturne_sources_v1';
+const LEGACY_SOURCES_KEY = 'nocturne_sources_v1';
+const LOCAL_SOURCES_KEY = 'nocturne_sources_v2';
 const LOCAL_LIBRARY_KEY = 'nocturne_local_library_v1';
 const LOCAL_QUEUE_KEY = 'nocturne_local_queue_v1';
 
@@ -82,12 +99,12 @@ function pickCoverTheme(seed: string): CoverTheme {
   return COVER_THEMES[Math.abs(hash) % COVER_THEMES.length];
 }
 
-// Default direct on-device sources (always available in standalone mode)
-const DEFAULT_DIRECT_SOURCES: SearchSource[] = [
+// Default direct on-device standalone sources (all 5 pre-enabled on first launch, zero server/API key required)
+export const DEFAULT_DIRECT_SOURCES: SearchSource[] = [
   {
     id: 'gutenberg',
-    name: 'Project Gutenberg',
-    subtitle: 'Public Domain EPUB Catalog (Gutendex)',
+    name: 'Project Gutenberg (Gutendex API)',
+    subtitle: 'Free Public Domain EPUBs via Gutendex',
     url: 'https://gutendex.com/books',
     tier: 'direct',
     protocol: 'API',
@@ -100,7 +117,7 @@ const DEFAULT_DIRECT_SOURCES: SearchSource[] = [
   {
     id: 'openlibrary',
     name: 'Open Library',
-    subtitle: 'Direct Metadata & Public Books API',
+    subtitle: 'Books, Editions & Archive EPUB Metadata',
     url: 'https://openlibrary.org/search.json',
     tier: 'direct',
     protocol: 'API',
@@ -111,60 +128,161 @@ const DEFAULT_DIRECT_SOURCES: SearchSource[] = [
     status: 'online',
   },
   {
+    id: 'standard-ebooks',
+    name: 'Standard Ebooks (OPDS)',
+    subtitle: 'High-Quality Formatted Public Domain EPUBs',
+    url: 'https://standardebooks.org/feeds/opds',
+    searchUrlTemplate: 'https://standardebooks.org/feeds/opds/all?query={query}',
+    tier: 'direct',
+    protocol: 'OPDS',
+    mediaTypes: ['books'],
+    priority: 3,
+    enabled: true,
+    latencyMs: 0,
+    status: 'online',
+  },
+  {
+    id: 'librivox',
+    name: 'LibriVox',
+    subtitle: 'Free Public-Domain Audiobooks (MP3)',
+    url: 'https://librivox.org/api/feed/audiobooks',
+    tier: 'direct',
+    protocol: 'API',
+    mediaTypes: ['audiobooks'],
+    priority: 4,
+    enabled: true,
+    latencyMs: 0,
+    status: 'online',
+  },
+  {
     id: 'mangadex',
     name: 'MangaDex',
-    subtitle: 'Direct Manga Catalog & Chapters API',
-    url: 'https://api.mangadex.org/manga',
+    subtitle: 'Live Manga Chapters & Covers API',
+    url: 'https://api.mangadex.org',
     tier: 'direct',
     protocol: 'API',
     mediaTypes: ['manga'],
-    priority: 3,
+    priority: 5,
     enabled: true,
     latencyMs: 0,
     status: 'online',
   },
 ];
 
-const BUILTIN_SOURCE_PRESETS: SourcePreset[] = [
+// Preloaded 1-Tap "Add Source" Catalog (Standalone Direct + OPDS + Custom + Optional Server)
+export const BUILTIN_SOURCE_PRESETS: SourcePreset[] = [
+  {
+    id: 'preset-internet-archive',
+    sourceId: 'internet-archive',
+    name: 'Internet Archive (Books & Audio)',
+    subtitle: 'Millions of free EPUBs, PDFs & spoken audiobooks directly from archive.org',
+    url: 'https://archive.org/advancedsearch.php',
+    tier: 'direct',
+    protocol: 'API',
+    mediaTypes: ['books', 'audiobooks'],
+    badge: 'Books & Audio',
+  },
+  {
+    id: 'preset-feedbooks',
+    sourceId: 'feedbooks-opds',
+    name: 'Feedbooks Public Domain (OPDS)',
+    subtitle: 'Curated public-domain EPUB catalog over standard OPDS Atom feeds',
+    url: 'https://catalog.feedbooks.com/publicdomain/browse/top.atom',
+    searchUrlTemplate: 'https://catalog.feedbooks.com/publicdomain/search.atom?query={query}',
+    tier: 'direct',
+    protocol: 'OPDS',
+    mediaTypes: ['books'],
+    badge: 'OPDS',
+  },
+  {
+    id: 'preset-manybooks',
+    sourceId: 'manybooks-opds',
+    name: 'ManyBooks (OPDS)',
+    subtitle: '50,000+ free classic & indie ebooks via OPDS feed',
+    url: 'https://manybooks.net/opds/index.php',
+    searchUrlTemplate: 'https://manybooks.net/opds/search.php?q={query}',
+    tier: 'direct',
+    protocol: 'OPDS',
+    mediaTypes: ['books'],
+    badge: 'OPDS',
+  },
   {
     id: 'preset-gutenberg',
-    name: 'Project Gutenberg',
-    subtitle: 'Public Domain EPUB Catalog (Gutendex)',
+    sourceId: 'gutenberg',
+    name: 'Project Gutenberg (Gutendex API)',
+    subtitle: 'Free Public Domain EPUBs via Gutendex',
     url: 'https://gutendex.com/books',
     tier: 'direct',
     protocol: 'API',
     mediaTypes: ['books'],
-    badge: 'Direct',
+    badge: 'Default',
   },
   {
     id: 'preset-openlibrary',
+    sourceId: 'openlibrary',
     name: 'Open Library',
-    subtitle: 'Open Books & Editions Search',
+    subtitle: 'Books, Editions & Archive EPUB Metadata',
     url: 'https://openlibrary.org/search.json',
     tier: 'direct',
     protocol: 'API',
     mediaTypes: ['books'],
-    badge: 'Direct',
+    badge: 'Default',
+  },
+  {
+    id: 'preset-standard-ebooks',
+    sourceId: 'standard-ebooks',
+    name: 'Standard Ebooks (OPDS)',
+    subtitle: 'High-Quality Formatted Public Domain EPUBs',
+    url: 'https://standardebooks.org/feeds/opds',
+    searchUrlTemplate: 'https://standardebooks.org/feeds/opds/all?query={query}',
+    tier: 'direct',
+    protocol: 'OPDS',
+    mediaTypes: ['books'],
+    badge: 'Default',
+  },
+  {
+    id: 'preset-librivox',
+    sourceId: 'librivox',
+    name: 'LibriVox',
+    subtitle: 'Free Public-Domain Audiobooks (MP3)',
+    url: 'https://librivox.org/api/feed/audiobooks',
+    tier: 'direct',
+    protocol: 'API',
+    mediaTypes: ['audiobooks'],
+    badge: 'Default',
   },
   {
     id: 'preset-mangadex',
+    sourceId: 'mangadex',
     name: 'MangaDex',
-    subtitle: 'Direct Manga API',
-    url: 'https://api.mangadex.org/manga',
+    subtitle: 'Live Manga Chapters & Covers API',
+    url: 'https://api.mangadex.org',
     tier: 'direct',
     protocol: 'API',
     mediaTypes: ['manga'],
-    badge: 'Manga',
+    badge: 'Default',
   },
   {
-    id: 'preset-annas-archive',
-    name: "Anna's Archive",
-    subtitle: 'Direct Mirror · Books & Manga',
-    url: 'https://annas-archive.org',
+    id: 'preset-custom-opds',
+    name: 'Custom OPDS Feed',
+    subtitle: 'Add any Kavita, Komga, Calibre-Web, or public Atom OPDS feed URL',
+    url: '',
+    tier: 'direct',
+    protocol: 'OPDS',
+    mediaTypes: ['books', 'manga'],
+    badge: 'Custom',
+    isCustomTemplate: 'opds',
+  },
+  {
+    id: 'preset-custom-direct',
+    name: 'Custom Direct Site',
+    subtitle: 'Add any direct HTTP/JSON/XML ebook or manga catalog endpoint',
+    url: '',
     tier: 'direct',
     protocol: 'HTTP',
-    mediaTypes: ['books', 'manga'],
-    badge: 'Mirror',
+    mediaTypes: ['books', 'audiobooks', 'manga'],
+    badge: 'Custom',
+    isCustomTemplate: 'direct',
   },
   {
     id: 'preset-readarr-prowlarr',
@@ -485,18 +603,13 @@ export const authService: AuthService = {
     const normalized = normalizeServerUrl(serverUrl);
     if (!normalized) return null;
     try {
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 5000);
-      try {
-        const res = await fetch(`${normalized}/api/auth/claim-status`, {
-          method: 'GET',
-          signal: controller.signal,
-        });
-        if (!res.ok) return null;
-        return (await res.json()) as ClaimStatusResult;
-      } finally {
-        window.clearTimeout(timer);
-      }
+      const res = await nativeFetchWithTimeout(
+        `${normalized}/api/auth/claim-status`,
+        { method: 'GET' },
+        5000
+      );
+      if (!res.ok) return null;
+      return (await res.json()) as ClaimStatusResult;
     } catch {
       return null;
     }
@@ -668,8 +781,10 @@ export const authService: AuthService = {
 };
 
 export interface CreateSourceInput {
+  id?: string;
   name: string;
   url: string;
+  searchUrlTemplate?: string;
   tier: SourceTier;
   protocol: SearchSource['protocol'];
   mediaTypes: SourceMediaType[];
@@ -684,322 +799,58 @@ export interface DiscoverService {
   getSourcePresets(): Promise<SourcePreset[]>;
   searchCatalog(
     query?: string,
-    options?: { isServerConnected?: boolean; enabledSources?: SearchSource[] }
-  ): Promise<DiscoverItem[]>;
+    options?: { isServerConnected?: boolean; enabledSources?: SearchSource[]; page?: number }
+  ): Promise<SearchCatalogResult>;
   createSource(input: CreateSourceInput, nextPriority: number): Promise<SearchSource>;
   updateSource(source: SearchSource): Promise<SearchSource>;
   deleteSource(sourceId: string): Promise<void>;
-  testSource(source: SearchSource): Promise<{ status: 'online' | 'error'; latencyMs: number }>;
+  testSource(source: SearchSource): Promise<{ status: 'online' | 'error'; latencyMs: number; error?: string }>;
 }
 
-async function searchGutendex(query: string): Promise<DiscoverItem[]> {
-  try {
-    const url = query.trim()
-      ? `https://gutendex.com/books?search=${encodeURIComponent(query.trim())}`
-      : 'https://gutendex.com/books?sort=popular';
-    const res = await nativeFetch(url);
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      results?: Array<{
-        id: number;
-        title: string;
-        authors?: Array<{ name: string }>;
-        summaries?: string[];
-        download_count?: number;
-        formats?: Record<string, string>;
-      }>;
-    };
-    return (data.results ?? []).slice(0, 10).map((book) => {
-      const author = book.authors?.[0]?.name ?? 'Unknown Author';
-      const epubUrl =
-        book.formats?.['application/epub+zip'] ||
-        book.formats?.['application/epub'] ||
-        '';
-      const pdfUrl = book.formats?.['application/pdf'] || '';
-      const coverUrl = book.formats?.['image/jpeg'] || undefined;
-      const hasEpub = Boolean(epubUrl);
-      const format: FileFormat = hasEpub ? 'EPUB' : 'PDF';
-      const downloadUrl = epubUrl || pdfUrl || undefined;
-      const release: SourceReleaseOption = {
-        id: `rel-gutenberg-${book.id}`,
-        sourceId: 'gutenberg',
-        sourceName: 'Project Gutenberg',
-        sourceTier: 'direct',
-        format,
-        sizeLabel: '1.8 MB',
-        sizeMb: 1.8,
-        isDirect: true,
-        qualityNote: 'Public Domain Direct',
-        downloadUrl,
-      };
+function loadPersistedLocalSources(): SearchSource[] {
+  const v2 = loadLocalJson<SearchSource[] | null>(LOCAL_SOURCES_KEY, null);
+  if (Array.isArray(v2) && v2.length > 0) {
+    return v2;
+  }
+
+  // Migrate legacy nocturne_sources_v1 while ensuring all 5 default standalone sources are present & enabled
+  const legacy = loadLocalJson<SearchSource[] | null>(LEGACY_SOURCES_KEY, null);
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    const legacyById = new Map(legacy.map((s) => [s.id, s]));
+    const merged: SearchSource[] = DEFAULT_DIRECT_SOURCES.map((def) => {
+      const prev = legacyById.get(def.id);
+      if (!prev) return { ...def };
       return {
-        id: `gutenberg-${book.id}`,
-        title: book.title,
-        author,
-        kind: 'book',
-        format,
-        sizeLabel: '1.8 MB',
-        sizeMb: 1.8,
-        sourceId: 'gutenberg',
-        sourceName: 'Project Gutenberg',
-        sourceTier: 'direct',
-        sourcesCount: 1,
-        seeds: book.download_count ?? 0,
-        coverTheme: pickCoverTheme(book.title),
-        coverImageUrl: coverUrl,
-        downloadUrl,
-        synopsis:
-          book.summaries?.[0] ||
-          `Public domain edition available directly from Project Gutenberg.`,
-        year: 0,
-        releases: [release],
+        ...def,
+        enabled: prev.enabled,
+        latencyMs: prev.latencyMs ?? 0,
+        status: prev.status ?? 'online',
       };
     });
-  } catch {
-    return [];
-  }
-}
-
-async function searchOpenLibrary(query: string): Promise<DiscoverItem[]> {
-  if (!query.trim()) return [];
-  try {
-    const res = await nativeFetch(
-      `https://openlibrary.org/search.json?q=${encodeURIComponent(query.trim())}&limit=8&fields=key,title,author_name,first_publish_year,cover_i,ia,ebook_access`
-    );
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      docs?: Array<{
-        key?: string;
-        title?: string;
-        author_name?: string[];
-        first_publish_year?: number;
-        cover_i?: number;
-        ia?: string[];
-        ebook_access?: string;
-      }>;
-    };
-    return (data.docs ?? [])
-      .filter((doc) => doc.title)
-      .slice(0, 8)
-      .map((doc, idx) => {
-        const title = doc.title ?? 'Untitled';
-        const author = doc.author_name?.[0] ?? 'Unknown Author';
-        const id = `ol-${(doc.key ?? String(idx)).replace(/[^a-zA-Z0-9_-]/g, '')}`;
-        const coverImageUrl = doc.cover_i
-          ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-M.jpg`
-          : undefined;
-        const iaId = doc.ia?.[0];
-        const downloadUrl =
-          iaId && doc.ebook_access === 'public'
-            ? `https://archive.org/download/${encodeURIComponent(iaId)}/${encodeURIComponent(iaId)}.epub`
-            : undefined;
-        const release: SourceReleaseOption = {
-          id: `rel-${id}`,
-          sourceId: 'openlibrary',
-          sourceName: 'Open Library',
-          sourceTier: 'direct',
-          format: 'EPUB',
-          sizeLabel: '2.4 MB',
-          sizeMb: 2.4,
-          isDirect: true,
-          qualityNote: downloadUrl ? 'Public Archive EPUB' : 'Open Library Catalog',
-          downloadUrl,
-        };
-        return {
-          id,
-          title,
-          author,
-          kind: 'book',
-          format: 'EPUB',
-          sizeLabel: '2.4 MB',
-          sizeMb: 2.4,
-          sourceId: 'openlibrary',
-          sourceName: 'Open Library',
-          sourceTier: 'direct',
-          sourcesCount: 1,
-          seeds: 0,
-          coverTheme: pickCoverTheme(title),
-          coverImageUrl,
-          downloadUrl,
-          synopsis: downloadUrl
-            ? `Public domain edition indexed via Open Library & Internet Archive.`
-            : `Catalog entry indexed via Open Library.`,
-          year: doc.first_publish_year ?? 0,
-          releases: [release],
-        };
-      });
-  } catch {
-    return [];
-  }
-}
-
-async function searchMangaDex(query: string): Promise<DiscoverItem[]> {
-  try {
-    const base = 'https://api.mangadex.org/manga';
-    const url = query.trim()
-      ? `${base}?title=${encodeURIComponent(query.trim())}&limit=8&includes[]=cover_art&includes[]=author&contentRating[]=safe&contentRating[]=suggestive`
-      : `${base}?limit=6&order[followedCount]=desc&includes[]=cover_art&includes[]=author&contentRating[]=safe`;
-    const res = await nativeFetch(url);
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      data?: Array<{
-        id: string;
-        attributes?: {
-          title?: Record<string, string>;
-          description?: Record<string, string>;
-          year?: number;
-        };
-        relationships?: Array<{
-          type?: string;
-          attributes?: {
-            fileName?: string;
-            name?: string;
-          };
-        }>;
-      }>;
-    };
-    return (data.data ?? []).slice(0, 8).map((item) => {
-      const titles = item.attributes?.title ?? {};
-      const title = titles.en || Object.values(titles)[0] || 'Untitled Manga';
-      const descriptions = item.attributes?.description ?? {};
-      const synopsis =
-        descriptions.en ||
-        Object.values(descriptions)[0] ||
-        'Direct manga series from MangaDex.';
-      const coverRel = item.relationships?.find((r) => r.type === 'cover_art');
-      const authorRel = item.relationships?.find((r) => r.type === 'author');
-      const coverFile = coverRel?.attributes?.fileName;
-      const coverImageUrl = coverFile
-        ? `https://uploads.mangadex.org/covers/${item.id}/${coverFile}.256.jpg`
-        : undefined;
-      const author = authorRel?.attributes?.name || 'MangaDex';
-      const release: SourceReleaseOption = {
-        id: `rel-md-${item.id}`,
-        sourceId: 'mangadex',
-        sourceName: 'MangaDex',
-        sourceTier: 'direct',
-        format: 'CBZ',
-        sizeLabel: 'Chapter CBZ',
-        sizeMb: 28,
-        isDirect: true,
-        qualityNote: 'Direct Chapters',
-      };
-      return {
-        id: `mangadex-${item.id}`,
-        title,
-        author,
-        kind: 'manga',
-        format: 'CBZ',
-        sizeLabel: 'Chapter CBZ',
-        sizeMb: 28,
-        sourceId: 'mangadex',
-        sourceName: 'MangaDex',
-        sourceTier: 'direct',
-        sourcesCount: 1,
-        seeds: 0,
-        coverTheme: pickCoverTheme(title),
-        coverImageUrl,
-        mangadexMangaId: item.id,
-        synopsis,
-        year: item.attributes?.year ?? 0,
-        releases: [release],
-      };
-    });
-  } catch {
-    return [];
-  }
-}
-
-async function searchCustomDirectSource(
-  source: SearchSource,
-  query: string
-): Promise<DiscoverItem[]> {
-  if (!source.enabled || !/^https?:\/\//i.test(source.url)) return [];
-  try {
-    const rawUrl = source.url.trim();
-    const searchUrl = query.trim()
-      ? rawUrl.includes('{query}')
-        ? rawUrl.replace('{query}', encodeURIComponent(query.trim()))
-        : `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}q=${encodeURIComponent(query.trim())}`
-      : rawUrl.replace('{query}', '');
-
-    const res = await nativeFetch(searchUrl, { method: 'GET' });
-    if (!res.ok) return [];
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    const text = await res.text();
-
-    if (contentType.includes('xml') || text.trim().startsWith('<')) {
-      const doc = new DOMParser().parseFromString(text, 'application/xml');
-      const entries = Array.from(doc.querySelectorAll('entry, item')).slice(0, 8);
-      return entries.map((entry, idx) => {
-        const title = entry.querySelector('title')?.textContent?.trim() || 'Untitled';
-        const author =
-          entry.querySelector('author > name')?.textContent?.trim() ||
-          entry.querySelector('author')?.textContent?.trim() ||
-          source.name;
-        const summary =
-          entry.querySelector('summary, content, description')?.textContent?.trim() ||
-          `Available from ${source.name}.`;
-        const links = Array.from(entry.querySelectorAll('link'));
-        const acqLink =
-          links.find((l) => (l.getAttribute('rel') || '').includes('acquisition')) ||
-          links.find((l) =>
-            (l.getAttribute('type') || '').includes('epub') ||
-            (l.getAttribute('type') || '').includes('cbz') ||
-            (l.getAttribute('type') || '').includes('pdf')
-          );
-        const imgLink = links.find((l) => (l.getAttribute('rel') || '').includes('image'));
-        const href = acqLink?.getAttribute('href') || undefined;
-        const mime = (acqLink?.getAttribute('type') || '').toLowerCase();
-        const format: FileFormat = mime.includes('cbz')
-          ? 'CBZ'
-          : mime.includes('pdf')
-            ? 'PDF'
-            : 'EPUB';
-        const downloadUrl = href ? new URL(href, rawUrl).toString() : undefined;
-        const coverImageUrl = imgLink?.getAttribute('href')
-          ? new URL(imgLink.getAttribute('href')!, rawUrl).toString()
-          : undefined;
-        const id = `${source.id}-${idx}-${title.slice(0, 12).replace(/[^a-zA-Z0-9]/g, '')}`;
-        return {
-          id,
-          title,
-          author,
-          kind: format === 'CBZ' ? 'manga' : 'book',
-          format,
-          sizeLabel: '2.5 MB',
-          sizeMb: 2.5,
-          sourceId: source.id,
-          sourceName: source.name,
-          sourceTier: 'direct',
-          sourcesCount: 1,
-          seeds: 0,
-          coverTheme: pickCoverTheme(title),
-          coverImageUrl,
-          downloadUrl,
-          synopsis: summary,
-          year: 0,
-          releases: [
-            {
-              id: `rel-${id}`,
-              sourceId: source.id,
-              sourceName: source.name,
-              sourceTier: 'direct',
-              format,
-              sizeLabel: '2.5 MB',
-              sizeMb: 2.5,
-              isDirect: true,
-              qualityNote: source.protocol,
-              downloadUrl,
-            },
-          ],
-        };
-      });
+    const defaultIds = new Set(DEFAULT_DIRECT_SOURCES.map((d) => d.id));
+    let nextPrio = merged.length + 1;
+    for (const s of legacy) {
+      if (!defaultIds.has(s.id) && !s.id.startsWith('readarr-idx-') && !s.id.startsWith('prowlarr-idx-')) {
+        merged.push({ ...s, priority: nextPrio++ });
+      }
     }
-    return [];
-  } catch {
-    return [];
+    saveLocalJson(LOCAL_SOURCES_KEY, merged);
+    return merged;
   }
+
+  const fresh = DEFAULT_DIRECT_SOURCES.map((d) => ({ ...d }));
+  saveLocalJson(LOCAL_SOURCES_KEY, fresh);
+  return fresh;
+}
+
+function persistLocalAndCloudSources(sources: SearchSource[]): void {
+  const persistable = sources.filter(
+    (s) => !s.id.startsWith('readarr-idx-') && !s.id.startsWith('prowlarr-idx-')
+  );
+  saveLocalJson(LOCAL_SOURCES_KEY, persistable);
+  void saveSyncedNocturneSources(persistable).catch(() => {
+    // Cloud sync is best-effort when signed into Supabase
+  });
 }
 
 async function searchReadarrServer(query: string): Promise<DiscoverItem[]> {
@@ -1143,8 +994,28 @@ async function searchProwlarrServer(query: string): Promise<DiscoverItem[]> {
 
 export const discoverService: DiscoverService = {
   async getSources(isServerConnected = false) {
-    const stored = loadLocalJson<SearchSource[]>(LOCAL_SOURCES_KEY, DEFAULT_DIRECT_SOURCES);
-    const localSources = stored.length > 0 ? stored : DEFAULT_DIRECT_SOURCES;
+    let localSources = loadPersistedLocalSources();
+
+    // Merge cloud-synced sources from Supabase if the user is signed in
+    try {
+      const cloudSources = await loadSyncedNocturneSources<SearchSource>();
+      if (Array.isArray(cloudSources) && cloudSources.length > 0) {
+        const localIds = new Set(localSources.map((s) => s.id));
+        const merged = [...localSources];
+        for (const cs of cloudSources) {
+          if (cs && typeof cs.id === 'string' && typeof cs.name === 'string') {
+            if (!localIds.has(cs.id)) {
+              merged.push(cs);
+              localIds.add(cs.id);
+            }
+          }
+        }
+        localSources = merged;
+        saveLocalJson(LOCAL_SOURCES_KEY, localSources);
+      }
+    } catch {
+      // Standalone or offline; keep local sources
+    }
 
     if (!isServerConnected) {
       return localSources;
@@ -1228,10 +1099,7 @@ export const discoverService: DiscoverService = {
   },
 
   saveSources(sources: SearchSource[]) {
-    const persistable = sources.filter(
-      (s) => !s.id.startsWith('readarr-idx-') && !s.id.startsWith('prowlarr-idx-')
-    );
-    saveLocalJson(LOCAL_SOURCES_KEY, persistable);
+    persistLocalAndCloudSources(sources);
   },
 
   async getSourcePresets() {
@@ -1240,38 +1108,136 @@ export const discoverService: DiscoverService = {
 
   async searchCatalog(query = '', options) {
     const isServerConnected = options?.isServerConnected ?? false;
-    const enabledSources = options?.enabledSources ?? DEFAULT_DIRECT_SOURCES;
-    const enabledList = enabledSources.filter((s) => s.enabled);
-    const enabledIds = new Set(enabledList.map((s) => s.id));
+    const page = Math.max(1, options?.page ?? 1);
+    const allSources =
+      options?.enabledSources && options.enabledSources.length > 0
+        ? options.enabledSources
+        : DEFAULT_DIRECT_SOURCES;
 
-    const tasks: Promise<DiscoverItem[]>[] = [];
-    if (enabledIds.has('gutenberg') || enabledSources.length === 0) {
-      tasks.push(searchGutendex(query));
-    }
-    if (query.trim() && enabledIds.has('openlibrary')) {
-      tasks.push(searchOpenLibrary(query));
-    }
-    if (enabledIds.has('mangadex')) {
-      tasks.push(searchMangaDex(query));
-    }
-    for (const custom of enabledList) {
-      if (custom.isCustom && custom.tier === 'direct') {
-        tasks.push(searchCustomDirectSource(custom, query));
+    const enabledDirect = allSources
+      .filter((s) => s.enabled && s.tier === 'direct')
+      .sort((a, b) => a.priority - b.priority);
+
+    const tasks: Promise<SourceSearchOutcome>[] = [];
+
+    for (const src of enabledDirect) {
+      switch (src.id) {
+        case 'gutenberg':
+          tasks.push(searchGutendex(query, page, src.name));
+          break;
+        case 'openlibrary':
+          tasks.push(searchOpenLibrary(query, page, src.name));
+          break;
+        case 'standard-ebooks':
+          tasks.push(searchStandardEbooks(query, page, src.name));
+          break;
+        case 'librivox':
+          tasks.push(searchLibriVox(query, page, src.name));
+          break;
+        case 'mangadex':
+          tasks.push(searchMangaDex(query, page, src.name));
+          break;
+        case 'internet-archive':
+          tasks.push(searchInternetArchive(query, page, src.name));
+          break;
+        default:
+          tasks.push(searchOpdsOrCustomSource(src, query, page));
+          break;
       }
     }
-    if (query.trim() && isServerConnected) {
-      tasks.push(searchReadarrServer(query));
-      tasks.push(searchProwlarrServer(query));
+
+    if (query.trim() && isServerConnected && page === 1) {
+      tasks.push(
+        (async (): Promise<SourceSearchOutcome> => {
+          const started = performance.now();
+          try {
+            const items = await searchReadarrServer(query);
+            return {
+              items,
+              status: {
+                sourceId: 'readarr-server',
+                sourceName: 'Readarr (Home Server)',
+                status: items.length > 0 ? 'ok' : 'empty',
+                count: items.length,
+                hasMore: false,
+                latencyMs: Math.max(1, Math.round(performance.now() - started)),
+              },
+            };
+          } catch (err) {
+            return {
+              items: [],
+              status: {
+                sourceId: 'readarr-server',
+                sourceName: 'Readarr (Home Server)',
+                status: 'error',
+                count: 0,
+                hasMore: false,
+                error: err instanceof Error ? err.message : 'Readarr unreachable',
+                latencyMs: Math.max(1, Math.round(performance.now() - started)),
+              },
+            };
+          }
+        })()
+      );
+      tasks.push(
+        (async (): Promise<SourceSearchOutcome> => {
+          const started = performance.now();
+          try {
+            const items = await searchProwlarrServer(query);
+            return {
+              items,
+              status: {
+                sourceId: 'prowlarr-server',
+                sourceName: 'Prowlarr (Home Server)',
+                status: items.length > 0 ? 'ok' : 'empty',
+                count: items.length,
+                hasMore: false,
+                latencyMs: Math.max(1, Math.round(performance.now() - started)),
+              },
+            };
+          } catch (err) {
+            return {
+              items: [],
+              status: {
+                sourceId: 'prowlarr-server',
+                sourceName: 'Prowlarr (Home Server)',
+                status: 'error',
+                count: 0,
+                hasMore: false,
+                error: err instanceof Error ? err.message : 'Prowlarr unreachable',
+                latencyMs: Math.max(1, Math.round(performance.now() - started)),
+              },
+            };
+          }
+        })()
+      );
     }
 
-    const settled = await Promise.all(tasks);
-    return settled.flat();
+    if (tasks.length === 0) {
+      return {
+        items: [],
+        sourceStatuses: [],
+        hasMore: false,
+        page,
+      };
+    }
+
+    const outcomes = await Promise.all(tasks);
+    const sourceStatuses: SourceSearchStatus[] = outcomes.map((o) => o.status);
+    const mergedItems = mergeAndInterleaveDiscoverItems(outcomes.map((o) => o.items));
+    const hasMore = sourceStatuses.some((s) => s.hasMore);
+
+    return {
+      items: mergedItems,
+      sourceStatuses,
+      hasMore,
+      page,
+    };
   },
 
   async createSource(input, nextPriority) {
     const cleanUrl = input.url.trim();
     if (input.tier === 'server') {
-      // Try adding as a Torznab indexer in Readarr (or Prowlarr)
       const payload = {
         enableRss: true,
         enableAutomaticSearch: true,
@@ -1311,15 +1277,19 @@ export const discoverService: DiscoverService = {
       }
     }
 
+    const isBuiltinPreset = Boolean(input.id);
     const created: SearchSource = {
-      id: `src-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: input.id || `src-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: input.name.trim(),
       subtitle:
         input.subtitle?.trim() ||
         (input.tier === 'server'
           ? `${input.protocol} Indexer${input.vpnProtected ? ' · Home Server VPN' : ''}`
-          : 'Custom Direct Source'),
+          : input.protocol === 'OPDS'
+            ? 'Custom OPDS Feed'
+            : 'Custom Direct Source'),
       url: cleanUrl,
+      searchUrlTemplate: input.searchUrlTemplate?.trim() || undefined,
       tier: input.tier,
       protocol: input.protocol,
       mediaTypes: input.mediaTypes.length > 0 ? input.mediaTypes : ['books'],
@@ -1329,11 +1299,12 @@ export const discoverService: DiscoverService = {
       status: 'online',
       vpnProtected: input.tier === 'server' ? input.vpnProtected ?? true : false,
       apiKey: input.apiKey?.trim() || undefined,
-      isCustom: true,
+      isCustom: !isBuiltinPreset,
     };
 
-    const existing = loadLocalJson<SearchSource[]>(LOCAL_SOURCES_KEY, DEFAULT_DIRECT_SOURCES);
-    saveLocalJson(LOCAL_SOURCES_KEY, [...existing, created]);
+    const existing = loadPersistedLocalSources();
+    const deduped = existing.filter((s) => s.id !== created.id);
+    persistLocalAndCloudSources([...deduped, created]);
     return created;
   },
 
@@ -1363,9 +1334,9 @@ export const discoverService: DiscoverService = {
       return source;
     }
 
-    const existing = loadLocalJson<SearchSource[]>(LOCAL_SOURCES_KEY, DEFAULT_DIRECT_SOURCES);
+    const existing = loadPersistedLocalSources();
     const updated = existing.map((s) => (s.id === source.id ? source : s));
-    saveLocalJson(LOCAL_SOURCES_KEY, updated);
+    persistLocalAndCloudSources(updated);
     return source;
   },
 
@@ -1379,11 +1350,8 @@ export const discoverService: DiscoverService = {
       });
       return;
     }
-    const existing = loadLocalJson<SearchSource[]>(LOCAL_SOURCES_KEY, DEFAULT_DIRECT_SOURCES);
-    saveLocalJson(
-      LOCAL_SOURCES_KEY,
-      existing.filter((s) => s.id !== sourceId)
-    );
+    const existing = loadPersistedLocalSources();
+    persistLocalAndCloudSources(existing.filter((s) => s.id !== sourceId));
   },
 
   async testSource(source) {
@@ -1395,35 +1363,53 @@ export const discoverService: DiscoverService = {
         path: '/api/v1/system/status',
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - started));
-      return { status: res?.ok ? 'online' : 'error', latencyMs: res?.ok ? latencyMs : 0 };
+      return {
+        status: res?.ok ? 'online' : 'error',
+        latencyMs: res?.ok ? latencyMs : 0,
+        error: res?.ok ? undefined : 'Home Server indexer unreachable',
+      };
     }
 
-    const url = source.url.trim();
-    if (!/^https?:\/\//i.test(url)) {
-      return { status: 'error', latencyMs: 0 };
+    const probeUrl = getDirectSourceProbeUrl(source);
+    if (!/^https?:\/\//i.test(probeUrl)) {
+      return { status: 'error', latencyMs: 0, error: 'Invalid URL' };
     }
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 5000);
     try {
-      const res = await nativeFetch(url, { method: 'GET', signal: controller.signal });
+      const res = await nativeFetchWithTimeout(
+        probeUrl,
+        {
+          method: 'GET',
+          headers:
+            source.protocol === 'OPDS'
+              ? { Accept: 'application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8' }
+              : undefined,
+        },
+        8000
+      );
       const latencyMs = Math.max(1, Math.round(performance.now() - started));
-      return { status: res.ok ? 'online' : 'error', latencyMs: res.ok ? latencyMs : 0 };
+      return {
+        status: res.ok ? 'online' : 'error',
+        latencyMs: res.ok ? latencyMs : 0,
+        error: res.ok ? undefined : `HTTP ${res.status}`,
+      };
     } catch (err) {
-      // If CORS blocked reading the response in browser dev, try opaque no-cors reachability probe
-      if (err instanceof TypeError) {
+      // Only on non-Tauri web builds, fall back to an opaque no-cors reachability probe
+      if (!isTauriNative() && err instanceof TypeError) {
         try {
-          await fetch(url, { method: 'GET', mode: 'no-cors', signal: controller.signal });
+          await window.fetch(probeUrl, { method: 'GET', mode: 'no-cors' });
           return {
             status: 'online',
             latencyMs: Math.max(1, Math.round(performance.now() - started)),
           };
         } catch {
-          return { status: 'error', latencyMs: 0 };
+          return { status: 'error', latencyMs: 0, error: 'Network error' };
         }
       }
-      return { status: 'error', latencyMs: 0 };
-    } finally {
-      window.clearTimeout(timer);
+      return {
+        status: 'error',
+        latencyMs: 0,
+        error: err instanceof Error ? err.message : 'Unreachable',
+      };
     }
   },
 };
@@ -1488,8 +1474,10 @@ export async function fetchAudiobookshelfPlayback(itemId: string): Promise<{
 
 export async function fetchMangaDexChapters(mangaId: string): Promise<Array<{ id: string; chapter: string; title: string }>> {
   try {
-    const res = await fetch(
-      `https://api.mangadex.org/manga/${encodeURIComponent(mangaId)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=30`
+    const res = await nativeFetchWithTimeout(
+      `https://api.mangadex.org/manga/${encodeURIComponent(mangaId)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=30`,
+      { method: 'GET' },
+      12000
     );
     if (!res.ok) return [];
     const data = (await res.json()) as {
@@ -1510,7 +1498,11 @@ export async function fetchMangaDexChapters(mangaId: string): Promise<Array<{ id
 
 export async function fetchMangaDexChapterPages(chapterId: string): Promise<string[]> {
   try {
-    const res = await fetch(`https://api.mangadex.org/at-home/server/${encodeURIComponent(chapterId)}`);
+    const res = await nativeFetchWithTimeout(
+      `https://api.mangadex.org/at-home/server/${encodeURIComponent(chapterId)}`,
+      { method: 'GET' },
+      12000
+    );
     if (!res.ok) return [];
     const data = (await res.json()) as {
       baseUrl?: string;
@@ -2041,6 +2033,59 @@ export const queueService: QueueService = {
   },
 };
 
+async function resolveArchiveDownloadUrl(
+  identifier: string,
+  preferredFormat: FileFormat,
+  signal?: AbortSignal
+): Promise<string | null> {
+  try {
+    const res = await nativeFetchWithTimeout(
+      `https://archive.org/metadata/${encodeURIComponent(identifier)}/files`,
+      { method: 'GET', signal },
+      10000
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      result?: Array<{ name?: string; format?: string }>;
+    };
+    const files = data.result ?? [];
+    const pick = (ext: string) =>
+      files.find((f) => (f.name || '').toLowerCase().endsWith(ext));
+
+    const matched =
+      preferredFormat === 'MP3' || preferredFormat === 'M4B'
+        ? pick('.m4b') || pick('_64kb.mp3') || pick('_128kb.mp3') || pick('.mp3')
+        : preferredFormat === 'PDF'
+          ? pick('.pdf') || pick('.epub')
+          : pick('.epub') || pick('.pdf');
+
+    if (!matched?.name) return null;
+    return `https://archive.org/download/${encodeURIComponent(identifier)}/${encodeURIComponent(matched.name)}`;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveLibriVoxFirstMp3(
+  rssUrl: string,
+  signal?: AbortSignal
+): Promise<{ mp3Url: string; trackCount: number } | null> {
+  try {
+    const res = await nativeFetchWithTimeout(rssUrl, { method: 'GET', signal }, 10000);
+    if (!res.ok) return null;
+    const xml = await res.text();
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    const enclosures = Array.from(doc.querySelectorAll('enclosure'));
+    const mp3Urls = enclosures
+      .map((el) => el.getAttribute('url'))
+      .filter((u): u is string => Boolean(u && /^https?:\/\//i.test(u)));
+    if (mp3Urls.length === 0) return null;
+    return { mp3Url: mp3Urls[0], trackCount: mp3Urls.length };
+  } catch {
+    return null;
+  }
+}
+
 export async function executeDirectDownload(
   item: DiscoverItem,
   release: SourceReleaseOption | undefined,
@@ -2052,8 +2097,11 @@ export async function executeDirectDownload(
   const format = release?.format ?? item.format;
   let blob: Blob;
   let coverDataUrl: string | undefined = item.coverImageUrl;
+  let resolvedStreamUrl: string | undefined;
+  let resolvedDurationSec: number | undefined;
+  let resolvedTotalChapters: number | undefined;
 
-  // MangaDex: fetch first English chapter pages and bundle into a real .cbz archive
+  // MangaDex: fetch first English chapter pages via nativeFetch and bundle into a real .cbz archive
   if (item.mangadexMangaId || item.sourceId === 'mangadex') {
     const mangaId = item.mangadexMangaId || item.id.replace(/^mangadex-/, '');
     options.onProgress(5, 0.5, 'Fetching chapters...');
@@ -2071,7 +2119,7 @@ export async function executeDirectDownload(
     let totalBytes = 0;
     for (let i = 0; i < pageUrls.length; i += 1) {
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const pageRes = await fetch(pageUrls[i], { signal: options.signal });
+      const pageRes = await nativeFetch(pageUrls[i], { signal: options.signal });
       if (!pageRes.ok) continue;
       const buf = await pageRes.arrayBuffer();
       totalBytes += buf.byteLength;
@@ -2087,12 +2135,53 @@ export async function executeDirectDownload(
     if (inspected?.coverDataUrl) coverDataUrl = inspected.coverDataUrl;
     options.onProgress(100, 0, 'Saved');
   } else {
-    const url = release?.downloadUrl || item.downloadUrl;
+    let url = release?.downloadUrl || item.downloadUrl;
+
+    // LibriVox RSS: resolve direct MP3 audio track from RSS enclosures
+    if (release?.audioRssUrl && (url === release.audioRssUrl || !url || url.includes('/rss/'))) {
+      options.onProgress(5, 0.2, 'Resolving MP3 chapters...');
+      const rssHit = await resolveLibriVoxFirstMp3(release.audioRssUrl, options.signal);
+      if (rssHit) {
+        url = rssHit.mp3Url;
+        resolvedStreamUrl = rssHit.mp3Url;
+        resolvedTotalChapters = rssHit.trackCount;
+      }
+    }
+
+    // Internet Archive: resolve exact file URL when direct URL isn't populated yet
+    if (!url && release?.archiveIdentifier) {
+      options.onProgress(5, 0.2, 'Resolving archive file...');
+      const archiveUrl = await resolveArchiveDownloadUrl(
+        release.archiveIdentifier,
+        format,
+        options.signal
+      );
+      if (archiveUrl) {
+        url = archiveUrl;
+        if (item.kind === 'audiobook') resolvedStreamUrl = archiveUrl;
+      }
+    }
+
     if (!url) {
       throw new Error(`No direct download URL available for "${item.title}".`);
     }
 
-    const res = await nativeFetch(url, { signal: options.signal });
+    let res = await nativeFetch(url, { signal: options.signal });
+
+    // If guessed Internet Archive filename returned 404, query IA metadata for the real filename
+    if (!res.ok && release?.archiveIdentifier) {
+      const resolved = await resolveArchiveDownloadUrl(
+        release.archiveIdentifier,
+        format,
+        options.signal
+      );
+      if (resolved && resolved !== url) {
+        url = resolved;
+        if (item.kind === 'audiobook') resolvedStreamUrl = resolved;
+        res = await nativeFetch(url, { signal: options.signal });
+      }
+    }
+
     if (!res.ok) {
       throw new Error(`Download failed (HTTP ${res.status})`);
     }
@@ -2130,7 +2219,7 @@ export async function executeDirectDownload(
 
   const sizeMb = +(blob.size / (1024 * 1024)).toFixed(2);
   let chapters: LibraryBook['chapters'];
-  let totalChapters: number | undefined;
+  let totalChapters: number | undefined = resolvedTotalChapters;
   let title = item.title;
   let author = item.author;
   let synopsis = item.synopsis;
@@ -2153,6 +2242,9 @@ export async function executeDirectDownload(
       totalChapters = inspected.pageNames.length;
       if (inspected.coverDataUrl) coverDataUrl = inspected.coverDataUrl;
     }
+  } else if (item.kind === 'audiobook' || format === 'MP3' || format === 'M4B') {
+    const secs = await probeAudioDurationSeconds(blob).catch(() => 0);
+    if (secs > 0) resolvedDurationSec = secs;
   }
 
   const savedBook: LibraryBook = {
@@ -2163,12 +2255,16 @@ export async function executeDirectDownload(
     format,
     sizeLabel: `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb.toFixed(1)} MB`,
     sizeMb,
+    durationLabel: item.durationLabel,
+    durationSeconds: resolvedDurationSec,
+    currentSeconds: item.kind === 'audiobook' ? 0 : undefined,
     currentChapter: 1,
     totalChapters,
     progress: 0,
     statusLabel: 'NEW',
     coverTheme: item.coverTheme,
     coverImageUrl: coverDataUrl,
+    streamUrl: resolvedStreamUrl,
     location: 'local',
     cachedLocally: true,
     synopsis,

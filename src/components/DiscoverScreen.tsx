@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookImage,
   BookOpen,
   Check,
@@ -9,8 +10,10 @@ import {
   Download,
   Headphones,
   Layers,
+  Loader2,
   Lock,
   Plus,
+  RefreshCw,
   Search,
   Server,
   Shield,
@@ -30,12 +33,17 @@ import {
   SearchSource,
   SmartRoutingRules,
   SourceReleaseOption,
+  SourceSearchStatus,
 } from '../types/nocturne';
 import { BookCover } from './BookCover';
 
 interface DiscoverScreenProps {
   connectionMode: ConnectionMode;
   isLoading: boolean;
+  isSearching?: boolean;
+  isLoadingMore?: boolean;
+  searchStatuses?: SourceSearchStatus[];
+  hasMore?: boolean;
   sources: SearchSource[];
   smartRouting: SmartRoutingRules;
   onToggleSource: (sourceId: string) => void;
@@ -52,6 +60,7 @@ interface DiscoverScreenProps {
   onManageSources: () => void;
   onNavigateTab: (tab: 'queue' | 'library') => void;
   onSearchCatalog?: (query: string) => void;
+  onLoadMore?: () => void;
 }
 
 const FILTER_OPTIONS: { id: 'all' | MediaKind; label: string }[] = [
@@ -234,6 +243,10 @@ function evaluateSmartPick(
 export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   connectionMode,
   isLoading,
+  isSearching = false,
+  isLoadingMore = false,
+  searchStatuses = [],
+  hasMore = false,
   sources,
   smartRouting,
   onToggleSource,
@@ -246,12 +259,14 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   onManageSources,
   onNavigateTab,
   onSearchCatalog,
+  onLoadMore,
 }) => {
   const [query, setQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<'all' | MediaKind>('all');
   const [filterOpen, setFilterOpen] = useState(false);
   const [secondaryOpen, setSecondaryOpen] = useState(false);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
+  const didMountSearchRef = useRef(false);
 
   const isConnected = connectionMode === 'connected';
 
@@ -261,9 +276,13 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
 
   useEffect(() => {
     if (!onSearchCatalog) return;
+    if (!didMountSearchRef.current) {
+      didMountSearchRef.current = true;
+      return;
+    }
     const timer = window.setTimeout(() => {
       onSearchCatalog(query);
-    }, 350);
+    }, 320);
     return () => window.clearTimeout(timer);
   }, [query, onSearchCatalog]);
 
@@ -299,24 +318,9 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
     serverSources.length > 0 && serverSources.every((s) => s.enabled);
 
   const evaluatedResults = useMemo(() => {
-    const q = query.trim().toLowerCase();
     return catalog
       .map((item) => {
         if (kindFilter !== 'all' && item.kind !== kindFilter) return null;
-        if (q) {
-          const matchesRelease = item.releases?.some(
-            (r) =>
-              r.sourceName.toLowerCase().includes(q) ||
-              r.format.toLowerCase().includes(q)
-          );
-          const matchesMeta =
-            item.title.toLowerCase().includes(q) ||
-            item.author.toLowerCase().includes(q) ||
-            item.sourceName.toLowerCase().includes(q) ||
-            item.format.toLowerCase().includes(q) ||
-            item.kind.toLowerCase().includes(q);
-          if (!matchesMeta && !matchesRelease) return null;
-        }
         const evaluation = evaluateSmartPick(
           item,
           sourcesById,
@@ -330,7 +334,12 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         (entry): entry is { item: DiscoverItem; evaluation: SmartPickEvaluation } =>
           entry !== null
       );
-  }, [catalog, isConnected, kindFilter, query, smartRouting, sourcesById]);
+  }, [catalog, isConnected, kindFilter, smartRouting, sourcesById]);
+
+  const failedSources = useMemo(
+    () => searchStatuses.filter((s) => s.status === 'error'),
+    [searchStatuses]
+  );
 
   const getItemState = (item: DiscoverItem) => {
     const inQueue = queue.find(
@@ -519,14 +528,31 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs font-mono-tech text-cyan-600 dark:text-[#00F2FE]">
-          <span>{evaluatedResults.length} deduplicated titles</span>
+          {isSearching ? (
+            <span className="inline-flex items-center gap-1.5">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>Searching live sources...</span>
+            </span>
+          ) : (
+            <span>{evaluatedResults.length} live matches</span>
+          )}
         </div>
       </div>
 
       {/* Primary Search Input */}
       <div className="space-y-2.5">
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSearchCatalog?.(query);
+          }}
+          className="relative"
+        >
+          {isSearching ? (
+            <Loader2 className="w-4 h-4 text-cyan-500 dark:text-[#00F2FE] animate-spin absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          ) : (
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          )}
           <input
             type="text"
             value={query}
@@ -545,7 +571,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
               <X className="w-4 h-4" />
             </button>
           )}
-        </div>
+        </form>
 
         {/* Default "All Active Sources (Smart Auto)" Compact Summary Bar */}
         <section className="glass-panel rounded-2xl overflow-hidden">
@@ -670,10 +696,52 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
             );
           })}
         </div>
+
+        {/* Live Per-Source Telemetry & Error Strip */}
+        {searchStatuses.length > 0 && (
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            {searchStatuses.map((st) => {
+              const isErr = st.status === 'error';
+              return (
+                <span
+                  key={st.sourceId}
+                  title={isErr ? st.error || 'Source offline' : `${st.count} results (${st.latencyMs}ms)`}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-mono-tech whitespace-nowrap shrink-0 border ${
+                    isErr
+                      ? 'bg-amber-500/12 border-amber-500/45 text-amber-700 dark:text-amber-300'
+                      : st.count > 0
+                      ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-700 dark:text-[#00E676]'
+                      : 'bg-slate-200/60 dark:bg-[#12162B]/70 border-slate-300/70 dark:border-[#22263F] text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      isErr ? 'bg-amber-400' : st.count > 0 ? 'bg-[#00E676]' : 'bg-slate-400'
+                    }`}
+                  />
+                  <span className="font-semibold">{st.sourceName}</span>
+                  <span>
+                    {isErr ? `· Offline${st.error ? ` (${st.error})` : ''}` : `· ${st.count}`}
+                  </span>
+                </span>
+              );
+            })}
+            {failedSources.length > 0 && onSearchCatalog && (
+              <button
+                type="button"
+                onClick={() => onSearchCatalog(query)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-mono-tech font-semibold border border-cyan-500/45 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Retry</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Loading Skeleton State */}
-      {isLoading ? (
+      {isLoading || (isSearching && catalog.length === 0) ? (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5" aria-busy="true">
           {[1, 2, 3, 4].map((n) => (
             <div
@@ -694,15 +762,33 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         </div>
       ) : evaluatedResults.length === 0 ? (
         <div className="glass-panel rounded-2xl p-8 text-center space-y-3">
-          <p className="text-base font-semibold text-slate-900 dark:text-white">
-            No matching releases found
-          </p>
-          <p className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
-            {catalog.length === 0
-              ? 'Discovery API returned no results yet. Add or enable sources to start searching.'
-              : 'Try another keyword or re-enable additional search sources.'}
-          </p>
-          <div className="flex items-center justify-center gap-2 pt-1">
+          {failedSources.length > 0 && failedSources.length === searchStatuses.length ? (
+            <>
+              <AlertTriangle className="w-7 h-7 text-amber-400 mx-auto" />
+              <p className="text-base font-semibold text-slate-900 dark:text-white">
+                Search sources are currently unreachable
+              </p>
+              <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                {failedSources
+                  .map((s) => `${s.sourceName}: ${s.error || 'Offline'}`)
+                  .join(' · ')}
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="text-base font-semibold text-slate-900 dark:text-white">
+                No matching live releases found
+              </p>
+              <p className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                {activeCount === 0
+                  ? 'All search sources are disabled. Enable one or more sources to run live search.'
+                  : query.trim()
+                  ? `No enabled source returned matches for "${query.trim()}". Try another keyword or add more 1-tap sources in Settings.`
+                  : 'Try another keyword or enable additional standalone sources.'}
+              </p>
+            </>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             {query && (
               <button
                 type="button"
@@ -710,6 +796,16 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                 className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-300 dark:border-[#2D3359] text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
               >
                 Clear Query
+              </button>
+            )}
+            {onSearchCatalog && (
+              <button
+                type="button"
+                onClick={() => onSearchCatalog(query)}
+                className="min-h-[40px] px-4 py-2 rounded-xl border border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Live Search</span>
               </button>
             )}
             <button
@@ -728,6 +824,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
           </div>
         </div>
       ) : (
+        <div className="space-y-4">
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start">
           {evaluatedResults.map(({ item, evaluation }) => {
             const status = getItemState(item);
@@ -766,6 +863,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                     theme={item.coverTheme}
                     title={item.title}
                     author={item.author}
+                    imageUrl={item.coverImageUrl}
                     compact
                     className="w-[68px] h-[98px] rounded-xl shrink-0 border border-white/15 shadow-lg"
                   />
@@ -802,8 +900,12 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                           <span>{item.volumeCount} Vols</span>
                         </>
                       )}
-                      <span>·</span>
-                      <span>{item.year}</span>
+                      {item.year > 0 && (
+                        <>
+                          <span>·</span>
+                          <span>{item.year}</span>
+                        </>
+                      )}
                     </div>
 
                     <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
@@ -985,6 +1087,31 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
               </article>
             );
           })}
+        </div>
+
+        {/* Pagination: Load More Live Results */}
+        {hasMore && onLoadMore && (
+          <div className="flex justify-center pt-1">
+            <button
+              type="button"
+              disabled={isLoadingMore}
+              onClick={onLoadMore}
+              className="min-h-[44px] px-6 py-2.5 rounded-xl glass-panel-elevated border border-cyan-500/50 text-xs font-bold text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/12 flex items-center gap-2 cursor-pointer disabled:opacity-50 transition-colors"
+            >
+              {isLoadingMore ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Loading more live results...</span>
+                </>
+              ) : (
+                <>
+                  <Plus className="w-4 h-4" />
+                  <span>Load More Results</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
         </div>
       )}
     </div>

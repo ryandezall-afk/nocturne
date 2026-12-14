@@ -376,7 +376,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     >
       {/* Top Pop-Over Navigation Bar */}
       <header
-        className={`sticky top-0 z-30 border-b ${themeCfg.border} ${themeCfg.surface} backdrop-blur-md transition-all duration-200 ${
+        className={`sticky top-0 z-30 pt-safe border-b ${themeCfg.border} ${themeCfg.surface} backdrop-blur-md transition-all duration-200 ${
           hudVisible
             ? 'translate-y-0 opacity-100'
             : '-translate-y-full opacity-0 pointer-events-none'
@@ -569,7 +569,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
       {/* Interactive Highlight / Note / Dictionary Action Sheet */}
       {selectedParagraph && (
         <div
-          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-24px)] max-w-lg rounded-2xl glass-panel-elevated p-4 border border-cyan-500/55 shadow-2xl text-slate-900 dark:text-white space-y-3"
+          className="fixed reader-popover-bottom left-1/2 -translate-x-1/2 z-40 w-[calc(100%-24px)] max-w-lg rounded-2xl glass-panel-elevated p-4 border border-cyan-500/55 shadow-2xl text-slate-900 dark:text-white space-y-3"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center justify-between">
@@ -667,7 +667,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
       {/* Drawers (TOC / Annotations / Search / Typography) */}
       {drawer && (
         <div
-          className="fixed inset-x-0 top-14 z-40 max-h-[68dvh] overflow-y-auto border-b border-cyan-500/40 glass-panel-elevated text-slate-900 dark:text-white shadow-2xl"
+          className="fixed inset-x-0 reader-drawer-top z-40 max-h-[68dvh] overflow-y-auto border-b border-cyan-500/40 glass-panel-elevated text-slate-900 dark:text-white shadow-2xl"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="max-w-2xl mx-auto p-4 sm:p-5 space-y-4">
@@ -973,9 +973,9 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
 
       {/* Bottom Persistent Slim Scrubber with Chapter Marker Ticks */}
       <footer
-        className={`sticky bottom-0 z-30 border-t ${themeCfg.border} ${themeCfg.surface} backdrop-blur-md px-4 py-2.5`}
+        className={`sticky bottom-0 z-30 pb-safe border-t ${themeCfg.border} ${themeCfg.surface} backdrop-blur-md px-4 pt-2.5`}
       >
-        <div className="max-w-3xl mx-auto space-y-1.5">
+        <div className="max-w-3xl mx-auto pb-2.5 space-y-1.5">
           <div className="relative flex items-center">
             {/* Chapter Marker Ticks */}
             <div className="absolute inset-x-2 top-1/2 -translate-y-1/2 pointer-events-none h-2.5">

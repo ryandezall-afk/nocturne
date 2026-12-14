@@ -17,6 +17,17 @@
     --nocturne-violet: #6D28D9;
     --nocturne-magenta: #DB2777;
     --nocturne-emerald: #059669;
+
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+  }
+
+  /* Android edge-to-edge WebView fallback when env(safe-area-inset-*) reports 0px */
+  html.android-safe-fallback {
+    --safe-top: max(env(safe-area-inset-top, 0px), 34px);
+    --safe-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
   }
 
   .dark {
@@ -171,4 +182,63 @@ input[type='range'].nocturne-range::-webkit-slider-thumb {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Safe-area inset utilities (Android status bar / camera cutout & gesture nav bar) */
+.pt-safe {
+  padding-top: var(--safe-top);
+}
+
+.pb-safe {
+  padding-bottom: var(--safe-bottom);
+}
+
+.pb-safe-lg {
+  padding-bottom: calc(1.5rem + var(--safe-bottom));
+}
+
+.px-safe {
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+.main-safe-bottom {
+  padding-bottom: calc(7rem + var(--safe-bottom));
+}
+
+@media (min-width: 768px) {
+  .main-safe-bottom {
+    padding-bottom: calc(2rem + var(--safe-bottom));
+  }
+}
+
+.bottom-nav-safe {
+  bottom: 0.625rem;
+  padding-bottom: var(--safe-bottom);
+}
+
+.mini-player-safe {
+  bottom: calc(82px + var(--safe-bottom));
+}
+
+.toast-safe-top {
+  top: calc(4rem + var(--safe-top));
+}
+
+@media (min-width: 768px) {
+  .toast-safe-top {
+    top: calc(1.25rem + var(--safe-top));
+  }
+}
+
+.reader-drawer-top {
+  top: calc(3.5rem + var(--safe-top));
+}
+
+.reader-hint-top {
+  top: calc(4rem + var(--safe-top));
+}
+
+.reader-popover-bottom {
+  bottom: calc(5rem + var(--safe-bottom));
 }

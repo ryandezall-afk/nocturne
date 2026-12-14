@@ -43,7 +43,7 @@ interface SourcesManagerProps {
   onOpenConnectModal: () => void;
 }
 
-type ModalMode = 'torznab' | 'direct' | 'presets';
+type ModalMode = 'torznab' | 'direct' | 'opds' | 'presets';
 
 const MEDIA_TYPE_OPTIONS: { id: SourceMediaType; label: string }[] = [
   { id: 'books', label: 'Books' },
@@ -75,6 +75,7 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
   // Shared form fields for Add / Edit modal
   const [formName, setFormName] = useState('');
   const [formUrl, setFormUrl] = useState('');
+  const [formSearchTemplate, setFormSearchTemplate] = useState('');
   const [formApiKey, setFormApiKey] = useState('');
   const [formMediaTypes, setFormMediaTypes] = useState<SourceMediaType[]>(['books']);
   const [formVpn, setFormVpn] = useState(true);
@@ -98,22 +99,31 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
     [sources]
   );
 
+  const standalonePresets = useMemo(
+    () => presets.filter((p) => p.tier === 'direct'),
+    [presets]
+  );
+
   const openAddModal = (defaultTab?: ModalMode) => {
     setEditingSource(null);
-    setModalTab(defaultTab ?? (isConnected ? 'torznab' : 'direct'));
+    setModalTab(defaultTab ?? (isConnected ? 'torznab' : 'presets'));
     setFormName('');
     setFormUrl('');
+    setFormSearchTemplate('');
     setFormApiKey('');
-    setFormMediaTypes(['books']);
+    setFormMediaTypes(defaultTab === 'opds' ? ['books', 'manga'] : ['books']);
     setFormVpn(true);
     setModalOpen(true);
   };
 
   const openEditModal = (src: SearchSource) => {
     setEditingSource(src);
-    setModalTab(src.tier === 'server' ? 'torznab' : 'direct');
+    setModalTab(
+      src.tier === 'server' ? 'torznab' : src.protocol === 'OPDS' ? 'opds' : 'direct'
+    );
     setFormName(src.name);
     setFormUrl(src.url);
+    setFormSearchTemplate(src.searchUrlTemplate ?? '');
     setFormApiKey(src.apiKey ?? '');
     setFormMediaTypes(src.mediaTypes.length > 0 ? src.mediaTypes : ['books']);
     setFormVpn(src.vpnProtected ?? src.tier === 'server');
@@ -134,29 +144,33 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
     if (!formName.trim() || !formUrl.trim()) return;
     setSaving(true);
     try {
+      const isServer = modalTab === 'torznab';
+      const isOpds = modalTab === 'opds';
       if (editingSource) {
-        const isServer = modalTab === 'torznab';
         await onUpdateSource({
           ...editingSource,
           name: formName.trim(),
           url: formUrl.trim(),
+          searchUrlTemplate: formSearchTemplate.trim() || undefined,
           tier: isServer ? 'server' : 'direct',
           protocol: isServer
             ? editingSource.protocol === 'Usenet'
               ? 'Usenet'
               : 'Torznab'
+            : isOpds
+            ? 'OPDS'
             : 'HTTP',
           mediaTypes: formMediaTypes,
           vpnProtected: isServer ? formVpn : false,
           apiKey: isServer ? formApiKey.trim() || undefined : undefined,
         });
       } else {
-        const isServer = modalTab === 'torznab';
         await onAddSource({
           name: formName.trim(),
           url: formUrl.trim(),
+          searchUrlTemplate: formSearchTemplate.trim() || undefined,
           tier: isServer ? 'server' : 'direct',
-          protocol: isServer ? 'Torznab' : 'HTTP',
+          protocol: isServer ? 'Torznab' : isOpds ? 'OPDS' : 'HTTP',
           mediaTypes: formMediaTypes,
           vpnProtected: isServer ? formVpn : false,
           apiKey: isServer ? formApiKey.trim() || undefined : undefined,
@@ -178,6 +192,14 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
   };
 
   const handlePresetClick = async (preset: SourcePreset) => {
+    if (preset.isCustomTemplate === 'opds') {
+      openAddModal('opds');
+      return;
+    }
+    if (preset.isCustomTemplate === 'direct') {
+      openAddModal('direct');
+      return;
+    }
     if (preset.tier === 'server' && !isConnected) {
       setModalOpen(false);
       onOpenConnectModal();
@@ -191,16 +213,24 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
     }
   };
 
-  const isPresetInstalled = (preset: SourcePreset) => {
+  const findInstalledPresetSource = (preset: SourcePreset): SearchSource | undefined => {
+    if (preset.isCustomTemplate) return undefined;
+    return sources.find(
+      (s) =>
+        (preset.sourceId && s.id === preset.sourceId) ||
+        s.name.toLowerCase() === preset.name.toLowerCase()
+    );
+  };
+
+  const isPresetActive = (preset: SourcePreset): boolean => {
     if (preset.isProwlarrBundle) {
       return (
-        sources.some((s) => s.name === 'AudioBookBay') &&
-        sources.some((s) => s.name === 'NZBgeek (Usenet)')
+        sources.some((s) => s.name === 'AudioBookBay' && s.enabled) &&
+        sources.some((s) => s.name === 'NZBgeek (Usenet)' && s.enabled)
       );
     }
-    return sources.some(
-      (s) => s.name.toLowerCase() === preset.name.toLowerCase()
-    );
+    const found = findInstalledPresetSource(preset);
+    return Boolean(found?.enabled);
   };
 
   const renderSourceRow = (
@@ -550,6 +580,118 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
         </div>
       </section>
 
+      {/* 1-TAP STANDALONE QUICK PRESETS CATALOG (NO SERVER OR API KEY REQUIRED) */}
+      <section className="glass-panel-elevated rounded-2xl p-4 sm:p-5 space-y-3.5 border border-emerald-500/35">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-[#00E676] flex items-center justify-center shrink-0">
+              <Sparkles className="w-4 h-4" />
+            </span>
+            <div>
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                Quick Presets · 1-Tap Standalone Sources
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Works immediately with zero Home Server or API keys — tap to enable, test, and add to Smart Search
+              </p>
+            </div>
+          </div>
+          <span className="text-[11px] font-mono-tech font-semibold text-emerald-600 dark:text-[#00E676] whitespace-nowrap">
+            {directSources.filter((s) => s.enabled).length} active on-device
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {standalonePresets.map((preset) => {
+            const installedSrc = findInstalledPresetSource(preset);
+            const active = isPresetActive(preset);
+            const isBusy = addingPresetId === preset.id || installedSrc?.status === 'testing';
+            const isCustomBtn = Boolean(preset.isCustomTemplate);
+
+            return (
+              <div
+                key={preset.id}
+                className={`p-3.5 rounded-xl border flex flex-col justify-between gap-3 transition-colors ${
+                  active
+                    ? 'bg-emerald-500/[0.08] dark:bg-[#0F2428]/85 border-emerald-500/50 dark:border-[#00E676]/45'
+                    : 'bg-white/65 dark:bg-[#0E1328]/85 border-slate-200 dark:border-[#242B4F]'
+                }`}
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Globe
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          active
+                            ? 'text-emerald-600 dark:text-[#00E676]'
+                            : 'text-cyan-600 dark:text-[#00F2FE]'
+                        }`}
+                      />
+                      <p className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-white truncate">
+                        {preset.name}
+                      </p>
+                    </div>
+                    {preset.badge && (
+                      <span className="text-[10px] font-mono-tech px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-[#1B2246] text-slate-600 dark:text-slate-300 shrink-0">
+                        {preset.badge}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug line-clamp-2">
+                    {preset.subtitle}
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-[#22263F]">
+                  <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400 truncate">
+                    {preset.mediaTypes
+                      .map((m) => m.charAt(0).toUpperCase() + m.slice(1))
+                      .join(' · ')}{' '}
+                    / {preset.protocol}
+                    {installedSrc && installedSrc.latencyMs > 0 ? ` · ${installedSrc.latencyMs}ms` : ''}
+                  </span>
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => handlePresetClick(preset)}
+                    className={`min-h-[34px] px-3 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1 cursor-pointer transition-all ${
+                      isCustomBtn
+                        ? 'border border-cyan-500/55 bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/22'
+                        : active
+                        ? 'border border-emerald-500/55 bg-emerald-500/15 text-emerald-700 dark:text-[#00E676] hover:bg-emerald-500/25'
+                        : 'grad-cyan text-slate-950 shadow-[0_4px_14px_rgba(0,242,254,0.2)]'
+                    }`}
+                  >
+                    {isBusy ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Testing...</span>
+                      </>
+                    ) : isCustomBtn ? (
+                      <>
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Configure</span>
+                      </>
+                    ) : active ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Enabled</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Enable / Add</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       {/* TWO CLEAN SECTIONS: ON-DEVICE DIRECT SITES + SERVER TORRENT & USENET INDEXERS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
         {/* SECTION 1: ON-DEVICE DIRECT SITES */}
@@ -678,12 +820,12 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
       {/* "+ ADD SOURCE / INDEXER" (AND EDIT) MODAL */}
       {modalOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-50 pt-safe bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label={editingSource ? 'Edit Source or Indexer' : 'Add Source or Indexer'}
         >
-          <div className="w-full sm:max-w-lg max-h-[90dvh] overflow-y-auto glass-panel-elevated rounded-t-3xl sm:rounded-3xl p-5 space-y-4 border border-cyan-500/40 shadow-[0_24px_70px_rgba(0,0,0,0.65)]">
+          <div className="w-full sm:max-w-lg max-h-[90dvh] overflow-y-auto glass-panel-elevated rounded-t-3xl sm:rounded-3xl p-5 pb-safe-lg sm:pb-5 space-y-4 border border-cyan-500/40 shadow-[0_24px_70px_rgba(0,0,0,0.65)]">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="w-4 h-4 text-cyan-600 dark:text-[#00F2FE]" />
@@ -703,12 +845,13 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
 
             {/* Segmented Type Selector */}
             {!editingSource && (
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0D1124] border border-slate-200 dark:border-[#22263F]">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0D1124] border border-slate-200 dark:border-[#22263F]">
                 {(
                   [
-                    { id: 'torznab', label: 'Torrent / Torznab' },
-                    { id: 'direct', label: 'Direct Website' },
                     { id: 'presets', label: 'Quick Presets' },
+                    { id: 'opds', label: 'OPDS Feed' },
+                    { id: 'direct', label: 'Direct Site' },
+                    { id: 'torznab', label: 'Torznab' },
                   ] as const
                 ).map((t) => {
                   const active = modalTab === t.id;
@@ -717,7 +860,7 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
                       key={t.id}
                       type="button"
                       onClick={() => setModalTab(t.id)}
-                      className={`min-h-[40px] px-2 rounded-lg text-[11px] sm:text-xs font-semibold transition-all cursor-pointer whitespace-nowrap truncate ${
+                      className={`min-h-[38px] px-2 rounded-lg text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap truncate ${
                         active
                           ? 'bg-cyan-500/20 text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/60'
                           : 'text-slate-600 dark:text-slate-400 border border-transparent hover:text-slate-900 dark:hover:text-white'
@@ -751,7 +894,11 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    {modalTab === 'torznab' ? 'Indexer Name' : 'Site Name'}
+                    {modalTab === 'torznab'
+                      ? 'Indexer Name'
+                      : modalTab === 'opds'
+                      ? 'OPDS Feed Name'
+                      : 'Site Name'}
                   </label>
                   <input
                     type="text"
@@ -761,7 +908,9 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
                     placeholder={
                       modalTab === 'torznab'
                         ? 'e.g., AudioBookBay (Prowlarr)'
-                        : 'e.g., Z-Library Mirror'
+                        : modalTab === 'opds'
+                        ? 'e.g., Calibre-Web / Public OPDS'
+                        : 'e.g., Direct Ebook Catalog'
                     }
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                   />
@@ -771,7 +920,9 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     {modalTab === 'torznab'
                       ? 'Indexer URL / Torznab Feed URL'
-                      : 'Base URL'}
+                      : modalTab === 'opds'
+                      ? 'OPDS Atom Feed URL'
+                      : 'Base URL (supports {query})'}
                   </label>
                   <input
                     type="url"
@@ -781,11 +932,29 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
                     placeholder={
                       modalTab === 'torznab'
                         ? 'https://prowlarr.home.arpa:9696/12/api'
-                        : 'https://example-library.org'
+                        : modalTab === 'opds'
+                        ? 'https://example.org/opds/feed.atom'
+                        : 'https://example-library.org/search?q={query}'
                     }
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                   />
                 </div>
+
+                {modalTab === 'opds' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Search Endpoint Template{' '}
+                      <span className="font-normal text-slate-400">(optional · use {'{query}'})</span>
+                    </label>
+                    <input
+                      type="url"
+                      value={formSearchTemplate}
+                      onChange={(e) => setFormSearchTemplate(e.target.value)}
+                      placeholder="https://example.org/opds/search.atom?query={query}"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                    />
+                  </div>
+                )}
 
                 {modalTab === 'torznab' && (
                   <div>
@@ -900,9 +1069,10 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
               /* TAB 3: QUICK PRESETS */
               <div className="space-y-2.5">
                 {presets.map((preset) => {
-                  const installed = isPresetInstalled(preset);
+                  const active = isPresetActive(preset);
                   const locked = preset.tier === 'server' && !isConnected;
                   const isBusy = addingPresetId === preset.id;
+                  const isCustomBtn = Boolean(preset.isCustomTemplate);
 
                   return (
                     <div
@@ -937,11 +1107,13 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
 
                       <button
                         type="button"
-                        disabled={installed || isBusy}
+                        disabled={isBusy}
                         onClick={() => handlePresetClick(preset)}
                         className={`min-h-[38px] px-3 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1 cursor-pointer transition-colors ${
-                          installed
-                            ? 'border border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-[#00E676] cursor-default'
+                          isCustomBtn
+                            ? 'border border-cyan-500/55 bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE]'
+                            : active
+                            ? 'border border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-[#00E676]'
                             : locked
                             ? 'border border-violet-500/55 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE]'
                             : preset.isProwlarrBundle
@@ -951,10 +1123,15 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
                       >
                         {isBusy ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : installed ? (
+                        ) : isCustomBtn ? (
+                          <>
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Configure</span>
+                          </>
+                        ) : active ? (
                           <>
                             <Check className="w-3.5 h-3.5" />
-                            <span>Added</span>
+                            <span>Enabled</span>
                           </>
                         ) : locked ? (
                           <>
@@ -964,7 +1141,7 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
                         ) : (
                           <>
                             <Plus className="w-3.5 h-3.5" />
-                            <span>{preset.isProwlarrBundle ? 'Sync All' : 'Add'}</span>
+                            <span>{preset.isProwlarrBundle ? 'Sync All' : 'Enable / Add'}</span>
                           </>
                         )}
                       </button>
