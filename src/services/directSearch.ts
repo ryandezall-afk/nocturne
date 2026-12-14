@@ -7,6 +7,9 @@ import {
   SourceReleaseOption,
   SourceSearchStatus,
 } from '../types/nocturne';
+import { groupAndMergeSearchResults } from './searchGrouping';
+
+export const SEARCH_SOURCE_TIMEOUT_MS = 5000;
 
 const COVER_THEMES: CoverTheme[] = [
   'dune',
@@ -101,7 +104,8 @@ function formatDurationLabel(totalSeconds?: number, fallbackStr?: string): strin
 export async function searchGutendex(
   query: string,
   page = 1,
-  sourceName = 'Project Gutenberg (Gutendex API)'
+  sourceName = 'Project Gutenberg (Gutendex API)',
+  signal?: AbortSignal
 ): Promise<SourceSearchOutcome> {
   const started = performance.now();
   const trimmed = query.trim();
@@ -110,7 +114,11 @@ export async function searchGutendex(
     : `https://gutendex.com/books?sort=popular&page=${page}`;
 
   try {
-    const res = await nativeFetchWithTimeout(url, { method: 'GET' }, 12000);
+    const res = await nativeFetchWithTimeout(
+      url,
+      { method: 'GET', signal },
+      SEARCH_SOURCE_TIMEOUT_MS
+    );
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
     if (!res.ok) {
       return {
@@ -148,7 +156,9 @@ export async function searchGutendex(
         book.formats?.['application/epub'] ||
         '';
       const pdfUrl = book.formats?.['application/pdf'] || '';
-      const coverUrl = book.formats?.['image/jpeg'] || undefined;
+      const coverUrl =
+        book.formats?.['image/jpeg'] ||
+        `https://www.gutenberg.org/cache/epub/${book.id}/pg${book.id}.cover.medium.jpg`;
 
       const releases: SourceReleaseOption[] = [];
       if (epubUrl) {
@@ -257,19 +267,24 @@ export async function searchGutendex(
 export async function searchOpenLibrary(
   query: string,
   page = 1,
-  sourceName = 'Open Library'
+  sourceName = 'Open Library',
+  signal?: AbortSignal
 ): Promise<SourceSearchOutcome> {
   const started = performance.now();
   const trimmed = query.trim();
   const limit = trimmed ? 16 : 12;
   const fields =
-    'key,title,author_name,first_publish_year,cover_i,ia,ebook_access,subject,number_of_pages_median';
+    'key,title,author_name,first_publish_year,cover_i,isbn,edition_key,ia,ebook_access,subject,number_of_pages_median';
   const url = trimmed
     ? `https://openlibrary.org/search.json?q=${encodeURIComponent(trimmed)}&page=${page}&limit=${limit}&fields=${fields}`
     : `https://openlibrary.org/search.json?q=subject:fiction&has_fulltext=true&sort=rating&page=${page}&limit=${limit}&fields=${fields}`;
 
   try {
-    const res = await nativeFetchWithTimeout(url, { method: 'GET' }, 12000);
+    const res = await nativeFetchWithTimeout(
+      url,
+      { method: 'GET', signal },
+      SEARCH_SOURCE_TIMEOUT_MS
+    );
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
     if (!res.ok) {
       return {
@@ -294,6 +309,8 @@ export async function searchOpenLibrary(
         author_name?: string[];
         first_publish_year?: number;
         cover_i?: number;
+        isbn?: string[];
+        edition_key?: string[];
         ia?: string[];
         ebook_access?: string;
         subject?: string[];
@@ -308,9 +325,13 @@ export async function searchOpenLibrary(
       const id = `ol-${(doc.key ?? `${page}-${idx}`).replace(/[^a-zA-Z0-9_-]/g, '')}`;
       const coverImageUrl = doc.cover_i
         ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-M.jpg`
-        : doc.ia?.[0]
-          ? `https://archive.org/services/img/${encodeURIComponent(doc.ia[0])}`
-          : undefined;
+        : doc.isbn?.[0]
+          ? `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(doc.isbn[0])}-M.jpg`
+          : doc.edition_key?.[0]
+            ? `https://covers.openlibrary.org/b/olid/${encodeURIComponent(doc.edition_key[0])}-M.jpg`
+            : doc.ia?.[0]
+              ? `https://archive.org/services/img/${encodeURIComponent(doc.ia[0])}`
+              : undefined;
 
       const iaId = doc.ia?.[0];
       const isPublic = doc.ebook_access === 'public' || Boolean(iaId && !trimmed);
@@ -493,6 +514,12 @@ function parseOpdsXmlEntries(
     }
 
     const imgLink =
+      links.find(
+        (l) => (l.getAttribute('rel') || '').toLowerCase() === 'http://opds-spec.org/image/thumbnail'
+      ) ||
+      links.find(
+        (l) => (l.getAttribute('rel') || '').toLowerCase() === 'http://opds-spec.org/image'
+      ) ||
       links.find((l) => (l.getAttribute('rel') || '').toLowerCase().includes('image/thumbnail')) ||
       links.find((l) => (l.getAttribute('rel') || '').toLowerCase().includes('image')) ||
       links.find((l) => (l.getAttribute('type') || '').toLowerCase().startsWith('image/'));
@@ -612,7 +639,8 @@ function parseOpdsXmlEntries(
 export async function searchStandardEbooks(
   query: string,
   page = 1,
-  sourceName = 'Standard Ebooks (OPDS)'
+  sourceName = 'Standard Ebooks (OPDS)',
+  signal?: AbortSignal
 ): Promise<SourceSearchOutcome> {
   const started = performance.now();
   const trimmed = query.trim();
@@ -625,11 +653,12 @@ export async function searchStandardEbooks(
       url,
       {
         method: 'GET',
+        signal,
         headers: {
           Accept: 'application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
         },
       },
-      12000
+      SEARCH_SOURCE_TIMEOUT_MS
     );
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
     if (!res.ok) {
@@ -699,8 +728,15 @@ interface LibriVoxBookPayload {
   authors?: Array<{ first_name?: string; last_name?: string }>;
 }
 
-async function fetchLibriVoxEndpoint(url: string): Promise<LibriVoxBookPayload[]> {
-  const res = await nativeFetchWithTimeout(url, { method: 'GET' }, 12000);
+async function fetchLibriVoxEndpoint(
+  url: string,
+  signal?: AbortSignal
+): Promise<LibriVoxBookPayload[]> {
+  const res = await nativeFetchWithTimeout(
+    url,
+    { method: 'GET', signal },
+    SEARCH_SOURCE_TIMEOUT_MS
+  );
   // LibriVox returns 404 with {"error":"Audiobooks could not be found"} for zero matches
   if (res.status === 404) {
     return [];
@@ -715,7 +751,8 @@ async function fetchLibriVoxEndpoint(url: string): Promise<LibriVoxBookPayload[]
 export async function searchLibriVox(
   query: string,
   page = 1,
-  sourceName = 'LibriVox'
+  sourceName = 'LibriVox',
+  signal?: AbortSignal
 ): Promise<SourceSearchOutcome> {
   const started = performance.now();
   const trimmed = query.trim();
@@ -726,12 +763,12 @@ export async function searchLibriVox(
     let books: LibriVoxBookPayload[];
     if (trimmed) {
       const titleUrl = `https://librivox.org/api/feed/audiobooks?title=%5E${encodeURIComponent(trimmed)}&format=json&limit=${limit}&offset=${offset}&extended=1`;
-      books = await fetchLibriVoxEndpoint(titleUrl);
+      books = await fetchLibriVoxEndpoint(titleUrl, signal);
 
       // If searching by author name (e.g. "Jane Austen"), also check author filter when title has few hits
-      if (books.length < 3 && page === 1) {
+      if (books.length < 3 && page === 1 && !signal?.aborted) {
         const authorUrl = `https://librivox.org/api/feed/audiobooks?author=%5E${encodeURIComponent(trimmed)}&format=json&limit=${limit}&offset=0&extended=1`;
-        const byAuthor = await fetchLibriVoxEndpoint(authorUrl).catch(() => []);
+        const byAuthor = await fetchLibriVoxEndpoint(authorUrl, signal).catch(() => []);
         const seen = new Set(books.map((b) => String(b.id ?? b.title)));
         for (const ab of byAuthor) {
           const key = String(ab.id ?? ab.title);
@@ -743,7 +780,7 @@ export async function searchLibriVox(
       }
     } else {
       const browseUrl = `https://librivox.org/api/feed/audiobooks?format=json&limit=${limit}&offset=${offset}&extended=1`;
-      books = await fetchLibriVoxEndpoint(browseUrl);
+      books = await fetchLibriVoxEndpoint(browseUrl, signal);
     }
 
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
@@ -877,7 +914,8 @@ export async function searchLibriVox(
 export async function searchMangaDex(
   query: string,
   page = 1,
-  sourceName = 'MangaDex'
+  sourceName = 'MangaDex',
+  signal?: AbortSignal
 ): Promise<SourceSearchOutcome> {
   const started = performance.now();
   const trimmed = query.trim();
@@ -889,7 +927,11 @@ export async function searchMangaDex(
     : `${base}?limit=${limit}&offset=${offset}&order[followedCount]=desc&includes[]=cover_art&includes[]=author&contentRating[]=safe`;
 
   try {
-    const res = await nativeFetchWithTimeout(url, { method: 'GET' }, 12000);
+    const res = await nativeFetchWithTimeout(
+      url,
+      { method: 'GET', signal },
+      SEARCH_SOURCE_TIMEOUT_MS
+    );
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
     if (!res.ok) {
       return {
@@ -914,6 +956,7 @@ export async function searchMangaDex(
           title?: Record<string, string>;
           description?: Record<string, string>;
           year?: number;
+          lastChapter?: string | null;
         };
         relationships?: Array<{
           type?: string;
@@ -951,6 +994,9 @@ export async function searchMangaDex(
         isDirect: true,
         qualityNote: 'Live MangaDex Chapters',
       };
+      const parsedLastCh = item.attributes?.lastChapter
+        ? Math.floor(Number(item.attributes.lastChapter))
+        : 0;
       return {
         id: `mangadex-${item.id}`,
         title,
@@ -968,6 +1014,7 @@ export async function searchMangaDex(
         coverImageUrl,
         mangadexMangaId: item.id,
         synopsis,
+        volumeCount: parsedLastCh > 1 ? parsedLastCh : undefined,
         year: item.attributes?.year ?? 0,
         releases: [release],
       };
@@ -1008,7 +1055,8 @@ export async function searchInternetArchive(
   query: string,
   page = 1,
   sourceName = 'Internet Archive (Books & Audio)',
-  mediaScope: 'books' | 'audiobooks' | 'both' = 'both'
+  mediaScope: 'books' | 'audiobooks' | 'both' = 'both',
+  signal?: AbortSignal
 ): Promise<SourceSearchOutcome> {
   const started = performance.now();
   const trimmed = query.trim();
@@ -1036,7 +1084,11 @@ export async function searchInternetArchive(
     `&sort[]=downloads+desc&rows=${limit}&page=${page}&output=json`;
 
   try {
-    const res = await nativeFetchWithTimeout(url, { method: 'GET' }, 12000);
+    const res = await nativeFetchWithTimeout(
+      url,
+      { method: 'GET', signal },
+      SEARCH_SOURCE_TIMEOUT_MS
+    );
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
     if (!res.ok) {
       return {
@@ -1180,13 +1232,127 @@ export async function searchInternetArchive(
   }
 }
 
+function extractHtmlImageUrl(img: Element | null, baseUrl: string): string | undefined {
+  if (!img) return undefined;
+  const srcsetRaw = img.getAttribute('data-srcset') || img.getAttribute('srcset') || '';
+  const firstSrcset = srcsetRaw
+    .split(',')
+    .map((part) => part.trim().split(/\s+/)[0])
+    .find(Boolean);
+  const raw =
+    img.getAttribute('data-src') ||
+    img.getAttribute('data-lazy-src') ||
+    img.getAttribute('data-original') ||
+    firstSrcset ||
+    img.getAttribute('src') ||
+    '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('data:image/svg')) return undefined;
+  try {
+    return new URL(trimmed, baseUrl).toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function parseHtmlCatalogEntries(
+  htmlText: string,
+  baseUrl: string,
+  source: SearchSource,
+  page = 1,
+  pageSize = 15
+): { items: DiscoverItem[]; hasMore: boolean } {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(htmlText, 'text/html');
+  const candidates = Array.from(
+    doc.querySelectorAll('article, .book, .fiction-list-item, .manga-item, .story_item, .search-story-item, li')
+  );
+
+  const isManga = source.mediaTypes.includes('manga') && !source.mediaTypes.includes('books');
+  const isAudio = source.mediaTypes.includes('audiobooks') && !source.mediaTypes.includes('books');
+  const defaultFormat: FileFormat = isManga ? 'CBZ' : isAudio ? 'MP3' : 'EPUB';
+  const defaultKind: DiscoverItem['kind'] = isManga ? 'manga' : isAudio ? 'audiobook' : 'book';
+
+  const items: DiscoverItem[] = [];
+  const seenTitles = new Set<string>();
+
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const el = candidates[idx];
+    const linkEl = el.querySelector('a[href]');
+    const titleEl = el.querySelector('h1, h2, h3, h4, .title, .book-title, a[title]') || linkEl;
+    const title = (titleEl?.getAttribute('title') || titleEl?.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!title || title.length < 2 || title.length > 160) continue;
+
+    const norm = title.toLowerCase();
+    if (seenTitles.has(norm)) continue;
+    seenTitles.add(norm);
+
+    const imgEl = el.querySelector('img');
+    const coverImageUrl = extractHtmlImageUrl(imgEl, baseUrl);
+    const href = linkEl?.getAttribute('href');
+    let resolvedHref: string | undefined;
+    if (href) {
+      try {
+        resolvedHref = new URL(href, baseUrl).toString();
+      } catch {
+        resolvedHref = undefined;
+      }
+    }
+
+    const authorEl = el.querySelector('.author, .creator, [rel="author"]');
+    const author = formatAuthorName(authorEl?.textContent?.trim() || source.name);
+    const id = `${source.id}-html-${idx}-${title.slice(0, 14).replace(/[^a-zA-Z0-9]/g, '')}`;
+
+    const release: SourceReleaseOption = {
+      id: `rel-${id}`,
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceTier: 'direct',
+      format: defaultFormat,
+      sizeLabel: isManga ? 'Chapter CBZ' : isAudio ? '65 MB' : '2.0 MB',
+      sizeMb: isManga ? 24 : isAudio ? 65 : 2.0,
+      isDirect: true,
+      qualityNote: `${source.protocol} Direct`,
+      downloadUrl: resolvedHref,
+    };
+
+    items.push({
+      id,
+      title,
+      author,
+      kind: defaultKind,
+      format: defaultFormat,
+      sizeLabel: release.sizeLabel,
+      sizeMb: release.sizeMb,
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceTier: 'direct',
+      sourcesCount: 1,
+      seeds: 0,
+      coverTheme: pickCoverTheme(title),
+      coverImageUrl,
+      downloadUrl: resolvedHref,
+      synopsis: `Indexed from ${source.name}.`,
+      year: 0,
+      releases: [release],
+    });
+  }
+
+  const start = (page - 1) * pageSize;
+  return {
+    items: items.slice(start, start + pageSize),
+    hasMore: start + pageSize < items.length,
+  };
+}
+
 /**
  * 7. Generic OPDS Feed / Direct Site Searcher (Feedbooks, ManyBooks, Custom OPDS, Custom Direct Site)
  */
 export async function searchOpdsOrCustomSource(
   source: SearchSource,
   query: string,
-  page = 1
+  page = 1,
+  signal?: AbortSignal
 ): Promise<SourceSearchOutcome> {
   const started = performance.now();
   const rawUrl = source.url.trim();
@@ -1225,14 +1391,15 @@ export async function searchOpdsOrCustomSource(
       targetUrl,
       {
         method: 'GET',
+        signal,
         headers: {
           Accept:
             source.protocol === 'OPDS'
               ? 'application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
-              : 'application/json, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+              : 'application/json, application/atom+xml, application/xml, text/xml;q=0.9, text/html;q=0.8, */*;q=0.7',
         },
       },
-      12000
+      SEARCH_SOURCE_TIMEOUT_MS
     );
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
     if (!res.ok) {
@@ -1253,8 +1420,28 @@ export async function searchOpdsOrCustomSource(
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const text = await res.text();
 
-    if (contentType.includes('xml') || text.trim().startsWith('<')) {
+    if (
+      contentType.includes('xml') ||
+      text.trim().startsWith('<?xml') ||
+      text.trim().startsWith('<feed') ||
+      text.trim().startsWith('<rss')
+    ) {
       const parsed = parseOpdsXmlEntries(text, targetUrl, source, page, 15);
+      return {
+        items: parsed.items,
+        status: {
+          sourceId: source.id,
+          sourceName: source.name,
+          status: parsed.items.length > 0 ? 'ok' : 'empty',
+          count: parsed.items.length,
+          hasMore: parsed.hasMore,
+          latencyMs,
+        },
+      };
+    }
+
+    if (contentType.includes('html') || /^\s*<!doctype\s+html|^\s*<html/i.test(text)) {
+      const parsed = parseHtmlCatalogEntries(text, targetUrl, source, page, 15);
       return {
         items: parsed.items,
         status: {
@@ -1408,133 +1595,9 @@ export function getDirectSourceProbeUrl(source: SearchSource): string {
  * Interleaves items across sources round-robin and deduplicates identical (title, author, kind)
  * entries by merging their releases into a single Discover card with multi-source releases.
  */
-const JUNK_TITLE_RE =
-  /\b(summary of|study guide|cliff\s*notes|sparknotes|book\s*summary|analysis of|workbook|companion guide|fan\s*edit|abridged|bootleg|live at|concert)\b/i;
-
-function scoreDiscoverRelevance(item: DiscoverItem, query: string): number {
-  const normQ = query
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-  const normTitle = item.title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-  const normAuthor = item.author
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-
-  let score = 0;
-
-  if (normQ) {
-    if (normTitle === normQ) {
-      score += 500;
-    } else if (normTitle.startsWith(normQ)) {
-      score += 280;
-    } else if (normTitle.includes(normQ)) {
-      score += 180;
-    } else {
-      const qWords = normQ.split(' ').filter((w) => w.length > 1);
-      const titleWords = new Set(normTitle.split(' '));
-      const matched = qWords.filter((w) => titleWords.has(w)).length;
-      if (qWords.length > 0) {
-        score += Math.round((matched / qWords.length) * 140);
-      }
-    }
-
-    if (normAuthor.includes(normQ)) {
-      score += 120;
-    }
-
-    if (JUNK_TITLE_RE.test(item.title) && !JUNK_TITLE_RE.test(query)) {
-      score -= 240;
-    }
-  }
-
-  // Official / canonical signals
-  if (item.coverImageUrl) score += 45;
-  if (item.author && item.author !== 'Unknown Author') score += 30;
-  if (item.year > 0) score += 10;
-  score += Math.min(120, item.releases.length * 35);
-
-  // Preferred playable/readable format boost
-  const fmt = item.format;
-  if (fmt === 'EPUB' || fmt === 'CBZ' || fmt === 'M4B') score += 40;
-  else if (fmt === 'MP3') score += 25;
-  else if (fmt === 'PDF') score += 15;
-
-  return score;
-}
-
-const SUPPORTED_FORMATS = new Set<FileFormat>(['EPUB', 'PDF', 'CBZ', 'CBR', 'MP3', 'M4B']);
-
 export function mergeAndInterleaveDiscoverItems(
   buckets: DiscoverItem[][],
   query = ''
 ): DiscoverItem[] {
-  const interleaved: DiscoverItem[] = [];
-  const maxLen = buckets.reduce((acc, b) => Math.max(acc, b.length), 0);
-  for (let i = 0; i < maxLen; i += 1) {
-    for (const bucket of buckets) {
-      if (i < bucket.length) {
-        const item = bucket[i];
-        if (SUPPORTED_FORMATS.has(item.format)) {
-          interleaved.push(item);
-        }
-      }
-    }
-  }
-
-  const byKey = new Map<string, DiscoverItem>();
-  const ordered: DiscoverItem[] = [];
-
-  for (const item of interleaved) {
-    const normTitle = item.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim();
-    const normAuthor = item.author
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim();
-    const dedupeKey = `${item.kind}::${normTitle}::${normAuthor}`;
-
-    const existing = byKey.get(dedupeKey);
-    if (!existing) {
-      const cloned: DiscoverItem = {
-        ...item,
-        releases: [...item.releases],
-      };
-      byKey.set(dedupeKey, cloned);
-      ordered.push(cloned);
-    } else {
-      const existingIds = new Set(existing.releases.map((r) => `${r.sourceId}:${r.format}:${r.downloadUrl ?? ''}`));
-      for (const rel of item.releases) {
-        const rk = `${rel.sourceId}:${rel.format}:${rel.downloadUrl ?? ''}`;
-        if (!existingIds.has(rk)) {
-          existingIds.add(rk);
-          existing.releases.push(rel);
-        }
-      }
-      existing.sourcesCount = existing.releases.length;
-      if (!existing.coverImageUrl && item.coverImageUrl) {
-        existing.coverImageUrl = item.coverImageUrl;
-      }
-      if (!existing.downloadUrl && item.downloadUrl) {
-        existing.downloadUrl = item.downloadUrl;
-      }
-      if (!existing.year && item.year) {
-        existing.year = item.year;
-      }
-    }
-  }
-
-  if (query.trim().length > 0) {
-    ordered.sort(
-      (a, b) => scoreDiscoverRelevance(b, query) - scoreDiscoverRelevance(a, query)
-    );
-  }
-
-  return ordered;
+  return groupAndMergeSearchResults(buckets, query);
 }

@@ -67,7 +67,7 @@ export interface SourcePreset {
 export interface SourceSearchStatus {
   sourceId: string;
   sourceName: string;
-  status: 'ok' | 'error' | 'empty';
+  status: 'ok' | 'error' | 'empty' | 'searching';
   count: number;
   hasMore: boolean;
   error?: string;
@@ -79,6 +79,38 @@ export interface SearchCatalogResult {
   sourceStatuses: SourceSearchStatus[];
   hasMore: boolean;
   page: number;
+  pendingSources?: number;
+  fromCache?: boolean;
+}
+
+export type CoverageUnit = 'books' | 'chapters' | 'volumes';
+
+export interface SourceCoverageItem {
+  id: string;
+  title: string;
+  number?: number;
+  numberLabel?: string;
+  format: FileFormat;
+  sizeLabel: string;
+  sizeMb: number;
+  durationLabel?: string;
+  release: SourceReleaseOption;
+  discoverItem: DiscoverItem;
+}
+
+export interface SourceCoverageBreakdown {
+  sourceId: string;
+  sourceName: string;
+  sourceTier: SourceTier;
+  protocolBadge: 'Direct' | 'OPDS' | 'VPN Torrent' | 'Home Server' | 'API';
+  itemCount: number;
+  unit: CoverageUnit;
+  rangeSummary?: string;
+  coverageLabel: string;
+  bestFormat: FileFormat;
+  items: SourceCoverageItem[];
+  mangadexMangaId?: string;
+  chaptersLoaded?: boolean;
 }
 
 export interface SmartRoutingRules {
@@ -137,6 +169,14 @@ export interface DiscoverItem {
   volumeCount?: number;
   year: number;
   releases: SourceReleaseOption[];
+  seriesKey?: string;
+  seriesName?: string;
+  seriesNumber?: number;
+  isSeriesGroup?: boolean;
+  totalCountLabel?: string;
+  bestItemCount?: number;
+  countUnit?: CoverageUnit;
+  sourceBreakdowns?: SourceCoverageBreakdown[];
 }
 
 export interface BookChapter {

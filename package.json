@@ -1,7 +1,7 @@
 {
   "name": "nocturne",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.4",
   "type": "module",
   "scripts": {
     "dev": "vite --port=1420 --host=0.0.0.0",
@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test": "tsx --test src/services/searchGrouping.test.ts",
     "tauri": "tauri",
     "tauri:linux": "tauri build --bundles deb,appimage"
   },

@@ -7,6 +7,7 @@ import {
   DiscoverItem,
   FileFormat,
   LibraryBook,
+  MediaKind,
   PowerOfSimpleSession,
   QueueItem,
   QueueOrigin,
@@ -35,7 +36,6 @@ import {
 } from './archiveParser';
 import {
   getDirectSourceProbeUrl,
-  mergeAndInterleaveDiscoverItems,
   searchGutendex,
   searchInternetArchive,
   searchLibriVox,
@@ -43,8 +43,10 @@ import {
   searchOpdsOrCustomSource,
   searchOpenLibrary,
   searchStandardEbooks,
+  SEARCH_SOURCE_TIMEOUT_MS,
   type SourceSearchOutcome,
 } from './directSearch';
+import { groupAndMergeSearchResults } from './searchGrouping';
 import {
   claimQrSignInSession,
   createQrSignInSession,
@@ -603,18 +605,83 @@ export interface CreateSourceInput {
   subtitle?: string;
 }
 
+export interface SearchCatalogOptions {
+  isServerConnected?: boolean;
+  enabledSources?: SearchSource[];
+  page?: number;
+  kindFilter?: 'all' | MediaKind;
+  signal?: AbortSignal;
+  bypassCache?: boolean;
+  onProgress?: (partial: SearchCatalogResult) => void;
+}
+
 export interface DiscoverService {
   getSources(isServerConnected?: boolean): Promise<SearchSource[]>;
   saveSources(sources: SearchSource[]): void;
   getSourcePresets(): Promise<SourcePreset[]>;
   searchCatalog(
     query?: string,
-    options?: { isServerConnected?: boolean; enabledSources?: SearchSource[]; page?: number }
+    options?: SearchCatalogOptions
   ): Promise<SearchCatalogResult>;
+  clearSearchCache(): void;
   createSource(input: CreateSourceInput, nextPriority: number): Promise<SearchSource>;
   updateSource(source: SearchSource): Promise<SearchSource>;
   deleteSource(sourceId: string): Promise<void>;
   testSource(source: SearchSource): Promise<{ status: 'online' | 'error'; latencyMs: number; error?: string }>;
+}
+
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const searchQueryCache = new Map<string, { result: SearchCatalogResult; expiresAt: number }>();
+
+export function sourceMatchesKindFilter(
+  source: Pick<SearchSource, 'mediaTypes'>,
+  kindFilter?: 'all' | MediaKind
+): boolean {
+  if (!kindFilter || kindFilter === 'all') return true;
+  const types = source.mediaTypes ?? [];
+  if (types.length === 0) return true;
+  switch (kindFilter) {
+    case 'book':
+      return types.includes('books') || types.includes('light-novels');
+    case 'audiobook':
+      return types.includes('audiobooks');
+    case 'manga':
+      return types.includes('manga');
+    case 'series':
+      return (
+        types.includes('books') ||
+        types.includes('light-novels') ||
+        types.includes('manga')
+      );
+    default:
+      return true;
+  }
+}
+
+function withHardTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => T,
+  signal?: AbortSignal
+): Promise<T> {
+  return new Promise<T>((resolve) => {
+    if (signal?.aborted) {
+      resolve(onTimeout());
+      return;
+    }
+    let settled = false;
+    const finish = (val: T) => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(val);
+    };
+    const onAbort = () => finish(onTimeout());
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = globalThis.setTimeout(() => finish(onTimeout()), timeoutMs);
+    promise.then(finish, () => finish(onTimeout()));
+  });
 }
 
 export function loadPersistedLocalSources(): SearchSource[] {
@@ -916,139 +983,316 @@ export const discoverService: DiscoverService = {
     return BUILTIN_SOURCE_PRESETS;
   },
 
+  clearSearchCache() {
+    searchQueryCache.clear();
+  },
+
   async searchCatalog(query = '', options) {
     const isServerConnected = options?.isServerConnected ?? false;
     const page = Math.max(1, options?.page ?? 1);
+    const kindFilter = options?.kindFilter ?? 'all';
+    const externalSignal = options?.signal;
+    const onProgress = options?.onProgress;
+
     const allSources =
       options?.enabledSources && options.enabledSources.length > 0
         ? options.enabledSources
         : loadPersistedLocalSources();
 
+    // Smart Category Pruning: only query enabled sources that support the active filter chip
     const enabledDirect = allSources
-      .filter((s) => s.enabled && s.tier === 'direct')
+      .filter((s) => s.enabled && s.tier === 'direct' && sourceMatchesKindFilter(s, kindFilter))
       .sort((a, b) => a.priority - b.priority);
 
-    const tasks: Promise<SourceSearchOutcome>[] = [];
+    const includeReadarr =
+      Boolean(query.trim()) && isServerConnected && page === 1 && kindFilter !== 'manga';
+    const includeProwlarr = Boolean(query.trim()) && isServerConnected && page === 1;
 
-    for (const src of enabledDirect) {
-      switch (src.id) {
-        case 'gutenberg':
-          tasks.push(searchGutendex(query, page, src.name));
-          break;
-        case 'openlibrary':
-          tasks.push(searchOpenLibrary(query, page, src.name));
-          break;
-        case 'standard-ebooks':
-          tasks.push(searchStandardEbooks(query, page, src.name));
-          break;
-        case 'librivox':
-          tasks.push(searchLibriVox(query, page, src.name));
-          break;
-        case 'mangadex':
-          tasks.push(searchMangaDex(query, page, src.name));
-          break;
-        case 'internet-archive':
-          tasks.push(searchInternetArchive(query, page, src.name, 'books'));
-          break;
-        case 'internet-archive-audio':
-          tasks.push(searchInternetArchive(query, page, src.name, 'audiobooks'));
-          break;
-        default:
-          tasks.push(searchOpdsOrCustomSource(src, query, page));
-          break;
-      }
-    }
+    const activeSourceIds = [
+      ...enabledDirect.map((s) => s.id),
+      ...(includeReadarr ? ['readarr-server'] : []),
+      ...(includeProwlarr ? ['prowlarr-server'] : []),
+    ];
 
-    if (query.trim() && isServerConnected && page === 1) {
-      tasks.push(
-        (async (): Promise<SourceSearchOutcome> => {
-          const started = performance.now();
-          try {
-            const items = await searchReadarrServer(query);
-            return {
-              items,
-              status: {
-                sourceId: 'readarr-server',
-                sourceName: 'Readarr (Home Server)',
-                status: items.length > 0 ? 'ok' : 'empty',
-                count: items.length,
-                hasMore: false,
-                latencyMs: Math.max(1, Math.round(performance.now() - started)),
-              },
-            };
-          } catch (err) {
-            return {
-              items: [],
-              status: {
-                sourceId: 'readarr-server',
-                sourceName: 'Readarr (Home Server)',
-                status: 'error',
-                count: 0,
-                hasMore: false,
-                error: err instanceof Error ? err.message : 'Readarr unreachable',
-                latencyMs: Math.max(1, Math.round(performance.now() - started)),
-              },
-            };
-          }
-        })()
-      );
-      tasks.push(
-        (async (): Promise<SourceSearchOutcome> => {
-          const started = performance.now();
-          try {
-            const items = await searchProwlarrServer(query);
-            return {
-              items,
-              status: {
-                sourceId: 'prowlarr-server',
-                sourceName: 'Prowlarr (Home Server)',
-                status: items.length > 0 ? 'ok' : 'empty',
-                count: items.length,
-                hasMore: false,
-                latencyMs: Math.max(1, Math.round(performance.now() - started)),
-              },
-            };
-          } catch (err) {
-            return {
-              items: [],
-              status: {
-                sourceId: 'prowlarr-server',
-                sourceName: 'Prowlarr (Home Server)',
-                status: 'error',
-                count: 0,
-                hasMore: false,
-                error: err instanceof Error ? err.message : 'Prowlarr unreachable',
-                latencyMs: Math.max(1, Math.round(performance.now() - started)),
-              },
-            };
-          }
-        })()
-      );
-    }
-
-    if (tasks.length === 0) {
-      return {
+    if (activeSourceIds.length === 0) {
+      const empty: SearchCatalogResult = {
         items: [],
         sourceStatuses: [],
         hasMore: false,
         page,
+        pendingSources: 0,
       };
+      onProgress?.(empty);
+      return empty;
     }
 
-    const outcomes = await Promise.all(tasks);
-    const sourceStatuses: SourceSearchStatus[] = outcomes.map((o) => o.status);
-    const mergedItems = mergeAndInterleaveDiscoverItems(
-      outcomes.map((o) => o.items),
-      query
-    );
-    const hasMore = sourceStatuses.some((s) => s.hasMore);
+    // In-memory 5-minute query cache keyed by (query, activeSourceIds, kindFilter, page)
+    const cacheKey = `${query.trim().toLowerCase()}::p${page}::${kindFilter}::${[...activeSourceIds]
+      .sort()
+      .join(',')}`;
+    if (!options?.bypassCache) {
+      const cached = searchQueryCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        const hit: SearchCatalogResult = { ...cached.result, fromCache: true, pendingSources: 0 };
+        onProgress?.(hit);
+        return hit;
+      }
+    }
 
-    return {
-      items: mergedItems,
-      sourceStatuses,
-      hasMore,
-      page,
+    interface SourceJob {
+      sourceId: string;
+      sourceName: string;
+      run: () => Promise<SourceSearchOutcome>;
+    }
+
+    const jobs: SourceJob[] = [];
+
+    for (const src of enabledDirect) {
+      jobs.push({
+        sourceId: src.id,
+        sourceName: src.name,
+        run: () => {
+          const perSourceController = new AbortController();
+          const onExternalAbort = () => perSourceController.abort();
+          if (externalSignal) {
+            if (externalSignal.aborted) perSourceController.abort();
+            else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+
+          const started = performance.now();
+          let inner: Promise<SourceSearchOutcome>;
+          switch (src.id) {
+            case 'gutenberg':
+              inner = searchGutendex(query, page, src.name, perSourceController.signal);
+              break;
+            case 'openlibrary':
+              inner = searchOpenLibrary(query, page, src.name, perSourceController.signal);
+              break;
+            case 'standard-ebooks':
+              inner = searchStandardEbooks(query, page, src.name, perSourceController.signal);
+              break;
+            case 'librivox':
+              inner = searchLibriVox(query, page, src.name, perSourceController.signal);
+              break;
+            case 'mangadex':
+              inner = searchMangaDex(query, page, src.name, perSourceController.signal);
+              break;
+            case 'internet-archive':
+              inner = searchInternetArchive(query, page, src.name, 'books', perSourceController.signal);
+              break;
+            case 'internet-archive-audio':
+              inner = searchInternetArchive(
+                query,
+                page,
+                src.name,
+                'audiobooks',
+                perSourceController.signal
+              );
+              break;
+            default:
+              inner = searchOpdsOrCustomSource(src, query, page, perSourceController.signal);
+              break;
+          }
+
+          return withHardTimeout(
+            inner,
+            SEARCH_SOURCE_TIMEOUT_MS,
+            () => {
+              perSourceController.abort();
+              return {
+                items: [],
+                status: {
+                  sourceId: src.id,
+                  sourceName: src.name,
+                  status: 'error' as const,
+                  count: 0,
+                  hasMore: false,
+                  error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (5s)',
+                  latencyMs: Math.max(1, Math.round(performance.now() - started)),
+                },
+              };
+            },
+            externalSignal
+          ).finally(() => {
+            externalSignal?.removeEventListener('abort', onExternalAbort);
+          });
+        },
+      });
+    }
+
+    if (includeReadarr) {
+      jobs.push({
+        sourceId: 'readarr-server',
+        sourceName: 'Readarr (Home Server)',
+        run: () => {
+          const started = performance.now();
+          const inner = (async (): Promise<SourceSearchOutcome> => {
+            try {
+              const items = await searchReadarrServer(query);
+              return {
+                items,
+                status: {
+                  sourceId: 'readarr-server',
+                  sourceName: 'Readarr (Home Server)',
+                  status: items.length > 0 ? 'ok' : 'empty',
+                  count: items.length,
+                  hasMore: false,
+                  latencyMs: Math.max(1, Math.round(performance.now() - started)),
+                },
+              };
+            } catch (err) {
+              return {
+                items: [],
+                status: {
+                  sourceId: 'readarr-server',
+                  sourceName: 'Readarr (Home Server)',
+                  status: 'error',
+                  count: 0,
+                  hasMore: false,
+                  error: err instanceof Error ? err.message : 'Readarr unreachable',
+                  latencyMs: Math.max(1, Math.round(performance.now() - started)),
+                },
+              };
+            }
+          })();
+          return withHardTimeout(
+            inner,
+            SEARCH_SOURCE_TIMEOUT_MS,
+            () => ({
+              items: [],
+              status: {
+                sourceId: 'readarr-server',
+                sourceName: 'Readarr (Home Server)',
+                status: 'error' as const,
+                count: 0,
+                hasMore: false,
+                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (5s)',
+                latencyMs: Math.max(1, Math.round(performance.now() - started)),
+              },
+            }),
+            externalSignal
+          );
+        },
+      });
+    }
+
+    if (includeProwlarr) {
+      jobs.push({
+        sourceId: 'prowlarr-server',
+        sourceName: 'Prowlarr (Home Server)',
+        run: () => {
+          const started = performance.now();
+          const inner = (async (): Promise<SourceSearchOutcome> => {
+            try {
+              const items = await searchProwlarrServer(query);
+              return {
+                items,
+                status: {
+                  sourceId: 'prowlarr-server',
+                  sourceName: 'Prowlarr (Home Server)',
+                  status: items.length > 0 ? 'ok' : 'empty',
+                  count: items.length,
+                  hasMore: false,
+                  latencyMs: Math.max(1, Math.round(performance.now() - started)),
+                },
+              };
+            } catch (err) {
+              return {
+                items: [],
+                status: {
+                  sourceId: 'prowlarr-server',
+                  sourceName: 'Prowlarr (Home Server)',
+                  status: 'error',
+                  count: 0,
+                  hasMore: false,
+                  error: err instanceof Error ? err.message : 'Prowlarr unreachable',
+                  latencyMs: Math.max(1, Math.round(performance.now() - started)),
+                },
+              };
+            }
+          })();
+          return withHardTimeout(
+            inner,
+            SEARCH_SOURCE_TIMEOUT_MS,
+            () => ({
+              items: [],
+              status: {
+                sourceId: 'prowlarr-server',
+                sourceName: 'Prowlarr (Home Server)',
+                status: 'error' as const,
+                count: 0,
+                hasMore: false,
+                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (5s)',
+                latencyMs: Math.max(1, Math.round(performance.now() - started)),
+              },
+            }),
+            externalSignal
+          );
+        },
+      });
+    }
+
+    // Progressive Streaming Merge: emit immediately as each source resolves
+    const resolvedBuckets: DiscoverItem[][] = jobs.map(() => []);
+    const statuses: SourceSearchStatus[] = jobs.map((j) => ({
+      sourceId: j.sourceId,
+      sourceName: j.sourceName,
+      status: 'searching',
+      count: 0,
+      hasMore: false,
+      latencyMs: 0,
+    }));
+    let pendingSources = jobs.length;
+
+    const buildSnapshot = (): SearchCatalogResult => {
+      const mergedItems = groupAndMergeSearchResults(
+        resolvedBuckets.filter((b) => b.length > 0),
+        query
+      );
+      const completedStatuses = statuses.filter((s) => s.status !== 'searching');
+      return {
+        items: mergedItems,
+        sourceStatuses: [...statuses],
+        hasMore: completedStatuses.some((s) => s.hasMore),
+        page,
+        pendingSources,
+      };
     };
+
+    // Emit initial searching state immediately so UI shows compact streaming pill
+    if (!externalSignal?.aborted && onProgress) {
+      onProgress(buildSnapshot());
+    }
+
+    const wrappedPromises = jobs.map((job, idx) =>
+      job.run().then((outcome) => {
+        if (externalSignal?.aborted) return outcome;
+        resolvedBuckets[idx] = outcome.items;
+        statuses[idx] = outcome.status;
+        pendingSources = Math.max(0, pendingSources - 1);
+        if (onProgress) {
+          onProgress(buildSnapshot());
+        }
+        return outcome;
+      })
+    );
+
+    await Promise.all(wrappedPromises);
+
+    const finalResult = buildSnapshot();
+    finalResult.pendingSources = 0;
+
+    if (!externalSignal?.aborted) {
+      const anyNonError = finalResult.sourceStatuses.some((s) => s.status !== 'error');
+      if (anyNonError) {
+        searchQueryCache.set(cacheKey, {
+          result: finalResult,
+          expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
+        });
+      }
+    }
+
+    return finalResult;
   },
 
   async createSource(input, nextPriority) {
@@ -1288,28 +1532,89 @@ export async function fetchAudiobookshelfPlayback(itemId: string): Promise<{
   return { streamUrl: fallbackUrl, chapters: [] };
 }
 
-export async function fetchMangaDexChapters(mangaId: string): Promise<Array<{ id: string; chapter: string; title: string }>> {
+const mangaDexChapterListCache = new Map<
+  string,
+  {
+    total: number;
+    chapters: Array<{ id: string; chapter: string; title: string; volume?: string; pages?: number }>;
+    expiresAt: number;
+  }
+>();
+
+export async function fetchMangaDexChapterList(
+  mangaId: string,
+  limit = 100
+): Promise<{
+  total: number;
+  chapters: Array<{ id: string; chapter: string; title: string; volume?: string; pages?: number }>;
+}> {
+  const cached = mangaDexChapterListCache.get(mangaId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { total: cached.total, chapters: cached.chapters };
+  }
   try {
     const res = await nativeFetchWithTimeout(
-      `https://api.mangadex.org/manga/${encodeURIComponent(mangaId)}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=30`,
+      `https://api.mangadex.org/manga/${encodeURIComponent(
+        mangaId
+      )}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=${limit}&includeEmptyPages=0`,
       { method: 'GET' },
-      12000
+      SEARCH_SOURCE_TIMEOUT_MS
     );
-    if (!res.ok) return [];
+    if (!res.ok) return { total: 0, chapters: [] };
     const data = (await res.json()) as {
+      total?: number;
       data?: Array<{
         id: string;
-        attributes?: { chapter?: string; title?: string };
+        attributes?: {
+          chapter?: string | null;
+          title?: string | null;
+          volume?: string | null;
+          pages?: number;
+        };
       }>;
     };
-    return (data.data ?? []).map((ch) => ({
-      id: ch.id,
-      chapter: ch.attributes?.chapter || '1',
-      title: ch.attributes?.title || `Chapter ${ch.attributes?.chapter || '1'}`,
-    }));
+    const seenChapterNums = new Set<string>();
+    const chapters: Array<{
+      id: string;
+      chapter: string;
+      title: string;
+      volume?: string;
+      pages?: number;
+    }> = [];
+    for (const ch of data.data ?? []) {
+      const chNum = ch.attributes?.chapter || String(chapters.length + 1);
+      // Deduplicate alternate scanlation uploads for the same chapter number
+      if (seenChapterNums.has(chNum)) continue;
+      seenChapterNums.add(chNum);
+      chapters.push({
+        id: ch.id,
+        chapter: chNum,
+        title: ch.attributes?.title?.trim()
+          ? `Ch. ${chNum} — ${ch.attributes.title.trim()}`
+          : `Chapter ${chNum}`,
+        volume: ch.attributes?.volume || undefined,
+        pages: ch.attributes?.pages,
+      });
+    }
+    const result = {
+      total: Math.max(chapters.length, data.total ?? chapters.length),
+      chapters,
+    };
+    mangaDexChapterListCache.set(mangaId, {
+      ...result,
+      expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
+    });
+    return result;
   } catch {
-    return [];
+    return { total: 0, chapters: [] };
   }
+}
+
+export async function fetchMangaDexChapters(
+  mangaId: string
+): Promise<Array<{ id: string; chapter: string; title: string }>> {
+  const list = await fetchMangaDexChapterList(mangaId, 50);
+  return list.chapters.map(({ id, chapter, title }) => ({ id, chapter, title }));
 }
 
 export async function fetchMangaDexChapterPages(chapterId: string): Promise<string[]> {
@@ -1975,16 +2280,21 @@ export async function executeDirectDownload(
   let resolvedDurationSec: number | undefined;
   let resolvedTotalChapters: number | undefined;
 
-  // MangaDex: fetch first English chapter pages via nativeFetch and bundle into a real .cbz archive
-  if (item.mangadexMangaId || item.sourceId === 'mangadex') {
-    const mangaId = item.mangadexMangaId || item.id.replace(/^mangadex-/, '');
-    options.onProgress(5, 0.5, 'Fetching chapters...');
-    const chapters = await fetchMangaDexChapters(mangaId);
-    if (chapters.length === 0) {
-      throw new Error('No English chapters found on MangaDex for this title.');
+  // MangaDex: fetch specified (or first) English chapter pages via nativeFetch and bundle into a real .cbz archive
+  if (item.mangadexMangaId || item.sourceId === 'mangadex' || release?.mangadexChapterId) {
+    let targetChapterId = release?.mangadexChapterId;
+    if (!targetChapterId) {
+      const mangaId = item.mangadexMangaId || item.id.replace(/^mangadex-/, '');
+      options.onProgress(5, 0.5, 'Fetching chapters...');
+      const chapters = await fetchMangaDexChapters(mangaId);
+      if (chapters.length === 0) {
+        throw new Error('No English chapters found on MangaDex for this title.');
+      }
+      targetChapterId = chapters[0].id;
+    } else {
+      options.onProgress(5, 0.5, 'Fetching chapter pages...');
     }
-    const targetChapter = chapters[0];
-    const pageUrls = await fetchMangaDexChapterPages(targetChapter.id);
+    const pageUrls = await fetchMangaDexChapterPages(targetChapterId);
     if (pageUrls.length === 0) {
       throw new Error('No chapter pages returned by MangaDex.');
     }

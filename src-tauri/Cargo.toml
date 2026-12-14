@@ -1,6 +1,6 @@
 [package]
 name = "nocturne"
-version = "1.0.3"
+version = "1.0.4"
 description = "Self-hosted book, manga, and audiobook companion app"
 authors = ["Nocturne"]
 license = "MIT"

@@ -1,11 +1,14 @@
-import React, { useState } from 'react';
-import { CoverTheme } from '../types/nocturne';
+import React, { useEffect, useState } from 'react';
+import { CoverTheme, MediaKind } from '../types/nocturne';
+import { fetchCoverAsBlobUrl, lookupFallbackCover } from '../services/coverFetcher';
 
 interface BookCoverProps {
   theme: CoverTheme;
   title: string;
   author?: string;
   imageUrl?: string;
+  kind?: MediaKind;
+  enableFallbackLookup?: boolean;
   compact?: boolean;
   className?: string;
 }
@@ -105,24 +108,67 @@ export const BookCover: React.FC<BookCoverProps> = ({
   title,
   author,
   imageUrl,
+  kind,
+  enableFallbackLookup = false,
   compact = false,
   className = '',
 }) => {
   const palette = COVER_PALETTES[theme] || COVER_PALETTES.expanse;
+  const [resolvedUrl, setResolvedUrl] = useState<string | undefined>(imageUrl);
+  const [triedBlobFallback, setTriedBlobFallback] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
 
-  if (imageUrl && !imgFailed) {
+  // Sync whenever parent supplies a new or inherited cover URL
+  useEffect(() => {
+    setResolvedUrl(imageUrl);
+    setTriedBlobFallback(false);
+    setImgFailed(false);
+  }, [imageUrl]);
+
+  // Lazy background cover lookup when a merged card still has no cover URL
+  useEffect(() => {
+    if (imageUrl || !enableFallbackLookup || !title) return;
+    let cancelled = false;
+    void lookupFallbackCover(title, author, kind).then((found) => {
+      if (!cancelled && found) {
+        setResolvedUrl(found);
+        setTriedBlobFallback(false);
+        setImgFailed(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [imageUrl, enableFallbackLookup, title, author, kind]);
+
+  const handleImgError = () => {
+    if (!triedBlobFallback && resolvedUrl && /^https?:\/\//i.test(resolvedUrl)) {
+      setTriedBlobFallback(true);
+      void fetchCoverAsBlobUrl(resolvedUrl).then((blobUrl) => {
+        if (blobUrl) {
+          setResolvedUrl(blobUrl);
+        } else {
+          setImgFailed(true);
+        }
+      });
+      return;
+    }
+    setImgFailed(true);
+  };
+
+  if (resolvedUrl && !imgFailed) {
     return (
       <div
         className={`relative overflow-hidden bg-gradient-to-br ${palette.bg} select-none ${className}`}
         aria-label={`${title} cover artwork`}
       >
         <img
-          src={imageUrl}
+          src={resolvedUrl}
           alt={title}
           loading="lazy"
-          onError={() => setImgFailed(true)}
-          className="w-full h-full object-cover"
+          referrerPolicy="no-referrer"
+          onError={handleImgError}
+          className="w-full h-full object-cover transition-opacity duration-300"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-black/35 via-transparent to-transparent pointer-events-none" />
       </div>

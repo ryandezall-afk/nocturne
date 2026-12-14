@@ -9,6 +9,7 @@ import {
   DiscoverItem,
   HighlightItem,
   LibraryBook,
+  MediaKind,
   PowerOfSimpleSession,
   QueueItem,
   QueueOrigin,
@@ -154,11 +155,14 @@ export default function App() {
   const [isLoadingData, setIsLoadingData] = useState(true);
   const [isSearching, setIsSearching] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [pendingSourcesCount, setPendingSourcesCount] = useState(0);
   const [searchStatuses, setSearchStatuses] = useState<SourceSearchStatus[]>([]);
   const [searchPage, setSearchPage] = useState(1);
   const [searchHasMore, setSearchHasMore] = useState(false);
   const searchRequestIdRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
   const activeSearchQueryRef = useRef('');
+  const activeKindFilterRef = useRef<'all' | MediaKind>('all');
   const [sources, setSources] = useState<SearchSource[]>(initialPersistedSources);
   const [presets, setPresets] = useState<SourcePreset[]>([]);
   const [catalog, setCatalog] = useState<DiscoverItem[]>([]);
@@ -328,18 +332,6 @@ export default function App() {
         setQueue(q);
         setStorageSnapshot(snap);
 
-        const catResult = await discoverService.searchCatalog('', {
-          isServerConnected,
-          enabledSources: srcs,
-          page: 1,
-        });
-        if (!cancelled) {
-          setCatalog(catResult.items);
-          setSearchStatuses(catResult.sourceStatuses);
-          setSearchHasMore(catResult.hasMore);
-          setSearchPage(1);
-        }
-
         const firstLocalAudio = lib.find(
           (b) => b.kind === 'audiobook' && (b.cachedLocally || b.location === 'local')
         );
@@ -351,6 +343,39 @@ export default function App() {
 
         if (ecosystemState !== 'standalone') {
           void syncCloudStateFromSupabase();
+        }
+
+        // Release initial loading gate before streaming live catalog sources
+        if (!cancelled) setIsLoadingData(false);
+
+        const initController = new AbortController();
+        searchAbortRef.current?.abort();
+        searchAbortRef.current = initController;
+        const initReqId = ++searchRequestIdRef.current;
+        if (!cancelled) setIsSearching(true);
+
+        const catResult = await discoverService.searchCatalog('', {
+          isServerConnected,
+          enabledSources: srcs,
+          page: 1,
+          kindFilter: activeKindFilterRef.current,
+          signal: initController.signal,
+          onProgress: (partial) => {
+            if (cancelled || initReqId !== searchRequestIdRef.current) return;
+            setCatalog(partial.items);
+            setSearchStatuses(partial.sourceStatuses);
+            setSearchHasMore(partial.hasMore);
+            setPendingSourcesCount(partial.pendingSources ?? 0);
+            setSearchPage(1);
+          },
+        });
+        if (!cancelled && initReqId === searchRequestIdRef.current) {
+          setCatalog(catResult.items);
+          setSearchStatuses(catResult.sourceStatuses);
+          setSearchHasMore(catResult.hasMore);
+          setPendingSourcesCount(0);
+          setSearchPage(1);
+          setIsSearching(false);
         }
       } finally {
         if (!cancelled) setIsLoadingData(false);
@@ -691,14 +716,28 @@ export default function App() {
     [library, activeReaderBookId]
   );
 
-  // Live Smart Search handler (Direct standalone sources + Home Server when connected)
+  // Live Smart Search handler (Progressive streaming + abort cancellation + category pruning)
   const executeCatalogSearch = useCallback(
     async (
       query: string,
-      opts?: { page?: number; append?: boolean; sourcesOverride?: SearchSource[] }
+      opts?: {
+        page?: number;
+        append?: boolean;
+        sourcesOverride?: SearchSource[];
+        kindFilter?: 'all' | MediaKind;
+        bypassCache?: boolean;
+      }
     ) => {
       const page = opts?.page ?? 1;
       const append = opts?.append ?? false;
+      const kindFilter = opts?.kindFilter ?? activeKindFilterRef.current;
+      activeKindFilterRef.current = kindFilter;
+
+      // Abort any previous in-flight search immediately
+      searchAbortRef.current?.abort();
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+
       const reqId = ++searchRequestIdRef.current;
       activeSearchQueryRef.current = query;
 
@@ -713,11 +752,25 @@ export default function App() {
           isServerConnected: ecosystemState === 'server_connected',
           enabledSources: opts?.sourcesOverride ?? sourcesRef.current,
           page,
+          kindFilter,
+          signal: controller.signal,
+          bypassCache: opts?.bypassCache,
+          onProgress: (partial) => {
+            if (reqId !== searchRequestIdRef.current || controller.signal.aborted) return;
+            setSearchStatuses(partial.sourceStatuses);
+            setSearchHasMore(partial.hasMore);
+            setPendingSourcesCount(partial.pendingSources ?? 0);
+            setSearchPage(page);
+            if (!append) {
+              setCatalog(partial.items);
+            }
+          },
         });
-        if (reqId !== searchRequestIdRef.current) return;
+        if (reqId !== searchRequestIdRef.current || controller.signal.aborted) return;
 
         setSearchStatuses(result.sourceStatuses);
         setSearchHasMore(result.hasMore);
+        setPendingSourcesCount(0);
         setSearchPage(page);
 
         if (append) {
@@ -736,7 +789,7 @@ export default function App() {
           setSources((prev) =>
             prev.map((s) => {
               const st = statusById.get(s.id);
-              if (!st) return s;
+              if (!st || st.status === 'searching') return s;
               return {
                 ...s,
                 status: st.status === 'error' ? 'error' : 'online',
@@ -747,7 +800,9 @@ export default function App() {
         }
 
         // Surface explicit per-source error toast (never silent mock fallback)
-        const failed = result.sourceStatuses.filter((s) => s.status === 'error');
+        const failed = result.sourceStatuses.filter(
+          (s) => s.status === 'error' && s.error !== 'Cancelled'
+        );
         if (failed.length > 0 && (query.trim().length > 0 || result.items.length === 0)) {
           const failedSummary = failed
             .slice(0, 2)
@@ -766,6 +821,7 @@ export default function App() {
         if (reqId === searchRequestIdRef.current) {
           setIsSearching(false);
           setIsLoadingMore(false);
+          setPendingSourcesCount(0);
         }
       }
     },
@@ -773,8 +829,13 @@ export default function App() {
   );
 
   const handleSearchCatalog = useCallback(
-    (query: string) => {
-      void executeCatalogSearch(query, { page: 1, append: false });
+    (query: string, kindFilter?: 'all' | MediaKind, bypassCache = false) => {
+      void executeCatalogSearch(query, {
+        page: 1,
+        append: false,
+        kindFilter,
+        bypassCache,
+      });
     },
     [executeCatalogSearch]
   );
@@ -1407,6 +1468,55 @@ export default function App() {
       });
   };
 
+  const handleDownloadSeries = (
+    entries: Array<{ item: DiscoverItem; release: SourceReleaseOption }>,
+    target: QueueOrigin,
+    seriesTitle: string
+  ) => {
+    const libraryTitles = new Set(
+      library
+        .filter((b) => connectionMode === 'connected' || b.cachedLocally)
+        .map((b) => b.title.trim().toLowerCase())
+    );
+    const activeQueueTitles = new Set(
+      queue
+        .filter((q) => q.status !== 'completed')
+        .map((q) => q.title.trim().toLowerCase())
+    );
+
+    const toQueue = entries.filter(({ item }) => {
+      const key = item.title.trim().toLowerCase();
+      return !libraryTitles.has(key) && !activeQueueTitles.has(key);
+    });
+
+    const skippedCount = entries.length - toQueue.length;
+    if (toQueue.length === 0) {
+      pushToast({
+        message: 'Already in Library or Queue',
+        detail: `All ${entries.length} items from ${seriesTitle} are already saved or queued.`,
+        tone: 'emerald',
+      });
+      return;
+    }
+
+    for (const entry of toQueue) {
+      handleDownloadDiscoverItem(entry.item, target, entry.release);
+    }
+
+    pushToast({
+      message: `Queued ${toQueue.length} item${toQueue.length === 1 ? '' : 's'} from ${seriesTitle}`,
+      detail:
+        skippedCount > 0
+          ? `Skipped ${skippedCount} already in Library/Queue.`
+          : target === 'server'
+            ? 'Sent to Home Server queue.'
+            : 'Downloading to on-device vault.',
+      tone: target === 'server' ? 'violet' : 'cyan',
+      actionLabel: 'View Queue',
+      onAction: () => setActiveTab('queue'),
+    });
+  };
+
   const handleOpenBook = (book: LibraryBook) => {
     if (book.kind === 'audiobook') {
       setAudioPlayer((p) => ({ ...p, activeBookId: book.id, isPlaying: true }));
@@ -1646,6 +1756,7 @@ export default function App() {
             isLoading={isLoadingData}
             isSearching={isSearching}
             isLoadingMore={isLoadingMore}
+            pendingSourcesCount={pendingSourcesCount}
             searchStatuses={searchStatuses}
             hasMore={searchHasMore}
             sources={sources}
@@ -1656,6 +1767,7 @@ export default function App() {
             queue={queue}
             library={library}
             onDownloadItem={handleDownloadDiscoverItem}
+            onDownloadSeries={handleDownloadSeries}
             onOpenConnectModal={() => setConnectModalOpen(true)}
             onManageSources={() => setSourceManagerModalOpen(true)}
             onNavigateTab={(tab) => setActiveTab(tab)}
