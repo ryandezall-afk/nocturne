@@ -16,6 +16,9 @@ const GENERIC_AUTHORS = new Set([
   '',
   'unknown',
   'unknown author',
+  'anonymous',
+  'various',
+  'various authors',
   'internet archive',
   'librivox',
   'librivox volunteer',
@@ -24,6 +27,25 @@ const GENERIC_AUTHORS = new Set([
   'prowlarr torznab',
   'standard ebooks',
   'project gutenberg',
+]);
+
+const QUERY_STOP_WORDS = new Set([
+  'the',
+  'of',
+  'and',
+  'a',
+  'an',
+  'in',
+  'to',
+  'for',
+  'on',
+  'at',
+  'by',
+  'is',
+  'it',
+  'no',
+  'wa',
+  'ga',
 ]);
 
 const ROMAN_MAP: Record<string, number> = {
@@ -371,54 +393,106 @@ function pluralizeUnit(count: number, unit: CoverageUnit, isAudio: boolean): str
   return `${count} ${count === 1 ? 'Book' : 'Books'}`;
 }
 
-function scoreGroupedRelevance(item: DiscoverItem, query: string): number {
+function getSignificantQueryWords(normQ: string): string[] {
+  const words = normQ.split(' ').filter((w) => w.length > 0);
+  const sig = words.filter((w) => w.length > 1 && !QUERY_STOP_WORDS.has(w));
+  return sig.length > 0 ? sig : words;
+}
+
+/**
+ * Pure query-match score (independent of metadata/source bonuses) so exact & relevant
+ * title matches ALWAYS outrank unrelated multi-book noise, and irrelevant junk can be filtered.
+ */
+export function computeQueryMatchScore(
+  item: Pick<DiscoverItem, 'title' | 'seriesKey' | 'author'>,
+  query: string
+): number {
   const normQ = normalizeKey(query);
+  if (!normQ) return 100;
+
   const normTitle = normalizeKey(item.title);
   const normSeries = item.seriesKey || normTitle;
   const normAuthor = normalizeKey(item.author);
 
   let score = 0;
 
-  if (normQ) {
-    if (normSeries === normQ || normTitle === normQ) {
-      score += 560;
-    } else if (normSeries.startsWith(normQ) || normTitle.startsWith(normQ)) {
-      score += 320;
-    } else if (normSeries.includes(normQ) || normTitle.includes(normQ)) {
-      score += 200;
-    } else {
-      const qWords = normQ.split(' ').filter((w) => w.length > 1);
-      const titleWords = new Set(`${normSeries} ${normTitle}`.split(' '));
-      const matched = qWords.filter((w) => titleWords.has(w)).length;
-      if (qWords.length > 0) {
-        score += Math.round((matched / qWords.length) * 150);
+  if (normSeries === normQ || normTitle === normQ) {
+    score = 1000;
+  } else if (normSeries.startsWith(`${normQ} `) || normTitle.startsWith(`${normQ} `)) {
+    score = 760;
+  } else if (normSeries.startsWith(normQ) || normTitle.startsWith(normQ)) {
+    score = 680;
+  } else if (
+    ` ${normSeries} `.includes(` ${normQ} `) ||
+    ` ${normTitle} `.includes(` ${normQ} `)
+  ) {
+    score = 520;
+  } else if (normSeries.includes(normQ) || normTitle.includes(normQ)) {
+    score = 420;
+  } else {
+    const qWords = getSignificantQueryWords(normQ);
+    const titleWords = new Set(`${normSeries} ${normTitle}`.split(' ').filter(Boolean));
+    const exactWordHits = qWords.filter((w) => titleWords.has(w)).length;
+    const prefixWordHits = qWords.filter((w) => {
+      if (titleWords.has(w)) return true;
+      for (const tw of titleWords) {
+        if (w.length >= 3 && (tw.startsWith(w) || w.startsWith(tw))) return true;
+      }
+      return false;
+    }).length;
+
+    if (qWords.length > 0) {
+      if (exactWordHits === qWords.length) {
+        score = 380;
+      } else if (prefixWordHits === qWords.length) {
+        score = 300;
+      } else if (exactWordHits > 0 || prefixWordHits > 0) {
+        const ratio = Math.max(exactWordHits, prefixWordHits * 0.85) / qWords.length;
+        // Require at least half of significant query words to match for multi-word queries
+        if (qWords.length === 1 || ratio >= 0.5) {
+          score = Math.round(ratio * 240);
+        }
       }
     }
+  }
 
-    if (normAuthor.includes(normQ)) {
-      score += 120;
-    }
-
-    if (JUNK_TITLE_RE.test(item.title) && !JUNK_TITLE_RE.test(query)) {
-      score -= 260;
+  if (normAuthor && !GENERIC_AUTHORS.has(normAuthor)) {
+    if (normAuthor === normQ) {
+      score = Math.max(score, 480);
+    } else if (normAuthor.includes(normQ)) {
+      score = Math.max(score, 320);
+    } else {
+      const qWords = getSignificantQueryWords(normQ);
+      const authorWords = new Set(normAuthor.split(' ').filter(Boolean));
+      if (qWords.length > 0 && qWords.every((w) => authorWords.has(w))) {
+        score = Math.max(score, 300);
+      }
     }
   }
 
-  // Coverage & multi-source completeness boosts
+  return score;
+}
+
+function scoreGroupedRelevance(item: DiscoverItem, query: string): number {
+  const normQ = normalizeKey(query);
+  let score = normQ ? computeQueryMatchScore(item, query) : 0;
+
+  if (normQ && JUNK_TITLE_RE.test(item.title) && !JUNK_TITLE_RE.test(query)) {
+    score -= 400;
+  }
+
+  // Tie-breaker bonuses (strictly capped below query-match tiers so noise never beats real matches)
   const sourceCount = item.sourceBreakdowns?.length ?? 1;
-  score += Math.min(150, (sourceCount - 1) * 45);
+  score += Math.min(60, (sourceCount - 1) * 25);
   const bestCount = item.bestItemCount ?? 1;
   if (bestCount > 1) {
-    score += Math.min(120, bestCount * 12);
+    score += Math.min(40, bestCount * 4);
   }
 
-  // Canonical metadata signals
-  if (item.coverImageUrl) score += 50;
-  if (item.author && !GENERIC_AUTHORS.has(normalizeKey(item.author))) score += 30;
-  if (item.year > 0) score += 10;
-
-  // Preferred readable/playable format boost
-  score += formatPriority(item.format) * 6;
+  if (item.coverImageUrl) score += 24;
+  if (item.author && !GENERIC_AUTHORS.has(normalizeKey(item.author))) score += 12;
+  if (item.year > 0) score += 4;
+  score += formatPriority(item.format) * 3;
 
   return score;
 }
@@ -519,6 +593,8 @@ export function groupAndMergeSearchResults(
 
   for (let i = 0; i < sortedByKeyLen.length; i += 1) {
     const base = resolveRoot(sortedByKeyLen[i]);
+    // Never smash distinct manga titles together by prefix (e.g. "Berserk" vs "Berserk of Gluttony")
+    if (base.mediaBucket === 'manga') continue;
     if (base.seriesKey.length < 4 || base.canonicalAuthors.size === 0) continue;
 
     for (let j = i + 1; j < sortedByKeyLen.length; j += 1) {
@@ -802,7 +878,14 @@ export function groupAndMergeSearchResults(
   });
 
   if (query.trim().length > 0) {
-    results.sort((a, b) => scoreGroupedRelevance(b, query) - scoreGroupedRelevance(a, query));
+    const userAskedForJunk = JUNK_TITLE_RE.test(query);
+    const relevant = results.filter((item) => {
+      if (!userAskedForJunk && JUNK_TITLE_RE.test(item.title)) return false;
+      return computeQueryMatchScore(item, query) > 0;
+    });
+    const finalList = relevant.length > 0 ? relevant : results;
+    finalList.sort((a, b) => scoreGroupedRelevance(b, query) - scoreGroupedRelevance(a, query));
+    return finalList;
   }
 
   return results;

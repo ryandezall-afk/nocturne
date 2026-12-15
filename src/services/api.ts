@@ -1538,6 +1538,7 @@ const mangaDexChapterListCache = new Map<
   {
     total: number;
     chapters: Array<{ id: string; chapter: string; title: string; volume?: string; pages?: number }>;
+    externalOnly?: boolean;
     expiresAt: number;
   }
 >();
@@ -1548,20 +1549,32 @@ export async function fetchMangaDexChapterList(
 ): Promise<{
   total: number;
   chapters: Array<{ id: string; chapter: string; title: string; volume?: string; pages?: number }>;
+  externalOnly?: boolean;
+  error?: string;
 }> {
   const cached = mangaDexChapterListCache.get(mangaId);
   if (cached && cached.expiresAt > Date.now()) {
-    return { total: cached.total, chapters: cached.chapters };
+    return {
+      total: cached.total,
+      chapters: cached.chapters,
+      externalOnly: cached.externalOnly,
+    };
   }
+  const ratings =
+    'contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic';
+  const feedBase =
+    `https://api.mangadex.org/manga/${encodeURIComponent(mangaId)}/feed` +
+    `?translatedLanguage[]=en&order[chapter]=asc&limit=${limit}&includeEmptyPages=0&includeFuturePublishAt=0&includeExternalUrl=0&${ratings}`;
+
   try {
-    const res = await nativeFetchWithTimeout(
-      `https://api.mangadex.org/manga/${encodeURIComponent(
-        mangaId
-      )}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=${limit}&includeEmptyPages=0`,
-      { method: 'GET' },
-      SEARCH_SOURCE_TIMEOUT_MS
-    );
-    if (!res.ok) return { total: 0, chapters: [] };
+    const res = await nativeFetchWithTimeout(feedBase, { method: 'GET' }, 12000);
+    if (!res.ok) {
+      return {
+        total: 0,
+        chapters: [],
+        error: res.status === 429 ? 'MangaDex rate limited — tap to retry' : `MangaDex HTTP ${res.status}`,
+      };
+    }
     const data = (await res.json()) as {
       total?: number;
       data?: Array<{
@@ -1571,6 +1584,7 @@ export async function fetchMangaDexChapterList(
           title?: string | null;
           volume?: string | null;
           pages?: number;
+          externalUrl?: string | null;
         };
       }>;
     };
@@ -1583,31 +1597,60 @@ export async function fetchMangaDexChapterList(
       pages?: number;
     }> = [];
     for (const ch of data.data ?? []) {
-      const chNum = ch.attributes?.chapter || String(chapters.length + 1);
+      if (ch.attributes?.externalUrl && (!ch.attributes?.pages || ch.attributes.pages <= 0)) {
+        continue;
+      }
+      const chNum = ch.attributes?.chapter?.trim() || (ch.attributes?.title ? `OS-${chapters.length + 1}` : String(chapters.length + 1));
       // Deduplicate alternate scanlation uploads for the same chapter number
       if (seenChapterNums.has(chNum)) continue;
       seenChapterNums.add(chNum);
+      const isOneShot = chNum.startsWith('OS-');
       chapters.push({
         id: ch.id,
-        chapter: chNum,
+        chapter: isOneShot ? '1' : chNum,
         title: ch.attributes?.title?.trim()
-          ? `Ch. ${chNum} — ${ch.attributes.title.trim()}`
+          ? isOneShot
+            ? ch.attributes.title.trim()
+            : `Ch. ${chNum} — ${ch.attributes.title.trim()}`
+          : isOneShot
+          ? 'Oneshot'
           : `Chapter ${chNum}`,
         volume: ch.attributes?.volume || undefined,
         pages: ch.attributes?.pages,
       });
     }
+
+    // If MangaDex returned 0 self-hosted English chapters, check whether it only has external official links (e.g. MangaPlus)
+    let externalOnly = false;
+    if (chapters.length === 0) {
+      const extUrl =
+        `https://api.mangadex.org/manga/${encodeURIComponent(mangaId)}/feed` +
+        `?translatedLanguage[]=en&limit=1&includeExternalUrl=1&${ratings}`;
+      const extRes = await nativeFetchWithTimeout(extUrl, { method: 'GET' }, 8000).catch(() => null);
+      if (extRes?.ok) {
+        const extData = (await extRes.json()) as { total?: number; data?: unknown[] };
+        if ((extData.total ?? extData.data?.length ?? 0) > 0) {
+          externalOnly = true;
+        }
+      }
+    }
+
     const result = {
       total: Math.max(chapters.length, data.total ?? chapters.length),
       chapters,
+      externalOnly,
     };
     mangaDexChapterListCache.set(mangaId, {
       ...result,
       expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
     });
     return result;
-  } catch {
-    return { total: 0, chapters: [] };
+  } catch (err) {
+    return {
+      total: 0,
+      chapters: [],
+      error: err instanceof Error ? err.message : 'Network timeout — tap to retry',
+    };
   }
 }
 

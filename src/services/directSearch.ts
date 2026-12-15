@@ -110,8 +110,8 @@ export async function searchGutendex(
   const started = performance.now();
   const trimmed = query.trim();
   const url = trimmed
-    ? `https://gutendex.com/books?search=${encodeURIComponent(trimmed)}&page=${page}`
-    : `https://gutendex.com/books?sort=popular&page=${page}`;
+    ? `https://gutendex.com/books?search=${encodeURIComponent(trimmed)}&languages=en&page=${page}`
+    : `https://gutendex.com/books?sort=popular&languages=en&page=${page}`;
 
   try {
     const res = await nativeFetchWithTimeout(
@@ -276,8 +276,8 @@ export async function searchOpenLibrary(
   const fields =
     'key,title,author_name,first_publish_year,cover_i,isbn,edition_key,ia,ebook_access,subject,number_of_pages_median';
   const url = trimmed
-    ? `https://openlibrary.org/search.json?q=${encodeURIComponent(trimmed)}&page=${page}&limit=${limit}&fields=${fields}`
-    : `https://openlibrary.org/search.json?q=subject:fiction&has_fulltext=true&sort=rating&page=${page}&limit=${limit}&fields=${fields}`;
+    ? `https://openlibrary.org/search.json?q=${encodeURIComponent(trimmed)}&language=eng&has_fulltext=true&page=${page}&limit=${limit}&fields=${fields}`
+    : `https://openlibrary.org/search.json?q=subject:fiction&language=eng&has_fulltext=true&sort=rating&page=${page}&limit=${limit}&fields=${fields}`;
 
   try {
     const res = await nativeFetchWithTimeout(
@@ -318,7 +318,13 @@ export async function searchOpenLibrary(
       }>;
     };
 
-    const docs = (data.docs ?? []).filter((d) => Boolean(d.title));
+    // Keep only Open Library records that actually have readable/downloadable public fulltext
+    const docs = (data.docs ?? []).filter(
+      (d) =>
+        Boolean(d.title) &&
+        Boolean(d.ia?.[0]) &&
+        (d.ebook_access === 'public' || !trimmed)
+    );
     const items: DiscoverItem[] = docs.slice(0, limit).map((doc, idx) => {
       const title = doc.title ?? 'Untitled';
       const author = doc.author_name?.[0] ?? 'Unknown Author';
@@ -718,6 +724,7 @@ export async function searchStandardEbooks(
 interface LibriVoxBookPayload {
   id?: string | number;
   title?: string;
+  language?: string;
   description?: string;
   url_zip_file?: string;
   url_rss?: string;
@@ -784,8 +791,11 @@ export async function searchLibriVox(
     }
 
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
+    const englishBooks = books.filter(
+      (b) => !b.language || b.language.trim().toLowerCase() === 'english'
+    );
 
-    const items: DiscoverItem[] = books.slice(0, limit).map((b, idx) => {
+    const items: DiscoverItem[] = englishBooks.slice(0, limit).map((b, idx) => {
       const title = stripHtml(b.title) || 'Untitled Audiobook';
       const firstAuthor = b.authors?.[0];
       const author = firstAuthor
@@ -922,9 +932,13 @@ export async function searchMangaDex(
   const limit = trimmed ? 15 : 12;
   const offset = (page - 1) * limit;
   const base = 'https://api.mangadex.org/manga';
+  const ratingParams =
+    'contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica';
+  const langParams =
+    'availableTranslatedLanguage[]=en&hasAvailableChapters=true';
   const url = trimmed
-    ? `${base}?title=${encodeURIComponent(trimmed)}&limit=${limit}&offset=${offset}&includes[]=cover_art&includes[]=author&contentRating[]=safe&contentRating[]=suggestive&order[relevance]=desc`
-    : `${base}?limit=${limit}&offset=${offset}&order[followedCount]=desc&includes[]=cover_art&includes[]=author&contentRating[]=safe`;
+    ? `${base}?title=${encodeURIComponent(trimmed)}&limit=${limit}&offset=${offset}&includes[]=cover_art&includes[]=author&${ratingParams}&${langParams}&order[relevance]=desc&order[followedCount]=desc`
+    : `${base}?limit=${limit}&offset=${offset}&order[followedCount]=desc&includes[]=cover_art&includes[]=author&${ratingParams}&${langParams}`;
 
   try {
     const res = await nativeFetchWithTimeout(
@@ -954,7 +968,9 @@ export async function searchMangaDex(
         id: string;
         attributes?: {
           title?: Record<string, string>;
+          altTitles?: Array<Record<string, string>>;
           description?: Record<string, string>;
+          availableTranslatedLanguages?: string[];
           year?: number;
           lastChapter?: string | null;
         };
@@ -968,10 +984,22 @@ export async function searchMangaDex(
       }>;
     };
 
-    const raw = data.data ?? [];
+    const raw = (data.data ?? []).filter((item) => {
+      const langs = item.attributes?.availableTranslatedLanguages;
+      if (Array.isArray(langs) && langs.length > 0 && !langs.includes('en')) {
+        return false;
+      }
+      return true;
+    });
     const items: DiscoverItem[] = raw.map((item) => {
       const titles = item.attributes?.title ?? {};
-      const title = titles.en || titles['ja-ro'] || Object.values(titles)[0] || 'Untitled Manga';
+      const altEnTitle = item.attributes?.altTitles?.find((a) => Boolean(a.en))?.en;
+      const title =
+        titles.en ||
+        altEnTitle ||
+        titles['ja-ro'] ||
+        Object.values(titles)[0] ||
+        'Untitled Manga';
       const descriptions = item.attributes?.description ?? {};
       const synopsis =
         stripHtml(descriptions.en || Object.values(descriptions)[0]).slice(0, 260) ||
@@ -1073,10 +1101,10 @@ export async function searchInternetArchive(
       : `(${textClause} OR ${audioClause})`;
 
   const iaQuery = safeQ
-    ? `(title:(${safeQ}) OR creator:(${safeQ})) AND ${scopeClause}`
+    ? `(title:(${safeQ}) OR creator:(${safeQ})) AND language:(eng OR English) AND ${scopeClause}`
     : mediaScope === 'audiobooks'
-    ? audioClause
-    : `(mediatype:texts AND collection:gutenberg AND format:(EPUB OR PDF)) OR ${audioClause}`;
+    ? `language:(eng OR English) AND ${audioClause}`
+    : `language:(eng OR English) AND ((mediatype:texts AND collection:gutenberg AND format:(EPUB OR PDF)) OR ${audioClause})`;
 
   const url =
     `https://archive.org/advancedsearch.php?q=${encodeURIComponent(iaQuery)}` +

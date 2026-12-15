@@ -228,3 +228,50 @@ test('formatNumberRanges handles consecutive and gapped sequences cleanly', () =
   assert.equal(formatNumberRanges([1, 2, 3, 5, 6, 7], 'books'), 'Books 1–3, 5–7');
   assert.equal(formatNumberRanges([1, 2, 3, 4, 5], 'chapters'), 'Ch. 1–5');
 });
+
+test('search relevance drops unrelated noise & junk and keeps distinct manga separate', () => {
+  const mangaBucket: DiscoverItem[] = [
+    makeItem({
+      id: 'md-1',
+      title: 'Berserk',
+      author: 'Kentaro Miura',
+      kind: 'manga',
+      format: 'CBZ',
+      sourceId: 'mangadex',
+      sourceName: 'MangaDex',
+      mangadexMangaId: 'md-berserk',
+    }),
+    makeItem({
+      id: 'md-2',
+      title: 'Berserk of Gluttony',
+      author: 'Kentaro Miura',
+      kind: 'manga',
+      format: 'CBZ',
+      sourceId: 'mangadex',
+      sourceName: 'MangaDex',
+      mangadexMangaId: 'md-berserk-gluttony',
+    }),
+  ];
+
+  const noiseBucket: DiscoverItem[] = [
+    makeItem({
+      id: 'gut-noise-1',
+      title: 'The Complete History of Ancient Pottery',
+      author: 'Random Historian',
+      sourceId: 'gutenberg',
+      sourceName: 'Project Gutenberg',
+    }),
+    makeItem({
+      id: 'ol-junk-1',
+      title: 'Study Guide: Berserk Analysis',
+      author: 'Test Prep',
+      sourceId: 'openlibrary',
+      sourceName: 'Open Library',
+    }),
+  ];
+
+  const grouped = groupAndMergeSearchResults([mangaBucket, noiseBucket], 'berserk');
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].title, 'Berserk');
+  assert.equal(grouped[1].title, 'Berserk of Gluttony');
+});

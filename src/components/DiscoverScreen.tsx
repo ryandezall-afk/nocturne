@@ -357,6 +357,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         items: SourceCoverageItem[];
         coverageLabel: string;
         countLabel: string;
+        error?: string;
       }
     >
   >({});
@@ -454,8 +455,14 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
     [searchStatuses]
   );
 
-  const loadMangaDexChaptersLazy = (item: DiscoverItem, mangaId: string, sourceName: string) => {
-    if (lazyMangaMap[mangaId]) return;
+  const loadMangaDexChaptersLazy = (
+    item: DiscoverItem,
+    mangaId: string,
+    sourceName: string,
+    forceRetry = false
+  ) => {
+    const existing = lazyMangaMap[mangaId];
+    if (existing && !forceRetry && !existing.error) return;
     setLazyMangaMap((prev) => ({
       ...prev,
       [mangaId]: {
@@ -467,7 +474,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
       },
     }));
 
-    void fetchMangaDexChapterList(mangaId, 100).then(({ total, chapters }) => {
+    void fetchMangaDexChapterList(mangaId, 100).then(({ total, chapters, externalOnly, error }) => {
       const nums = chapters
         .map((c) => Number(c.chapter))
         .filter((n) => Number.isFinite(n) && n > 0);
@@ -514,8 +521,14 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
           loading: false,
           total: displayTotal,
           items: covItems,
-          coverageLabel:
-            displayTotal > 0 ? coverageLabel : 'No English chapters available',
+          error,
+          coverageLabel: error
+            ? error
+            : displayTotal > 0
+            ? coverageLabel
+            : externalOnly
+            ? 'Licensed external chapters only on MangaDex (try MangaPill / WeebCentral)'
+            : 'No self-hosted English chapters on MangaDex',
           countLabel: displayTotal > 0 ? countLabel : 'Manga',
         },
       }));
@@ -1478,8 +1491,28 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                                     <span>Fetching chapter list from {bd.sourceName}...</span>
                                   </div>
                                 ) : effectiveItems.length === 0 ? (
-                                  <div className="px-3 py-3 text-xs text-slate-500 dark:text-slate-400">
-                                    No downloadable items listed for this source.
+                                  <div className="px-3 py-3 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+                                    <span>
+                                      {bdLazyMd?.error
+                                        ? bdLazyMd.error
+                                        : bdLazyMd?.coverageLabel || 'No downloadable items listed for this source.'}
+                                    </span>
+                                    {bd.mangadexMangaId && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          loadMangaDexChaptersLazy(
+                                            item,
+                                            bd.mangadexMangaId!,
+                                            bd.sourceName,
+                                            true
+                                          )
+                                        }
+                                        className="px-2.5 py-1 rounded-lg border border-cyan-500/45 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-semibold cursor-pointer shrink-0"
+                                      >
+                                        Retry
+                                      </button>
+                                    )}
                                   </div>
                                 ) : (
                                   effectiveItems.map((ci) => {
