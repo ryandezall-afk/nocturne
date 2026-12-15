@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -41,9 +41,11 @@ import type { EcosystemConnectionState } from '../lib/ecosystem';
 import {
   CURRENT_APP_VERSION,
   detectPlatform,
+  getCurrentAppVersion,
   installUpdateInApp,
   platformDisplayName,
   type AppUpdateInfo,
+  type UpdateInstallProgress,
 } from '../lib/updates';
 import { platformFeatures } from '../lib/platform';
 import { CreateSourceInput } from '../services/api';
@@ -193,6 +195,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installProgress, setInstallProgress] = useState<UpdateInstallProgress | null>(null);
+  const [installedVersion, setInstalledVersion] = useState(CURRENT_APP_VERSION);
+
+  useEffect(() => {
+    let active = true;
+    void getCurrentAppVersion().then((v) => {
+      if (active && v) setInstalledVersion(v);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const canSelfUpdate = platformFeatures.supportsSelfUpdateUI();
   const platformLabel = platformDisplayName(detectPlatform());
@@ -200,8 +214,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const handleInstallUpdate = async () => {
     if (!canSelfUpdate || !updateInfo) return;
     setInstallingUpdate(true);
+    setInstallProgress({
+      stage: 'downloading',
+      progress: 0,
+      message: `Downloading v${updateInfo.latestVersion}...`,
+    });
     try {
-      const res = await installUpdateInApp(updateInfo);
+      const res = await installUpdateInApp(updateInfo, (progress) => {
+        setInstallProgress(progress);
+      });
+      if (!res.ok) {
+        setInstallProgress({ stage: 'error', message: res.message });
+      }
       onUpdateNotice?.(res.ok, res.message);
     } finally {
       setInstallingUpdate(false);
@@ -262,7 +286,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             App Settings
           </h1>
           <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
-            v{CURRENT_APP_VERSION} · Standalone-First · Power of Simple Companion
+            v{installedVersion} · Standalone-First · Power of Simple Companion
           </p>
         </div>
 
@@ -283,10 +307,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <Sparkles className="w-4 h-4 text-cyan-600 dark:text-[#00F2FE] shrink-0" />
             <div className="min-w-0">
               <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
-                Update Available (v{updateInfo.latestVersion})
+                Update available: v{updateInfo.latestVersion}
               </p>
               <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
-                Installed: v{CURRENT_APP_VERSION} · Tap to view release notes &amp; install
+                Installed: v{installedVersion} · Tap to view release notes &amp; install
               </p>
             </div>
           </div>
@@ -951,7 +975,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 Installed App ({platformLabel})
               </span>
               <p className="mt-0.5 font-mono-tech text-base font-bold text-slate-900 dark:text-white">
-                v{CURRENT_APP_VERSION}
+                v{installedVersion}
               </p>
             </div>
             <button
@@ -982,7 +1006,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   )}
                   <h4 className="text-sm font-bold text-slate-900 dark:text-white">
                     {updateInfo.hasUpdate
-                      ? `Update Available (v${updateInfo.latestVersion})`
+                      ? `Update available: v${updateInfo.latestVersion}`
                       : `App Is Up to Date (v${updateInfo.latestVersion})`}
                   </h4>
                 </div>
@@ -1003,6 +1027,42 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 </p>
               )}
 
+              {installProgress && installProgress.stage !== 'idle' && (
+                <div
+                  className={`mt-3 rounded-xl border p-3 text-xs ${
+                    installProgress.stage === 'error'
+                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      : installProgress.stage === 'permission_required'
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      : 'border-cyan-500/35 bg-cyan-500/10 text-cyan-800 dark:text-cyan-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 font-medium">
+                    <span>{installProgress.message}</span>
+                    {typeof installProgress.progress === 'number' &&
+                      installProgress.stage === 'downloading' && (
+                        <span className="font-mono-tech shrink-0">
+                          {installProgress.progress}%
+                        </span>
+                      )}
+                  </div>
+                  {installProgress.stage === 'downloading' && (
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-300/60 dark:bg-slate-800">
+                      <div
+                        className="h-full rounded-full grad-cyan transition-all duration-150"
+                        style={{
+                          width: `${
+                            typeof installProgress.progress === 'number'
+                              ? Math.max(4, Math.min(100, installProgress.progress))
+                              : 35
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
               {updateInfo.hasUpdate && (
                 <button
                   type="button"
@@ -1013,7 +1073,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <Download className={`w-4 h-4 ${installingUpdate ? 'animate-bounce' : ''}`} />
                   <span>
                     {installingUpdate
-                      ? `Downloading & Installing v${updateInfo.latestVersion}...`
+                      ? installProgress?.stage === 'installing'
+                        ? 'Opening installer...'
+                        : typeof installProgress?.progress === 'number' &&
+                          installProgress.stage === 'downloading'
+                        ? `Downloading ${installProgress.progress}%`
+                        : `Downloading v${updateInfo.latestVersion}...`
                       : `Download & Install Update (v${updateInfo.latestVersion})`}
                   </span>
                 </button>

@@ -1,0 +1,856 @@
+import type {
+  BookSourceMatch,
+  DiscoverItem,
+  FileFormat,
+  MediaKind,
+  ResolvedSourceEntry,
+  SearchSource,
+  SmartRoutingRules,
+  SourceCoverageItem,
+  SourceMediaType,
+  SourceReleaseOption,
+  SourceResolutionSnapshot,
+  UnavailableSourceEntry,
+} from '../types/nocturne';
+import { companionProxy, fetchMangaDexChapterList } from './api';
+import { mapSourceResultToDiscoverItem } from './directSearch';
+import { formatNumberRanges, normalizeKey, parseSeriesTitle } from './searchGrouping';
+import { CloudflareBlockedError } from './sources/http';
+import { getAdapterForSource } from './sources/registry';
+import type { SourceChapter, SourceSearchResult } from './sources/types';
+
+export const STAGE2_SOURCE_TIMEOUT_MS = 7500;
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    let settled = false;
+    const timer = globalThis.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+function getRelevantMediaTypes(item: DiscoverItem): Set<SourceMediaType> {
+  if (item.isLightNovel) {
+    return new Set(['light-novels', 'books']);
+  }
+  if (item.kind === 'manga') {
+    return new Set(['manga']);
+  }
+  if (item.kind === 'audiobook') {
+    return new Set(['audiobooks']);
+  }
+  if (item.kind === 'series') {
+    if (item.format === 'CBZ' || item.format === 'CBR') return new Set(['manga']);
+    if (item.format === 'M4B' || item.format === 'MP3') return new Set(['audiobooks']);
+    return new Set(['books', 'audiobooks', 'light-novels']);
+  }
+  // Single book: also check audiobooks so users can see audio editions if available
+  return new Set(['books', 'audiobooks']);
+}
+
+function sourceMatchesItem(source: SearchSource, item: DiscoverItem): boolean {
+  if (!source.enabled) return false;
+  const relevant = getRelevantMediaTypes(item);
+  const types = source.mediaTypes ?? [];
+  if (types.length === 0) return true;
+  return types.some((t) => relevant.has(t));
+}
+
+function titlesMatch(candidateTitle: string, item: DiscoverItem): boolean {
+  const nc = normalizeKey(candidateTitle);
+  if (!nc) return false;
+
+  const targetTerms = [item.title, ...(item.aliases ?? []), item.seriesName].filter(
+    (t): t is string => Boolean(t && t.trim())
+  );
+
+  for (const raw of targetTerms) {
+    const nt = normalizeKey(raw);
+    if (!nt) continue;
+    if (nc === nt || nc.includes(nt) || nt.includes(nc)) return true;
+
+    const tokens = nt.split(/\s+/).filter((w) => w.length >= 3);
+    if (tokens.length > 0) {
+      const hits = tokens.filter((w) => nc.includes(w)).length;
+      if (hits / tokens.length >= 0.65) return true;
+    }
+  }
+
+  // Also check individual series book titles
+  if (item.seriesBooks && item.seriesBooks.length > 0) {
+    for (const book of item.seriesBooks) {
+      const nb = normalizeKey(book.title);
+      if (nb && (nc.includes(nb) || nb.includes(nc))) return true;
+    }
+  }
+
+  return false;
+}
+
+function scoreTitleMatch(candidateTitle: string, targetTitle: string, aliases: string[] = []): number {
+  const nc = normalizeKey(candidateTitle);
+  const allTargets = [targetTitle, ...aliases].map((t) => normalizeKey(t)).filter(Boolean);
+  let best = 0;
+  for (const nt of allTargets) {
+    if (nc === nt) return 100;
+    if (nc.startsWith(nt) || nt.startsWith(nc)) best = Math.max(best, 80);
+    else if (nc.includes(nt) || nt.includes(nc)) best = Math.max(best, 65);
+    else {
+      const tokens = nt.split(/\s+/).filter((w) => w.length >= 3);
+      if (tokens.length > 0) {
+        const ratio = tokens.filter((w) => nc.includes(w)).length / tokens.length;
+        best = Math.max(best, Math.round(ratio * 55));
+      }
+    }
+  }
+  return best;
+}
+
+function buildChapterCoverageItems(
+  baseItem: DiscoverItem,
+  source: SearchSource,
+  chapters: SourceChapter[],
+  fallbackResult: SourceSearchResult
+): SourceCoverageItem[] {
+  const isManga = baseItem.kind === 'manga' || fallbackResult.category === 'manga';
+  const format: FileFormat = isManga ? 'CBZ' : fallbackResult.format || 'EPUB';
+
+  return chapters.map((ch, idx) => {
+    const numMatch = (ch.chapterNumber || ch.title).match(/(\d+(?:\.\d+)?)/);
+    const num = numMatch ? Number(numMatch[1]) : idx + 1;
+    const numberLabel = isManga ? `Ch. ${ch.chapterNumber || num}` : `Ch. ${ch.chapterNumber || num}`;
+    const sizeMb = isManga ? (ch.pagesCount ? Math.max(4, Math.round(ch.pagesCount * 0.7)) : 16) : 0.4;
+    const sizeLabel = isManga ? `${sizeMb} MB` : 'Stream';
+
+    const rel: SourceReleaseOption = {
+      id: `rel-${source.id}-${ch.id}`,
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceTier: source.tier,
+      format,
+      sizeLabel,
+      sizeMb,
+      durationLabel: ch.durationLabel,
+      isDirect: source.tier === 'direct',
+      qualityNote: `${source.name} · ${numberLabel}`,
+      downloadUrl: ch.url,
+      audioRssUrl: ch.audioUrl,
+      mangadexChapterId: source.id === 'mangadex' ? ch.id : undefined,
+    };
+
+    return {
+      id: `${source.id}-ch-${ch.id}`,
+      title: ch.title || `${baseItem.title} — ${numberLabel}`,
+      number: Number.isFinite(num) ? num : idx + 1,
+      numberLabel,
+      format,
+      sizeLabel,
+      sizeMb,
+      durationLabel: ch.durationLabel,
+      release: rel,
+      discoverItem: {
+        ...baseItem,
+        id: `${source.id}-${fallbackResult.id}-ch-${ch.id}`,
+        title: `${baseItem.title} — ${ch.title || numberLabel}`,
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceTier: source.tier,
+        format,
+        downloadUrl: ch.url,
+        mangadexMangaId:
+          source.id === 'mangadex' ? fallbackResult.externalId || baseItem.mangadexMangaId : undefined,
+        releases: [rel],
+      },
+    };
+  });
+}
+
+/**
+ * Sorts resolved sources by most chapters/books first, with server/direct tie-breaking.
+ */
+export function sortResolvedSources(entries: ResolvedSourceEntry[]): ResolvedSourceEntry[] {
+  return [...entries].sort((a, b) => {
+    if (b.itemCount !== a.itemCount) return b.itemCount - a.itemCount;
+    if (a.sourceTier !== b.sourceTier) return a.sourceTier === 'server' ? -1 : 1;
+    return a.latencyMs - b.latencyMs;
+  });
+}
+
+/**
+ * Evaluates SmartRoutingRules against resolved sources to pick the `★ Smart Pick` source.
+ */
+export function pickSmartSource(
+  entries: ResolvedSourceEntry[],
+  rules: SmartRoutingRules,
+  isConnected: boolean,
+  itemKind: MediaKind
+): ResolvedSourceEntry | null {
+  if (entries.length === 0) return null;
+
+  const actionable = isConnected
+    ? entries
+    : entries.filter((e) => e.sourceTier === 'direct');
+  const pool = actionable.length > 0 ? actionable : entries;
+
+  const healthyPool = pool.filter(
+    (e) => e.sourceTier === 'direct' || (e.bestRelease.seeds ?? 0) >= rules.minTorrentSeeds
+  );
+  const candidates = healthyPool.length > 0 ? healthyPool : pool;
+
+  const maxItemCount = Math.max(1, ...candidates.map((c) => c.itemCount));
+
+  const scoreEntry = (entry: ResolvedSourceEntry): number => {
+    let score = 0;
+    // 1. Coverage completeness (most chapters / books wins)
+    score += Math.round((entry.itemCount / maxItemCount) * 300);
+    if (entry.itemCount === maxItemCount && maxItemCount > 1) {
+      score += 80;
+    }
+
+    // 2. Format preference
+    if (itemKind === 'audiobook') {
+      if (entry.bestFormat === rules.preferredAudioFormat) score += 110;
+    } else if (itemKind === 'book' || itemKind === 'series') {
+      if (rules.preferredBookFormat !== 'ANY' && entry.bestFormat === rules.preferredBookFormat) {
+        score += 110;
+      }
+    } else if (itemKind === 'manga') {
+      if (entry.bestFormat === 'CBZ') score += 50;
+    }
+
+    // 3. Connected vs Standalone preference
+    if (isConnected) {
+      if (rules.connectedPreference === 'server-torrents') {
+        score += entry.sourceTier === 'server' ? 90 : 20;
+      } else {
+        score += entry.sourceTier === 'direct' ? 90 : 20;
+      }
+    } else {
+      score += entry.sourceTier === 'direct' ? 120 : 0;
+    }
+
+    // 4. Seeds / VPN bonus
+    if (entry.bestRelease.vpnProtected) score += 12;
+    if (entry.bestRelease.seeds) score += Math.min(30, Math.round(entry.bestRelease.seeds / 10));
+
+    return score;
+  };
+
+  return [...candidates].sort((a, b) => scoreEntry(b) - scoreEntry(a))[0] ?? null;
+}
+
+function attachBookMatches(
+  targetMap: Record<string, BookSourceMatch[]>,
+  item: DiscoverItem,
+  entry: ResolvedSourceEntry
+): void {
+  if (!item.seriesBooks || item.seriesBooks.length === 0) {
+    return;
+  }
+
+  for (const cov of entry.items) {
+    const covNorm = normalizeKey(cov.title);
+    let matchedBook = item.seriesBooks.find((b) => {
+      const bNorm = normalizeKey(b.title);
+      return bNorm && (covNorm.includes(bNorm) || bNorm.includes(covNorm));
+    });
+
+    if (!matchedBook && cov.number !== undefined) {
+      matchedBook = item.seriesBooks.find((b) => b.seriesPosition === cov.number);
+    }
+
+    if (!matchedBook) continue;
+    const bookKey = normalizeKey(matchedBook.title);
+    const list = targetMap[bookKey] ?? [];
+    list.push({
+      bookKey,
+      bookTitle: matchedBook.title,
+      sourceId: entry.sourceId,
+      sourceName: entry.sourceName,
+      sourceTier: entry.sourceTier,
+      protocolBadge: entry.protocolBadge,
+      format: cov.format,
+      sizeLabel: cov.sizeLabel,
+      sizeMb: cov.sizeMb,
+      durationLabel: cov.durationLabel,
+      seeds: cov.release.seeds,
+      vpnProtected: cov.release.vpnProtected,
+      release: cov.release,
+      discoverItem: cov.discoverItem,
+    });
+    targetMap[bookKey] = list;
+  }
+}
+
+async function resolveDirectAdapterSource(
+  source: SearchSource,
+  item: DiscoverItem,
+  signal: AbortSignal
+): Promise<ResolvedSourceEntry | null> {
+  const started = performance.now();
+  const adapter = getAdapterForSource(source);
+
+  const primaryQuery = item.title;
+  let rawResults = await adapter.search(primaryQuery, signal);
+
+  // If primary title had no good match and we have aliases (e.g. Romaji for manga), try top alias
+  const matchingPrimary = rawResults.filter((r) => titlesMatch(r.title, item));
+  if (matchingPrimary.length === 0 && item.aliases && item.aliases.length > 1) {
+    const altAlias = item.aliases.find(
+      (a) => normalizeKey(a) !== normalizeKey(primaryQuery) && /^[a-z0-9\s:'-]+$/i.test(a)
+    );
+    if (altAlias) {
+      const altResults = await adapter.search(altAlias, signal);
+      rawResults = [...rawResults, ...altResults];
+    }
+  }
+
+  const matched = rawResults
+    .filter((r) => titlesMatch(r.title, item))
+    .sort(
+      (a, b) =>
+        scoreTitleMatch(b.title, item.title, item.aliases) -
+        scoreTitleMatch(a.title, item.title, item.aliases)
+    );
+
+  if (matched.length === 0) return null;
+
+  const latencyMs = Math.max(1, Math.round(performance.now() - started));
+  const isChapterBased =
+    item.kind === 'manga' ||
+    Boolean(item.isLightNovel) ||
+    source.mediaTypes.includes('manga') ||
+    source.mediaTypes.includes('light-novels');
+
+  // For Manga / Web Novels: fetch live chapter list from the top-matched series entry
+  if (isChapterBased) {
+    const top = matched[0];
+    let chapters: SourceChapter[] = [];
+    let totalChapters = top.chapterCount ?? 0;
+
+    if (source.id === 'mangadex' && (top.externalId || item.mangadexMangaId)) {
+      const mdId = top.externalId || item.mangadexMangaId!;
+      const mdList = await fetchMangaDexChapterList(mdId, 100);
+      totalChapters = Math.max(mdList.total, mdList.chapters.length);
+      chapters = mdList.chapters.map((c) => ({
+        id: c.id,
+        sourceId: 'mangadex',
+        title: c.title,
+        chapterNumber: c.chapter,
+        url: `https://mangadex.org/chapter/${c.id}`,
+        pagesCount: c.pages,
+      }));
+    } else if (adapter.getChapters) {
+      chapters = await adapter.getChapters(top, signal);
+      totalChapters = Math.max(totalChapters, chapters.length);
+    }
+
+    const mappedTop = mapSourceResultToDiscoverItem(top, source);
+    const covItems =
+      chapters.length > 0
+        ? buildChapterCoverageItems(mappedTop, source, chapters, top)
+        : [
+            {
+              id: mappedTop.id,
+              title: mappedTop.title,
+              number: 1,
+              numberLabel: top.chapterCount ? `${top.chapterCount} Ch.` : undefined,
+              format: mappedTop.format,
+              sizeLabel: mappedTop.sizeLabel,
+              sizeMb: mappedTop.sizeMb,
+              release: mappedTop.releases[0],
+              discoverItem: mappedTop,
+            },
+          ];
+
+    const nums = covItems
+      .map((c) => c.number)
+      .filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
+    const rangeSummary = formatNumberRanges(nums, 'chapters');
+    const count = Math.max(totalChapters, covItems.length);
+    const coverageLabel =
+      count > 0
+        ? `${count} ${count === 1 ? 'Chapter' : 'Chapters'}${rangeSummary ? ` · ${rangeSummary}` : ''}`
+        : 'Live Chapters';
+    const latestCh = covItems.length > 0 ? covItems[covItems.length - 1] : undefined;
+
+    return {
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceTier: 'direct',
+      protocolBadge: source.protocol === 'OPDS' ? 'OPDS' : 'Direct',
+      itemCount: count || 1,
+      unit: 'chapters',
+      rangeSummary,
+      coverageLabel,
+      latestChapterLabel: latestCh?.numberLabel || latestCh?.title,
+      bestFormat: mappedTop.format,
+      items: covItems,
+      bestRelease: covItems[0]?.release ?? mappedTop.releases[0],
+      mangadexMangaId: source.id === 'mangadex' ? top.externalId : undefined,
+      chaptersLoaded: chapters.length > 0,
+      latencyMs,
+    };
+  }
+
+  // For Books & Audiobooks: map each matched book/edition
+  const covItems: SourceCoverageItem[] = matched.map((r) => {
+    const di = mapSourceResultToDiscoverItem(r, source);
+    const parsed = parseSeriesTitle(r.title);
+    return {
+      id: di.id,
+      title: parsed.cleanTitle || di.title,
+      number: parsed.number,
+      numberLabel: parsed.numberLabel,
+      format: di.format,
+      sizeLabel: di.sizeLabel,
+      sizeMb: di.sizeMb,
+      durationLabel: di.durationLabel,
+      release: di.releases[0],
+      discoverItem: di,
+    };
+  });
+
+  const count = covItems.length;
+  const nums = covItems
+    .map((c) => c.number)
+    .filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
+  const rangeSummary = formatNumberRanges(nums, 'books');
+
+  return {
+    sourceId: source.id,
+    sourceName: source.name,
+    sourceTier: 'direct',
+    protocolBadge: source.protocol === 'OPDS' ? 'OPDS' : 'Direct',
+    itemCount: count,
+    unit: 'books',
+    rangeSummary,
+    coverageLabel: `${count} ${count === 1 ? (item.kind === 'audiobook' ? 'Audiobook' : 'Book') : 'Books'}${rangeSummary ? ` · ${rangeSummary}` : ''}`,
+    bestFormat: covItems[0].format,
+    items: covItems,
+    bestRelease: covItems[0].release,
+    chaptersLoaded: true,
+    latencyMs,
+  };
+}
+
+async function resolveReadarrForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
+  const started = performance.now();
+  const term = item.isbn || item.title;
+  const resp = await companionProxy<
+    Array<{
+      foreignBookId?: string;
+      id?: number;
+      title?: string;
+      authorTitle?: string;
+      author?: { authorName?: string };
+      releaseDate?: string;
+    }>
+  >('readarr', {
+    method: 'GET',
+    path: '/api/v1/book/lookup',
+    params: { term },
+  });
+
+  if (!resp?.ok || !Array.isArray(resp.data)) return null;
+  const matched = resp.data.filter((b) => b.title && titlesMatch(b.title, item));
+  if (matched.length === 0) return null;
+
+  const covItems: SourceCoverageItem[] = matched.slice(0, 12).map((b, idx) => {
+    const title = b.title || item.title;
+    const parsed = parseSeriesTitle(title);
+    const id = `readarr-${b.foreignBookId ?? b.id ?? idx}`;
+    const rel: SourceReleaseOption = {
+      id: `rel-${id}`,
+      sourceId: 'readarr-server',
+      sourceName: 'Readarr (Home Server)',
+      sourceTier: 'server',
+      format: 'EPUB',
+      sizeLabel: '3.2 MB',
+      sizeMb: 3.2,
+      vpnProtected: true,
+      qualityNote: 'Home Server Readarr',
+      readarrBookId: b.id,
+      foreignBookId: b.foreignBookId,
+    };
+    return {
+      id,
+      title,
+      number: parsed.number,
+      numberLabel: parsed.numberLabel,
+      format: 'EPUB',
+      sizeLabel: '3.2 MB',
+      sizeMb: 3.2,
+      release: rel,
+      discoverItem: {
+        ...item,
+        id,
+        title,
+        sourceId: 'readarr-server',
+        sourceName: 'Readarr (Home Server)',
+        sourceTier: 'server',
+        format: 'EPUB',
+        foreignBookId: b.foreignBookId,
+        releases: [rel],
+      },
+    };
+  });
+
+  return {
+    sourceId: 'readarr-server',
+    sourceName: 'Readarr (Home Server)',
+    sourceTier: 'server',
+    protocolBadge: 'Home Server',
+    itemCount: covItems.length,
+    unit: 'books',
+    coverageLabel: `${covItems.length} ${covItems.length === 1 ? 'Book' : 'Books'} · Readarr`,
+    bestFormat: 'EPUB',
+    items: covItems,
+    bestRelease: covItems[0].release,
+    chaptersLoaded: true,
+    latencyMs: Math.max(1, Math.round(performance.now() - started)),
+  };
+}
+
+async function resolveProwlarrForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
+  const started = performance.now();
+  const resp = await companionProxy<
+    Array<{
+      guid?: string;
+      indexerId?: number;
+      indexer?: string;
+      title?: string;
+      size?: number;
+      seeders?: number;
+      leechers?: number;
+      downloadUrl?: string;
+      magnetUrl?: string;
+    }>
+  >('prowlarr', {
+    method: 'GET',
+    path: '/api/v1/search',
+    params: { query: item.title, type: 'search' },
+  });
+
+  if (!resp?.ok || !Array.isArray(resp.data)) return null;
+  const matched = resp.data.filter((r) => r.title && titlesMatch(r.title, item));
+  if (matched.length === 0) return null;
+
+  const covItems: SourceCoverageItem[] = matched.slice(0, 15).map((r, idx) => {
+    const rawTitle = r.title || item.title;
+    const lower = rawTitle.toLowerCase();
+    const format: FileFormat = lower.includes('m4b')
+      ? 'M4B'
+      : lower.includes('mp3')
+        ? 'MP3'
+        : lower.includes('cbz')
+          ? 'CBZ'
+          : lower.includes('pdf')
+            ? 'PDF'
+            : 'EPUB';
+    const sizeMb = r.size ? +(r.size / (1024 * 1024)).toFixed(1) : 4.0;
+    const sizeLabel = `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb} MB`;
+    const parsed = parseSeriesTitle(rawTitle);
+    const id = `prowlarr-${r.indexerId ?? 0}-${idx}`;
+    const rel: SourceReleaseOption = {
+      id: `rel-${id}`,
+      sourceId: `prowlarr-idx-${r.indexerId ?? 0}`,
+      sourceName: r.indexer || 'Prowlarr Torznab',
+      sourceTier: 'server',
+      format,
+      sizeLabel,
+      sizeMb,
+      seeds: r.seeders ?? 0,
+      peers: r.leechers ?? 0,
+      vpnProtected: true,
+      qualityNote: `Prowlarr · ${r.indexer || 'Torznab'}`,
+      downloadUrl: r.downloadUrl,
+      magnetUrl: r.magnetUrl,
+      guid: r.guid,
+      indexerId: r.indexerId,
+    };
+    return {
+      id,
+      title: parsed.cleanTitle || rawTitle,
+      number: parsed.number,
+      numberLabel: parsed.numberLabel,
+      format,
+      sizeLabel,
+      sizeMb,
+      release: rel,
+      discoverItem: {
+        ...item,
+        id,
+        title: parsed.cleanTitle || rawTitle,
+        format,
+        sizeLabel,
+        sizeMb,
+        seeds: r.seeders ?? 0,
+        sourceId: rel.sourceId,
+        sourceName: rel.sourceName,
+        sourceTier: 'server',
+        releases: [rel],
+      },
+    };
+  });
+
+  return {
+    sourceId: 'prowlarr-server',
+    sourceName: 'Prowlarr (Home Server)',
+    sourceTier: 'server',
+    protocolBadge: 'VPN Torrent',
+    itemCount: covItems.length,
+    unit: 'books',
+    coverageLabel: `${covItems.length} ${covItems.length === 1 ? 'Release' : 'Releases'} · VPN Torrent`,
+    bestFormat: covItems[0].format,
+    items: covItems,
+    bestRelease: covItems[0].release,
+    chaptersLoaded: true,
+    latencyMs: Math.max(1, Math.round(performance.now() - started)),
+  };
+}
+
+async function resolveKomgaForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
+  const started = performance.now();
+  const resp = await companionProxy<{
+    content?: Array<{ id: string; name: string; booksCount?: number }>;
+  }>('komga', {
+    method: 'GET',
+    path: '/api/v1/series',
+    params: { search: item.title, size: 10 },
+  });
+  if (!resp?.ok || !Array.isArray(resp.data?.content)) return null;
+  const matched = resp.data.content.filter((s) => titlesMatch(s.name, item));
+  if (matched.length === 0) return null;
+
+  const top = matched[0];
+  const count = top.booksCount ?? 1;
+  const rel: SourceReleaseOption = {
+    id: `rel-komga-${top.id}`,
+    sourceId: 'komga-server',
+    sourceName: 'Komga (Home Server)',
+    sourceTier: 'server',
+    format: 'CBZ',
+    sizeLabel: 'Server Stream',
+    sizeMb: 25,
+    vpnProtected: true,
+    qualityNote: 'Komga Home Server',
+    foreignBookId: top.id,
+  };
+
+  return {
+    sourceId: 'komga-server',
+    sourceName: 'Komga (Home Server)',
+    sourceTier: 'server',
+    protocolBadge: 'Home Server',
+    itemCount: count,
+    unit: 'volumes',
+    coverageLabel: `${count} ${count === 1 ? 'Volume' : 'Volumes'} · Komga`,
+    bestFormat: 'CBZ',
+    items: [
+      {
+        id: `komga-${top.id}`,
+        title: top.name,
+        format: 'CBZ',
+        sizeLabel: 'Server Stream',
+        sizeMb: 25,
+        release: rel,
+        discoverItem: {
+          ...item,
+          id: `komga-${top.id}`,
+          title: top.name,
+          sourceId: 'komga-server',
+          sourceName: 'Komga (Home Server)',
+          sourceTier: 'server',
+          format: 'CBZ',
+          releases: [rel],
+        },
+      },
+    ],
+    bestRelease: rel,
+    chaptersLoaded: true,
+    latencyMs: Math.max(1, Math.round(performance.now() - started)),
+  };
+}
+
+export interface ResolveSourcesOptions {
+  sources: SearchSource[];
+  isServerConnected: boolean;
+  signal?: AbortSignal;
+  onUpdate: (snapshot: SourceResolutionSnapshot) => void;
+}
+
+/**
+ * Stage 2: Lazy Progressive Per-Source Resolution.
+ * Fans out in parallel across all enabled direct adapters and (when connected)
+ * Home Server indexers, streaming each source result as soon as it resolves.
+ */
+export async function resolveSourcesForItem(
+  item: DiscoverItem,
+  options: ResolveSourcesOptions
+): Promise<SourceResolutionSnapshot> {
+  const { sources, isServerConnected, signal, onUpdate } = options;
+  const enabledDirect = sources.filter(
+    (s) => s.tier === 'direct' && sourceMatchesItem(s, item)
+  );
+
+  interface ResolverJob {
+    sourceId: string;
+    sourceName: string;
+    run: (jobSignal: AbortSignal) => Promise<ResolvedSourceEntry | null>;
+  }
+
+  const jobs: ResolverJob[] = enabledDirect.map((src) => ({
+    sourceId: src.id,
+    sourceName: src.name,
+    run: (jobSignal) => resolveDirectAdapterSource(src, item, jobSignal),
+  }));
+
+  if (isServerConnected) {
+    if (item.kind !== 'manga') {
+      jobs.push({
+        sourceId: 'readarr-server',
+        sourceName: 'Readarr (Home Server)',
+        run: () => resolveReadarrForTitle(item),
+      });
+    }
+    jobs.push({
+      sourceId: 'prowlarr-server',
+      sourceName: 'Prowlarr (Home Server)',
+      run: () => resolveProwlarrForTitle(item),
+    });
+    if (item.kind === 'manga' || item.kind === 'series') {
+      jobs.push({
+        sourceId: 'komga-server',
+        sourceName: 'Komga (Home Server)',
+        run: () => resolveKomgaForTitle(item),
+      });
+    }
+  }
+
+  const resolvedList: ResolvedSourceEntry[] = [];
+  const unavailableList: UnavailableSourceEntry[] = [];
+  const bookMatchesByTitle: Record<string, BookSourceMatch[]> = {};
+  let completedCount = 0;
+
+  const emit = (done: boolean) => {
+    const sorted = sortResolvedSources(resolvedList);
+    onUpdate({
+      itemId: item.id,
+      status: done ? 'done' : 'resolving',
+      totalSources: jobs.length,
+      completedSources: completedCount,
+      pendingSources: Math.max(0, jobs.length - completedCount),
+      sources: sorted,
+      unavailableSources: [...unavailableList],
+      bookMatchesByTitle: { ...bookMatchesByTitle },
+    });
+  };
+
+  if (jobs.length === 0) {
+    const emptySnapshot: SourceResolutionSnapshot = {
+      itemId: item.id,
+      status: 'done',
+      totalSources: 0,
+      completedSources: 0,
+      pendingSources: 0,
+      sources: [],
+      unavailableSources: [],
+      bookMatchesByTitle: {},
+    };
+    onUpdate(emptySnapshot);
+    return emptySnapshot;
+  }
+
+  emit(false);
+
+  await Promise.all(
+    jobs.map(async (job) => {
+      const perSourceController = new AbortController();
+      const onAbort = () => perSourceController.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      try {
+        const entry = await withTimeout(
+          job.run(perSourceController.signal),
+          STAGE2_SOURCE_TIMEOUT_MS,
+          signal
+        );
+        if (signal?.aborted) return;
+        if (entry) {
+          resolvedList.push(entry);
+          attachBookMatches(bookMatchesByTitle, item, entry);
+        }
+      } catch (err) {
+        if (signal?.aborted) return;
+        const isBlocked = err instanceof CloudflareBlockedError;
+        const reason = isBlocked
+          ? `Cloudflare blocked (${err.status})`
+          : err instanceof Error
+            ? err.message
+            : 'Unavailable';
+        unavailableList.push({
+          sourceId: job.sourceId,
+          sourceName: job.sourceName,
+          reason,
+          isBlocked,
+        });
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+        completedCount += 1;
+        if (!signal?.aborted) {
+          emit(completedCount >= jobs.length);
+        }
+      }
+    })
+  );
+
+  const finalSnapshot: SourceResolutionSnapshot = {
+    itemId: item.id,
+    status: 'done',
+    totalSources: jobs.length,
+    completedSources: completedCount,
+    pendingSources: 0,
+    sources: sortResolvedSources(resolvedList),
+    unavailableSources: [...unavailableList],
+    bookMatchesByTitle: { ...bookMatchesByTitle },
+  };
+  return finalSnapshot;
+}

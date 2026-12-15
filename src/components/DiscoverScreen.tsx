@@ -27,9 +27,9 @@ import {
 } from 'lucide-react';
 import {
   ConnectionMode,
+  DiscoverFilter,
   DiscoverItem,
   LibraryBook,
-  MediaKind,
   QueueItem,
   QueueOrigin,
   SearchSource,
@@ -42,6 +42,7 @@ import {
 import { fetchMangaDexChapterList } from '../services/api';
 import { formatNumberRanges } from '../services/searchGrouping';
 import { BookCover } from './BookCover';
+import { SeriesDetailModal } from './SeriesDetailModal';
 
 interface DiscoverScreenProps {
   connectionMode: ConnectionMode;
@@ -77,16 +78,21 @@ interface DiscoverScreenProps {
   onOpenConnectModal: () => void;
   onManageSources: () => void;
   onNavigateTab: (tab: 'queue' | 'library') => void;
-  onSearchCatalog?: (query: string, kindFilter?: 'all' | MediaKind, bypassCache?: boolean) => void;
+  onSearchCatalog?: (
+    query: string,
+    kindFilter?: DiscoverFilter,
+    bypassCache?: boolean,
+    browseBySourceId?: string
+  ) => void;
   onLoadMore?: () => void;
 }
 
-const FILTER_OPTIONS: { id: 'all' | MediaKind; label: string }[] = [
+const FILTER_OPTIONS: { id: DiscoverFilter; label: string }[] = [
   { id: 'all', label: 'All' },
   { id: 'book', label: 'Books' },
-  { id: 'audiobook', label: 'Audiobooks' },
-  { id: 'series', label: 'Series' },
   { id: 'manga', label: 'Manga' },
+  { id: 'light-novel', label: 'Light Novels' },
+  { id: 'audiobook', label: 'Audiobooks' },
 ];
 
 function getMediaTypeMeta(item: DiscoverItem) {
@@ -343,7 +349,9 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   onLoadMore,
 }) => {
   const [query, setQuery] = useState('');
-  const [kindFilter, setKindFilter] = useState<'all' | MediaKind>('all');
+  const [kindFilter, setKindFilter] = useState<DiscoverFilter>('all');
+  const [browseSourceId, setBrowseSourceId] = useState<string | undefined>(undefined);
+  const [selectedDetailItem, setSelectedDetailItem] = useState<DiscoverItem | null>(null);
   const [filterOpen, setFilterOpen] = useState(false);
   const [secondaryOpen, setSecondaryOpen] = useState(false);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
@@ -376,10 +384,10 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
       return;
     }
     const timer = window.setTimeout(() => {
-      onSearchCatalog(query, kindFilter);
+      onSearchCatalog(query, kindFilter, false, browseSourceId);
     }, 320);
     return () => window.clearTimeout(timer);
-  }, [query, kindFilter, onSearchCatalog]);
+  }, [query, kindFilter, browseSourceId, onSearchCatalog]);
 
   const sourcesById = useMemo(
     () => new Map(sources.map((s) => [s.id, s])),
@@ -416,23 +424,36 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
     return catalog
       .map((item) => {
         if (kindFilter !== 'all') {
-          if (kindFilter === 'series') {
-            const isSeriesLike =
-              item.kind === 'series' ||
-              Boolean(item.isSeriesGroup) ||
-              (item.bestItemCount ?? 1) > 1;
-            if (!isSeriesLike) return null;
+          if (kindFilter === 'light-novel') {
+            const isLnLike =
+              Boolean(item.isLightNovel) ||
+              item.catalogSource === 'web-novel' ||
+              item.sourceId === 'read-novel-full' ||
+              item.sourceId === 'tapas-novels' ||
+              item.sourceId === 'syosetu';
+            if (!isLnLike) return null;
           } else if (kindFilter === 'book') {
             const isBookLike =
-              item.kind === 'book' ||
-              (item.kind === 'series' && item.format !== 'CBZ' && item.format !== 'CBR' && item.format !== 'MP3' && item.format !== 'M4B');
+              !item.isLightNovel &&
+              (item.kind === 'book' ||
+                (item.kind === 'series' &&
+                  item.format !== 'CBZ' &&
+                  item.format !== 'CBR' &&
+                  item.format !== 'MP3' &&
+                  item.format !== 'M4B'));
             if (!isBookLike) return null;
           } else if (kindFilter === 'manga') {
             const isMangaLike =
-              item.kind === 'manga' || item.format === 'CBZ' || item.format === 'CBR';
+              !item.isLightNovel &&
+              (item.kind === 'manga' || item.format === 'CBZ' || item.format === 'CBR');
             if (!isMangaLike) return null;
-          } else if (item.kind !== kindFilter) {
-            return null;
+          } else if (kindFilter === 'audiobook') {
+            const isAudioLike =
+              item.kind === 'audiobook' ||
+              item.format === 'M4B' ||
+              item.format === 'MP3' ||
+              (item.isCatalogOnly && item.kind === 'series' && !item.isLightNovel);
+            if (!isAudioLike) return null;
           }
         }
         const evaluation = evaluateSmartPick(
@@ -769,7 +790,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            onSearchCatalog?.(query, kindFilter, false);
+            onSearchCatalog?.(query, kindFilter, false, browseSourceId);
           }}
           className="relative"
         >
@@ -896,6 +917,53 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                       : renderServerSourceGrid()}
                   </div>
                 )}
+              </div>
+
+              {/* Optional Secondary Filter: Browse by Single Source */}
+              <div className="pt-2 border-t border-slate-200/70 dark:border-[#22263F] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-mono-tech font-semibold text-slate-500 dark:text-slate-400">
+                    Browse by Source (Optional Direct Catalog)
+                  </span>
+                  {browseSourceId && (
+                    <button
+                      type="button"
+                      onClick={() => setBrowseSourceId(undefined)}
+                      className="text-[11px] font-mono-tech text-cyan-600 dark:text-[#00F2FE] hover:underline cursor-pointer"
+                    >
+                      Back to Smart Catalog
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setBrowseSourceId(undefined)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer ${
+                      !browseSourceId
+                        ? 'bg-cyan-500/15 border-cyan-500/60 text-cyan-700 dark:text-[#00F2FE]'
+                        : 'bg-white/50 dark:bg-[#101428]/70 border-slate-200 dark:border-[#22263F] text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Smart Catalog (Default)
+                  </button>
+                  {sources
+                    .filter((s) => s.enabled && (s.tier === 'direct' || isConnected))
+                    .map((src) => (
+                      <button
+                        key={src.id}
+                        type="button"
+                        onClick={() => setBrowseSourceId(src.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer ${
+                          browseSourceId === src.id
+                            ? 'bg-violet-500/18 border-violet-500/60 text-violet-700 dark:text-[#D8B4FE]'
+                            : 'bg-white/50 dark:bg-[#101428]/70 border-slate-200 dark:border-[#22263F] text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        {src.name}
+                      </button>
+                    ))}
+                </div>
               </div>
             </div>
           )}
@@ -1119,11 +1187,11 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                 <div
                   role="button"
                   tabIndex={0}
-                  onClick={() => toggleCardDrawer(item, visibleBreakdowns)}
+                  onClick={() => setSelectedDetailItem(item)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      toggleCardDrawer(item, visibleBreakdowns);
+                      setSelectedDetailItem(item);
                     }
                   }}
                   className="flex gap-3.5 text-left cursor-pointer group"
@@ -1169,25 +1237,37 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                           {totalCountBadge}
                         </span>
                       )}
-                      <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono-tech font-semibold border ${
-                          matchedSourceCount > 1
-                            ? 'bg-emerald-500/12 dark:bg-[#00E676]/12 text-emerald-700 dark:text-[#00E676] border-emerald-500/35 dark:border-[#00E676]/35'
-                            : 'bg-slate-200/70 dark:bg-[#161B36] text-slate-600 dark:text-slate-300 border-slate-300/70 dark:border-[#2D3359]'
-                        }`}
-                      >
-                        {matchedSourceCount > 1
-                          ? `Available on ${matchedSourceCount} Sources`
-                          : '1 Source'}
-                      </span>
+                      {item.isCatalogOnly ? (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono-tech font-semibold border bg-cyan-500/10 dark:bg-[#00F2FE]/10 text-cyan-700 dark:text-[#00F2FE] border-cyan-500/35">
+                          {item.sourceName}
+                        </span>
+                      ) : (
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono-tech font-semibold border ${
+                            matchedSourceCount > 1
+                              ? 'bg-emerald-500/12 dark:bg-[#00E676]/12 text-emerald-700 dark:text-[#00E676] border-emerald-500/35 dark:border-[#00E676]/35'
+                              : 'bg-slate-200/70 dark:bg-[#161B36] text-slate-600 dark:text-slate-300 border-slate-300/70 dark:border-[#2D3359]'
+                          }`}
+                        >
+                          {matchedSourceCount > 1
+                            ? `Available on ${matchedSourceCount} Sources`
+                            : '1 Source'}
+                        </span>
+                      )}
                       <span className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-400">
-                        {bestRelease.format}
-                        {bestRelease.durationLabel
-                          ? ` · ${bestRelease.durationLabel}`
-                          : bestRelease.sizeLabel && !totalCountBadge
-                            ? ` · ${bestRelease.sizeLabel}`
-                            : ''}
-                        {item.year > 0 ? ` · ${item.year}` : ''}
+                        {item.isCatalogOnly
+                          ? item.status || (item.year > 0 ? String(item.year) : '')
+                          : (
+                            <>
+                              {bestRelease.format}
+                              {bestRelease.durationLabel
+                                ? ` · ${bestRelease.durationLabel}`
+                                : bestRelease.sizeLabel && !totalCountBadge
+                                  ? ` · ${bestRelease.sizeLabel}`
+                                  : ''}
+                              {item.year > 0 ? ` · ${item.year}` : ''}
+                            </>
+                          )}
                       </span>
                     </div>
 
@@ -1197,6 +1277,27 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                   </div>
                 </div>
 
+                {item.isCatalogOnly ? (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDetailItem(item)}
+                    className={`w-full min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-[13px] font-bold flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition-transform ${
+                      isSeries
+                        ? 'grad-violet text-white shadow-[0_6px_20px_rgba(127,0,255,0.28)]'
+                        : 'grad-cyan text-slate-950 shadow-[0_6px_20px_rgba(0,242,254,0.22)]'
+                    }`}
+                  >
+                    <Zap className="w-4 h-4" />
+                    <span>
+                      {isSeries
+                        ? `Find Sources (${item.seriesBooks?.length ?? item.bestItemCount ?? ''} Books)`
+                        : item.kind === 'manga'
+                          ? 'View Platforms & Chapters'
+                          : 'Find Sources & Formats'}
+                    </span>
+                  </button>
+                ) : (
+                  <>
                 {/* Smart Pick Attribution Strip */}
                 <div
                   className={`px-3 py-2 rounded-xl border flex items-center gap-2 text-[11px] font-mono-tech ${
@@ -1614,6 +1715,8 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                     </div>
                   )}
                 </div>
+                  </>
+                )}
               </article>
             );
           })}
@@ -1644,6 +1747,22 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         )}
         </div>
       )}
+
+      <SeriesDetailModal
+        item={selectedDetailItem}
+        connectionMode={connectionMode}
+        sources={sources}
+        smartRouting={smartRouting}
+        queue={queue}
+        library={library}
+        onClose={() => setSelectedDetailItem(null)}
+        onDownloadItem={onDownloadItem}
+        onDownloadSeries={onDownloadSeries}
+        onStreamItem={onStreamItem}
+        onAddToLibrary={onAddToLibrary}
+        onAddSeriesToLibrary={onAddSeriesToLibrary}
+        onOpenConnectModal={onOpenConnectModal}
+      />
     </div>
   );
 };

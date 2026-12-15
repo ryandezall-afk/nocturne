@@ -24,6 +24,7 @@ import {
   streamHtmlChapter,
 } from '../services/api';
 import { getBuiltinAdapter } from '../services/sources/registry';
+import { sanitizeReaderHtml } from '../lib/sanitizeHtml';
 
 interface EpubReaderProps {
   book: LibraryBook;
@@ -693,7 +694,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                       ? undefined
                       : { fontSize: `${fontSize}px`, lineHeight }
                   }
-                  dangerouslySetInnerHTML={{ __html: activePage.html }}
+                  dangerouslySetInnerHTML={{ __html: sanitizeReaderHtml(activePage.html) }}
                 />
               ) : (
                 <>
@@ -758,7 +759,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                           ? undefined
                           : { fontSize: `${fontSize}px`, lineHeight }
                       }
-                      dangerouslySetInnerHTML={{ __html: ch.html }}
+                      dangerouslySetInnerHTML={{ __html: sanitizeReaderHtml(ch.html) }}
                     />
                   ) : (
                     ch.paragraphs.map((text, pIdx) => renderParagraph(chIdx, pIdx, text))

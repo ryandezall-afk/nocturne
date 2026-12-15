@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import type { BookChapter } from '../types/nocturne';
+import { sanitizeReaderHtml } from '../lib/sanitizeHtml';
 
 export interface ParsedEpubResult {
   title: string;
@@ -188,7 +189,7 @@ function sanitizeAndResolveXhtml(
     const totalTextLen = paragraphs.join(' ').length;
     const isImageHeavy = imageCount > 0 && totalTextLen < 120;
 
-    return { heading, paragraphs, html, isImageHeavy };
+    return { heading, paragraphs, html: sanitizeReaderHtml(html), isImageHeavy };
   })();
 }
 

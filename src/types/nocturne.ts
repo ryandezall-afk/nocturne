@@ -4,6 +4,8 @@ export type ConnectionMode = 'standalone' | 'connected';
 
 export type MediaKind = 'book' | 'audiobook' | 'series' | 'manga';
 
+export type DiscoverFilter = 'all' | 'book' | 'manga' | 'light-novel' | 'audiobook';
+
 export type FileFormat = 'EPUB' | 'PDF' | 'M4B' | 'MP3' | 'CBZ' | 'CBR';
 
 export type SourceTier = 'direct' | 'server';
@@ -148,6 +150,17 @@ export interface SourceReleaseOption {
   archiveIdentifier?: string;
 }
 
+export interface CatalogSeriesBook {
+  id: string;
+  title: string;
+  author: string;
+  seriesPosition?: number;
+  year?: number;
+  isbn?: string;
+  coverImageUrl?: string;
+  synopsis?: string;
+}
+
 export interface DiscoverItem {
   id: string;
   title: string;
@@ -179,6 +192,70 @@ export interface DiscoverItem {
   bestItemCount?: number;
   countUnit?: CoverageUnit;
   sourceBreakdowns?: SourceCoverageBreakdown[];
+  // Stage 1 Canonical Metadata fields
+  isCatalogOnly?: boolean;
+  isLightNovel?: boolean;
+  catalogSource?: 'open-library' | 'google-books' | 'anilist' | 'mangadex' | 'web-novel';
+  aliases?: string[];
+  isbn?: string;
+  status?: string;
+  totalChapters?: number;
+  totalVolumes?: number;
+  popularityScore?: number;
+  seriesBooks?: CatalogSeriesBook[];
+}
+
+export interface ResolvedSourceEntry {
+  sourceId: string;
+  sourceName: string;
+  sourceTier: SourceTier;
+  protocolBadge: 'Direct' | 'OPDS' | 'VPN Torrent' | 'Home Server' | 'API';
+  itemCount: number;
+  unit: CoverageUnit;
+  rangeSummary?: string;
+  coverageLabel: string;
+  latestChapterLabel?: string;
+  bestFormat: FileFormat;
+  items: SourceCoverageItem[];
+  bestRelease: SourceReleaseOption;
+  mangadexMangaId?: string;
+  chaptersLoaded: boolean;
+  latencyMs: number;
+}
+
+export interface UnavailableSourceEntry {
+  sourceId: string;
+  sourceName: string;
+  reason: string;
+  isBlocked?: boolean;
+}
+
+export interface BookSourceMatch {
+  bookKey: string;
+  bookTitle: string;
+  sourceId: string;
+  sourceName: string;
+  sourceTier: SourceTier;
+  protocolBadge: 'Direct' | 'OPDS' | 'VPN Torrent' | 'Home Server' | 'API';
+  format: FileFormat;
+  sizeLabel: string;
+  sizeMb: number;
+  durationLabel?: string;
+  seeds?: number;
+  vpnProtected?: boolean;
+  release: SourceReleaseOption;
+  discoverItem: DiscoverItem;
+}
+
+export interface SourceResolutionSnapshot {
+  itemId: string;
+  status: 'idle' | 'resolving' | 'done';
+  totalSources: number;
+  completedSources: number;
+  pendingSources: number;
+  sources: ResolvedSourceEntry[];
+  unavailableSources: UnavailableSourceEntry[];
+  bookMatchesByTitle: Record<string, BookSourceMatch[]>;
 }
 
 export interface BookChapter {

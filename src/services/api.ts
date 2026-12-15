@@ -4,6 +4,7 @@ import {
   ClaimStatusResult,
   ConnectionMode,
   CoverTheme,
+  DiscoverFilter,
   DiscoverItem,
   FileFormat,
   LibraryBook,
@@ -45,6 +46,10 @@ import { getBuiltinAdapter, getImageRefererForUrl } from './sources/registry';
 import { htmlToParagraphs } from './sources/html';
 import type { SourceChapter, SourceSearchResult } from './sources/types';
 import { groupAndMergeSearchResults } from './searchGrouping';
+import {
+  clearCatalogSearchCache,
+  searchMetadataCatalog,
+} from './catalogSearch';
 import {
   claimQrSignInSession,
   createQrSignInSession,
@@ -138,7 +143,7 @@ interface CompanionProxyResponse<T = unknown> {
   data: T;
 }
 
-async function companionProxy<T = unknown>(
+export async function companionProxy<T = unknown>(
   serviceId: string,
   payload: {
     method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -608,7 +613,8 @@ export interface SearchCatalogOptions {
   isServerConnected?: boolean;
   enabledSources?: SearchSource[];
   page?: number;
-  kindFilter?: 'all' | MediaKind;
+  kindFilter?: DiscoverFilter | MediaKind;
+  browseBySourceId?: string;
   signal?: AbortSignal;
   bypassCache?: boolean;
   onProgress?: (partial: SearchCatalogResult) => void;
@@ -634,7 +640,7 @@ const searchQueryCache = new Map<string, { result: SearchCatalogResult; expiresA
 
 export function sourceMatchesKindFilter(
   source: Pick<SearchSource, 'mediaTypes'>,
-  kindFilter?: 'all' | MediaKind
+  kindFilter?: DiscoverFilter | MediaKind
 ): boolean {
   if (!kindFilter || kindFilter === 'all') return true;
   const types = source.mediaTypes ?? [];
@@ -642,6 +648,8 @@ export function sourceMatchesKindFilter(
   switch (kindFilter) {
     case 'book':
       return types.includes('books') || types.includes('light-novels');
+    case 'light-novel':
+      return types.includes('light-novels') || types.includes('books');
     case 'audiobook':
       return types.includes('audiobooks');
     case 'manga':
@@ -1005,12 +1013,14 @@ export const discoverService: DiscoverService = {
 
   clearSearchCache() {
     searchQueryCache.clear();
+    clearCatalogSearchCache();
   },
 
   async searchCatalog(query = '', options) {
     const isServerConnected = options?.isServerConnected ?? false;
     const page = Math.max(1, options?.page ?? 1);
-    const kindFilter = options?.kindFilter ?? 'all';
+    const rawFilter = options?.kindFilter ?? 'all';
+    const browseBySourceId = options?.browseBySourceId;
     const externalSignal = options?.signal;
     const onProgress = options?.onProgress;
 
@@ -1019,14 +1029,42 @@ export const discoverService: DiscoverService = {
         ? options.enabledSources
         : loadPersistedLocalSources();
 
-    // Smart Category Pruning: only query enabled sources that support the active filter chip
+    // Stage 1: Fast Canonical Metadata Catalog Search (default when not browsing a single source)
+    if (!browseBySourceId) {
+      const stage1Filter: DiscoverFilter =
+        rawFilter === 'series' ? 'all' : (rawFilter as DiscoverFilter);
+      const stage1 = await searchMetadataCatalog(query, {
+        filter: stage1Filter,
+        enabledSources: allSources,
+        bypassCache: options?.bypassCache,
+        signal: externalSignal,
+      });
+      const result: SearchCatalogResult = {
+        items: stage1.items,
+        sourceStatuses: stage1.statuses,
+        hasMore: false,
+        page: 1,
+        pendingSources: 0,
+        fromCache: stage1.fromCache,
+      };
+      onProgress?.(result);
+      return result;
+    }
+
+    // Optional "Browse by Source" direct single-source mode
+    const kindFilter = rawFilter;
     const enabledDirect = allSources
-      .filter((s) => s.enabled && s.tier === 'direct' && sourceMatchesKindFilter(s, kindFilter))
+      .filter(
+        (s) =>
+          s.id === browseBySourceId &&
+          s.tier === 'direct'
+      )
       .sort((a, b) => a.priority - b.priority);
 
     const includeReadarr =
-      Boolean(query.trim()) && isServerConnected && page === 1 && kindFilter !== 'manga';
-    const includeProwlarr = Boolean(query.trim()) && isServerConnected && page === 1;
+      browseBySourceId === 'readarr-server' && Boolean(query.trim()) && isServerConnected && page === 1;
+    const includeProwlarr =
+      browseBySourceId === 'prowlarr-server' && Boolean(query.trim()) && isServerConnected && page === 1;
 
     const activeSourceIds = [
       ...enabledDirect.map((s) => s.id),

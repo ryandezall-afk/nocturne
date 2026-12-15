@@ -6,10 +6,10 @@ import {
   BookmarkItem,
   ClaimStatusResult,
   ConnectionMode,
+  DiscoverFilter,
   DiscoverItem,
   HighlightItem,
   LibraryBook,
-  MediaKind,
   PowerOfSimpleSession,
   QueueItem,
   QueueOrigin,
@@ -180,7 +180,8 @@ export default function App() {
   const searchRequestIdRef = useRef(0);
   const searchAbortRef = useRef<AbortController | null>(null);
   const activeSearchQueryRef = useRef('');
-  const activeKindFilterRef = useRef<'all' | MediaKind>('all');
+  const activeKindFilterRef = useRef<DiscoverFilter>('all');
+  const activeBrowseSourceRef = useRef<string | undefined>(undefined);
   const [sources, setSources] = useState<SearchSource[]>(initialPersistedSources);
   const [presets, setPresets] = useState<SourcePreset[]>([]);
   const [catalog, setCatalog] = useState<DiscoverItem[]>([]);
@@ -830,14 +831,20 @@ export default function App() {
         page?: number;
         append?: boolean;
         sourcesOverride?: SearchSource[];
-        kindFilter?: 'all' | MediaKind;
+        kindFilter?: DiscoverFilter;
+        browseBySourceId?: string;
         bypassCache?: boolean;
       }
     ) => {
       const page = opts?.page ?? 1;
       const append = opts?.append ?? false;
       const kindFilter = opts?.kindFilter ?? activeKindFilterRef.current;
+      const browseBySourceId =
+        opts && 'browseBySourceId' in opts
+          ? opts.browseBySourceId
+          : activeBrowseSourceRef.current;
       activeKindFilterRef.current = kindFilter;
+      activeBrowseSourceRef.current = browseBySourceId;
 
       // Abort any previous in-flight search immediately
       searchAbortRef.current?.abort();
@@ -859,6 +866,7 @@ export default function App() {
           enabledSources: opts?.sourcesOverride ?? sourcesRef.current,
           page,
           kindFilter,
+          browseBySourceId,
           signal: controller.signal,
           bypassCache: opts?.bypassCache,
           onProgress: (partial) => {
@@ -935,11 +943,17 @@ export default function App() {
   );
 
   const handleSearchCatalog = useCallback(
-    (query: string, kindFilter?: 'all' | MediaKind, bypassCache = false) => {
+    (
+      query: string,
+      kindFilter?: DiscoverFilter,
+      bypassCache = false,
+      browseBySourceId?: string
+    ) => {
       void executeCatalogSearch(query, {
         page: 1,
         append: false,
         kindFilter,
+        browseBySourceId,
         bypassCache,
       });
     },

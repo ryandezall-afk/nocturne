@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest a new reader feature, source adapter, or improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: What would you like Nocturne to support?
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use Case
+      description: How would this improve your reading, manga, or audiobook workflow?

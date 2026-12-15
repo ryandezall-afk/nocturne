@@ -1,9 +1,10 @@
 [package]
 name = "nocturne"
-version = "1.0.8"
+version = "1.0.9"
 description = "Self-hosted book, manga, and audiobook companion app"
 authors = ["Nocturne"]
-license = "MIT"
+license = "AGPL-3.0"
+repository = "https://github.com/ryandezall-afk/nocturne"
 edition = "2021"
 
 [lib]

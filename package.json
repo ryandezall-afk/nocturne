@@ -1,7 +1,18 @@
 {
   "name": "nocturne",
   "private": true,
-  "version": "1.0.8",
+  "version": "1.0.9",
+  "description": "Cross-platform book, light novel, manga, and audiobook companion app for standalone reading, cloud sync, and Power of Simple Home Servers",
+  "license": "AGPL-3.0",
+  "author": "Nocturne",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ryandezall-afk/nocturne.git"
+  },
+  "homepage": "https://github.com/ryandezall-afk/nocturne#readme",
+  "bugs": {
+    "url": "https://github.com/ryandezall-afk/nocturne/issues"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite --port=1420 --host=0.0.0.0",
@@ -9,7 +20,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/services/searchGrouping.test.ts src/services/librarySync.test.ts src/lib/updates.test.ts",
+    "test": "tsx --test src/services/searchGrouping.test.ts src/services/librarySync.test.ts src/lib/updates.test.ts src/lib/sanitizeHtml.test.ts src/services/catalogSearch.test.ts src/services/sourceResolver.test.ts",
     "tauri": "tauri",
     "tauri:linux": "tauri build --bundles deb,appimage"
   },

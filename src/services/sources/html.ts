@@ -1,3 +1,5 @@
+import { sanitizeReaderHtml } from '../../lib/sanitizeHtml';
+
 /**
  * Cross-runtime HTML & XML parsing utilities (works identically in Browser,
  * Tauri WebView, and Node.js without requiring DOMParser or jsdom).
@@ -104,18 +106,10 @@ export function extractSelfClosingOrOpenTags(xmlOrHtml: string, tagName: string)
  * preserving paragraphs, headings, emphasis, and line breaks.
  */
 export function sanitizeChapterHtml(rawHtml: string): string {
-  return rawHtml
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<form[\s\S]*?<\/form>/gi, '')
+  const withoutChrome = rawHtml
     .replace(/<nav[\s\S]*?<\/nav>/gi, '')
-    .replace(/<aside[\s\S]*?<\/aside>/gi, '')
-    .replace(/<button[\s\S]*?<\/button>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .trim();
+    .replace(/<aside[\s\S]*?<\/aside>/gi, '');
+  return sanitizeReaderHtml(withoutChrome);
 }
 
 /**

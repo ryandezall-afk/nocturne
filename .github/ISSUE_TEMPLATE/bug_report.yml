@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in the Nocturne app or reader
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Android (.apk)
+        - Windows (.exe / .msi)
+        - macOS (.dmg)
+        - Linux (.AppImage / .deb)
+        - Web UI
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Usage Mode
+      options:
+        - Standalone (Zero Login)
+        - Power of Simple Account (Cloud Sync)
+        - Power of Simple Home Server Connected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App Version
+      placeholder: "e.g. v1.0.8"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Details or Console Output (optional)
+      description: Share any error messages or console logs (redact personal server URLs or tokens).
+      render: shell

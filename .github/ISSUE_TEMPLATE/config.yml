@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Setup Help & Questions
+    url: https://github.com/ryandezall-afk/nocturne/discussions
+    about: Ask reader, source setup, sync, or Home Server connection questions in Discussions.
