@@ -38,6 +38,9 @@ interface NavigationShellProps {
   onAudioSetSleepTimer: (minutes: number | null) => void;
   onAudioSelectChapter: (bookId: string, chapterNum: number) => void;
   onTogglePinOffline: (bookId: string) => void;
+  onDownloadForOffline?: (book: LibraryBook) => void;
+  onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
+  hasAppUpdate?: boolean;
   children: React.ReactNode;
 }
 
@@ -103,6 +106,9 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
   onAudioSetSleepTimer,
   onAudioSelectChapter,
   onTogglePinOffline,
+  onDownloadForOffline,
+  onRemoveDownloadKeepInLibrary,
+  hasAppUpdate = false,
   children,
 }) => {
   const isConnected = connectionMode === 'connected' && !!session;
@@ -170,15 +176,15 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
           }`}
         />
         <span className="font-semibold">
-          {isConnected ? 'Live' : isCloudSynced ? 'Cloud' : 'Standalone'}
+          {isConnected ? 'Live' : isCloudSynced ? 'Cloud Sync' : 'Standalone'}
         </span>
         <span className="opacity-50">·</span>
         <span className="truncate max-w-[110px]">
           {isConnected
             ? session.serverName
             : isCloudSynced
-            ? accountEmail || 'Synced'
-            : 'On-Device'}
+            ? accountEmail || 'Free Sync'
+            : 'Sign In Free'}
         </span>
       </span>
       <ChevronDown className="w-3.5 h-3.5 opacity-75 shrink-0" />
@@ -271,6 +277,12 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
                     <span className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#00F2FE] text-slate-950 text-[9px] font-mono-tech font-bold flex items-center justify-center">
                       {activeQueueCount}
                     </span>
+                  )}
+                  {item.id === 'settings' && hasAppUpdate && (
+                    <span
+                      title="App update available"
+                      className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-[#00F2FE] shadow-[0_0_8px_#00F2FE]"
+                    />
                   )}
                 </div>
                 <span
@@ -371,6 +383,8 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
           onSetSleepTimer={onAudioSetSleepTimer}
           onSelectChapter={onAudioSelectChapter}
           onTogglePinOffline={onTogglePinOffline}
+          onDownloadForOffline={onDownloadForOffline}
+          onRemoveDownloadKeepInLibrary={onRemoveDownloadKeepInLibrary}
         />
       )}
 
@@ -407,6 +421,12 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
                     <span className="absolute -top-1.5 -right-2 min-w-[15px] h-[15px] px-0.5 rounded-full bg-[#00F2FE] text-slate-950 text-[9px] font-mono-tech font-bold flex items-center justify-center">
                       {activeQueueCount}
                     </span>
+                  )}
+                  {item.id === 'settings' && hasAppUpdate && (
+                    <span
+                      title="App update available"
+                      className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-[#00F2FE] shadow-[0_0_8px_#00F2FE]"
+                    />
                   )}
                 </div>
                 <span

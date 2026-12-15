@@ -36,6 +36,7 @@ interface StorageScreenProps {
   onClearCategory?: (category: 'epub' | 'manga' | 'audiobooks' | 'cache') => void;
   onExportBackup: () => void;
   onSyncNow: () => void;
+  onScanDeviceFolder?: () => Promise<void>;
   onOpenBook: (book: LibraryBook) => void;
   onOpenConnectModal: () => void;
   embedded?: boolean;
@@ -54,6 +55,7 @@ export const StorageScreen: React.FC<StorageScreenProps> = ({
   onClearCategory,
   onExportBackup,
   onSyncNow,
+  onScanDeviceFolder,
   onOpenBook,
   onOpenConnectModal,
   embedded = false,
@@ -66,6 +68,7 @@ export const StorageScreen: React.FC<StorageScreenProps> = ({
     m4b: false,
   });
   const [syncing, setSyncing] = useState(false);
+  const [scanningFolder, setScanningFolder] = useState(false);
 
   const cachedGroups = useMemo(() => {
     const epub = books.filter((b) => b.cachedLocally && b.kind === 'book');
@@ -194,14 +197,34 @@ export const StorageScreen: React.FC<StorageScreenProps> = ({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={onExportBackup}
-                  className="min-h-[36px] px-3 py-1.5 rounded-xl border border-cyan-500/55 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-xs font-semibold flex items-center gap-1.5 hover:bg-cyan-500/20 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Backup / Export</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onScanDeviceFolder && (
+                    <button
+                      type="button"
+                      disabled={scanningFolder}
+                      onClick={async () => {
+                        setScanningFolder(true);
+                        try {
+                          await onScanDeviceFolder();
+                        } finally {
+                          setScanningFolder(false);
+                        }
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl border border-emerald-500/55 bg-emerald-500/10 text-emerald-700 dark:text-[#00E676] text-xs font-semibold flex items-center gap-1.5 hover:bg-emerald-500/20 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      <Folder className={`w-3.5 h-3.5 ${scanningFolder ? 'animate-pulse' : ''}`} />
+                      <span>{scanningFolder ? 'Scanning...' : 'Scan Device Folder'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onExportBackup}
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl border border-cyan-500/55 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-xs font-semibold flex items-center gap-1.5 hover:bg-cyan-500/20 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Backup / Export</span>
+                  </button>
+                </div>
               </div>
 
               {/* Segmented EPUB / Manga / Audiobook Breakdown Bar */}
@@ -271,12 +294,12 @@ export const StorageScreen: React.FC<StorageScreenProps> = ({
                   </div>
                   <div className="space-y-1">
                     <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                      Unlock Server Storage
+                      Free Cloud Library Sync &amp; Optional Server Storage
                     </h2>
                     <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                      Offload multi-gigabyte manga volumes and M4B audiobooks to your multi-TB Home
-                      Server while keeping reading progress, highlights, and bookmarks synced across
-                      every phone and tablet.
+                      Sign in for free (no server required) to back up your Library, reading spot,
+                      and bookmarks across reinstalls — or link a Home Server to stream &amp;
+                      offload multi-GB manga and M4B audiobooks.
                     </p>
                   </div>
                 </div>
@@ -287,7 +310,7 @@ export const StorageScreen: React.FC<StorageScreenProps> = ({
                   className="w-full min-h-[46px] px-4 py-2.5 rounded-xl grad-violet text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shadow-[0_6px_20px_rgba(127,0,255,0.34)] cursor-pointer active:scale-[0.985] transition-transform"
                 >
                   <Zap className="w-4 h-4" />
-                  <span>Connect Power of Simple</span>
+                  <span>Sign in to Power of Simple</span>
                 </button>
               </section>
             ) : (

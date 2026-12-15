@@ -1,15 +1,14 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Cloud,
+  CloudDownload,
   FileUp,
   Headphones,
   Pause,
-  Pin,
   PinOff,
   Play,
   Plus,
   Search,
-  Smartphone,
   Volume2,
   X,
   Zap,
@@ -32,6 +31,8 @@ interface AudioScreenProps {
     format?: FileFormat
   ) => Promise<void>;
   onTogglePinOffline: (bookId: string) => void;
+  onDownloadForOffline?: (book: LibraryBook) => void;
+  onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
   onOpenConnectModal: () => void;
 }
 
@@ -59,6 +60,8 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
   onTogglePlay,
   onImportAudiobook,
   onTogglePinOffline,
+  onDownloadForOffline,
+  onRemoveDownloadKeepInLibrary,
   onOpenConnectModal,
 }) => {
   const isConnected = connectionMode === 'connected';
@@ -73,14 +76,19 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
   const [pickedFileName, setPickedFileName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Strict Audiobook Library: M4B, MP3, Audiobookshelf items only
+  // Strict Audiobook Library: M4B, MP3, Audiobookshelf, and Online stream audiobooks
   const visibleAudiobooks = useMemo(() => {
     const audioOnly = audiobooks.filter(
       (b) => b.kind === 'audiobook' || b.format === 'M4B' || b.format === 'MP3'
     );
     if (isConnected) return audioOnly;
     return audioOnly.filter(
-      (b) => b.cachedLocally || b.location === 'local' || b.location === 'both'
+      (b) =>
+        b.cachedLocally ||
+        b.location === 'local' ||
+        b.location === 'both' ||
+        b.location === 'stream' ||
+        b.storageMode === 'stream'
     );
   }, [audiobooks, isConnected]);
 
@@ -157,7 +165,7 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
         </button>
       </div>
 
-      {/* Standalone Mode Audiobookshelf Promo Glass Banner */}
+      {/* Standalone Mode Power of Simple Banner */}
       {!isConnected && (
         <section className="glass-panel rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-violet-500/40">
           <div className="flex items-start sm:items-center gap-3">
@@ -165,8 +173,8 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
               <Zap className="w-4 h-4" />
             </div>
             <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-              Connect <span className="font-bold">Power of Simple</span> to stream your full
-              Audiobookshelf library without using phone storage.
+              Sign in to <span className="font-bold">Power of Simple</span> (no server required) to
+              sync your audiobook shelf &amp; listening spot — or link a Home Server for Audiobookshelf streaming.
             </p>
           </div>
           <button
@@ -174,7 +182,7 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
             onClick={onOpenConnectModal}
             className="min-h-[38px] px-4 py-1.5 rounded-xl grad-violet text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Connect Server
+            Sign In
           </button>
         </section>
       )}
@@ -374,49 +382,25 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                             </p>
                           </button>
 
-                          {isConnected ? (
-                            <button
-                              type="button"
-                              onClick={() => onTogglePinOffline(book.id)}
-                              className={`text-[10px] font-mono-tech font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer ${
-                                book.cachedLocally
-                                  ? 'text-emerald-600 dark:text-[#00E676]'
-                                  : 'text-violet-600 dark:text-[#C084FC]'
-                              }`}
-                            >
-                              {book.cachedLocally ? (
-                                <>
-                                  <PinOff className="w-3 h-3" />
-                                  <span>Cached</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Pin className="w-3 h-3" />
-                                  <span>Pin</span>
-                                </>
-                              )}
-                            </button>
-                          ) : (
-                            <span
-                              className={`text-[10px] font-mono-tech font-semibold inline-flex items-center gap-1 shrink-0 ${
-                                book.cachedLocally
-                                  ? 'text-emerald-600 dark:text-[#00E676]'
-                                  : 'text-violet-600 dark:text-[#C084FC]'
-                              }`}
-                            >
-                              {book.cachedLocally ? (
-                                <>
-                                  <Smartphone className="w-3 h-3" />
-                                  <span>On Device</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Cloud className="w-3 h-3" />
-                                  <span>Stream</span>
-                                </>
-                              )}
-                            </span>
-                          )}
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-mono-tech font-semibold inline-flex items-center gap-1 shrink-0 border ${
+                              book.cachedLocally && book.storageMode !== 'stream'
+                                ? 'bg-cyan-500/10 border-cyan-500/35 text-cyan-700 dark:text-[#00F2FE]'
+                                : 'bg-violet-500/10 border-violet-500/35 text-violet-700 dark:text-[#D8B4FE]'
+                            }`}
+                          >
+                            {book.cachedLocally && book.storageMode !== 'stream' ? (
+                              <>
+                                <span aria-hidden="true">📱</span>
+                                <span>Offline</span>
+                              </>
+                            ) : (
+                              <>
+                                <span aria-hidden="true">☁️</span>
+                                <span>Online</span>
+                              </>
+                            )}
+                          </span>
                         </div>
 
                         <p className="text-[11px] font-mono-tech text-cyan-600 dark:text-[#00F2FE] mt-1">
@@ -486,6 +470,39 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                         <span>
                           {book.format} · {book.bitrate ?? '128kbps'}
                         </span>
+                      </div>
+                      <div className="pt-1.5 flex items-center justify-end">
+                        {book.cachedLocally && book.storageMode !== 'stream' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onRemoveDownloadKeepInLibrary) {
+                                onRemoveDownloadKeepInLibrary(book.id);
+                              } else {
+                                onTogglePinOffline(book.id);
+                              }
+                            }}
+                            className="min-h-[30px] px-2.5 py-1 rounded-lg border border-amber-500/45 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-amber-500/20 transition-colors"
+                          >
+                            <PinOff className="w-3 h-3" />
+                            <span>Remove Download (Keep in Library)</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onDownloadForOffline) {
+                                onDownloadForOffline(book);
+                              } else {
+                                onTogglePinOffline(book.id);
+                              }
+                            }}
+                            className="min-h-[30px] px-2.5 py-1 rounded-lg border border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-cyan-500/20 transition-colors"
+                          >
+                            <CloudDownload className="w-3 h-3" />
+                            <span>Download for Offline</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </article>

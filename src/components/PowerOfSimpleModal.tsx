@@ -216,15 +216,15 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
               {isConnected
                 ? 'Power of Simple · Connected'
                 : isCloudSynced
-                ? 'Ecosystem Cloud Synced'
-                : 'Sign in with Power of Simple'}
+                ? 'Power of Simple · Cloud Synced'
+                : 'Sign in to Power of Simple'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
               {isConnected
-                ? 'Switch modes, share QR sign-in, or inspect your Home Server'
+                ? 'Cloud sync & Home Server active — manage QR sign-in or server link'
                 : isCloudSynced
-                ? 'Theme, progress & bookmarks synced. Link a Home Server to unlock streaming.'
-                : 'One ecosystem account syncs progress and auto-discovers your Home Server'}
+                ? 'Your library, progress, bookmarks & settings are synced for free. Link a Home Server anytime.'
+                : 'No server required — sync your library for free, or link a Home Server anytime.'}
             </p>
           </div>
         </div>
@@ -346,12 +346,12 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
             <div className="rounded-2xl bg-violet-500/10 border border-violet-500/45 p-4 space-y-1.5">
               <div className="flex items-center gap-2 text-xs font-bold text-violet-700 dark:text-[#D8B4FE]">
                 <Cloud className="w-4 h-4" />
-                <span>Signed in as {accountEmail || 'Ecosystem User'}</span>
+                <span>Signed in as {accountEmail || 'Power of Simple Member'}</span>
               </div>
-              <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                Theme, text size, reading progress, and bookmarks sync automatically. Link your
-                Power of Simple Home Server URL below to unlock Readarr, Audiobookshelf &amp; server
-                storage.
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                Free Cloud Sync is active: your Library, reading/listening progress, bookmarks,
+                custom sources, and theme/text preferences stay backed up across devices, updates,
+                and reinstalls. Linking a Home Server below is completely optional.
               </p>
             </div>
 
@@ -574,9 +574,36 @@ export const PowerOfSimpleModal: React.FC<PowerOfSimpleModalProps> = ({
               </form>
             )}
 
+            {/* Two-Tier Benefits Breakdown */}
+            <div className="space-y-2.5 pt-1">
+              <div className="rounded-2xl bg-cyan-500/8 dark:bg-[#0D162C] border border-cyan-500/35 p-3.5 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-700 dark:text-[#00F2FE]">
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                  <span>Free Power of Simple Account (No Server Needed)</span>
+                </div>
+                <ul className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                  <li>• Automatic cloud backup &amp; sync of your Library, reading/listening progress, bookmarks, custom sources, and theme/text preferences.</li>
+                  <li>• Keep your library and reading spot safe across phones, tablets, app updates, and reinstalls.</li>
+                  <li>• One unified login across all Power of Simple ecosystem apps (with Quick Phone Sign-In QR).</li>
+                </ul>
+              </div>
+
+              <div className="rounded-2xl bg-violet-500/8 dark:bg-[#17122E] border border-violet-500/35 p-3.5 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-violet-700 dark:text-[#D8B4FE]">
+                  <Server className="w-3.5 h-3.5 shrink-0" />
+                  <span>Add a Home Server (Optional Superpowers)</span>
+                </div>
+                <ul className="space-y-1 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                  <li>• Stream massive M4B audiobooks &amp; manga from your Home Server (Audiobookshelf, Kavita / Komga) without filling phone storage.</li>
+                  <li>• Unlock VPN-protected torrent &amp; private tracker downloads (Readarr, Prowlarr, qBittorrent behind ProtonVPN) 24/7.</li>
+                  <li>• Offload finished downloads to your server&apos;s <span className="font-mono-tech">/mnt/media</span> drive automatically.</li>
+                </ul>
+              </div>
+            </div>
+
             <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              Standalone mode always works with zero account. Sign in to sync progress across
-              devices and auto-connect to your Power of Simple Home Server.
+              Standalone mode always works with zero account. Sign in anytime to back up your
+              library for free.
             </p>
           </div>
         )}

@@ -17,6 +17,7 @@ import { BookmarkItem, HighlightItem, LibraryBook } from '../types/nocturne';
 import { OFFLINE_DICTIONARY } from '../data/mockData';
 import { getVaultBlob } from '../services/localVault';
 import { parseEpubBlob } from '../services/archiveParser';
+import { fetchRemoteEpubArrayBuffer, streamHtmlChapter } from '../services/api';
 
 interface EpubReaderProps {
   book: LibraryBook;
@@ -105,7 +106,16 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
   const [isImageHeavyBook, setIsImageHeavyBook] = useState(false);
   const [loadingEpub, setLoadingEpub] = useState(false);
   const [epubError, setEpubError] = useState<string | null>(null);
+  const [liveHtmlNav, setLiveHtmlNav] = useState<{ prevUrl?: string; nextUrl?: string } | null>(null);
+  const [activeStreamUrl, setActiveStreamUrl] = useState<string | undefined>(
+    book.streamUrl || book.sourceUrl
+  );
   const blobUrlsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    setActiveStreamUrl(book.streamUrl || book.sourceUrl);
+    setLiveHtmlNav(null);
+  }, [book.id, book.streamUrl, book.sourceUrl]);
 
   useEffect(() => {
     let cancelled = false;
@@ -129,35 +139,110 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     setEpubError(null);
     void (async () => {
       try {
+        // 1. Prefer locally downloaded vault file if present
         const blob = await getVaultBlob(book.id);
-        if (!blob) {
+        if (blob) {
+          const parsed = await parseEpubBlob(blob, book.title);
           if (!cancelled) {
-            if (book.chapters && book.chapters.length > 0) {
-              setLoadedChapters(book.chapters);
-            } else {
-              setEpubError('No local EPUB file cached for this title. Download or import an .epub file to read.');
+            revokePreviousBlobs();
+            blobUrlsRef.current = parsed.blobUrls;
+            setLoadedChapters(parsed.chapters);
+            setIsImageHeavyBook(parsed.isImageHeavy);
+            if (parsed.author && parsed.author !== 'Unknown Author') {
+              setResolvedAuthor(parsed.author);
             }
+          } else {
+            parsed.blobUrls.forEach((u) => URL.revokeObjectURL(u));
           }
           return;
         }
-        const parsed = await parseEpubBlob(blob, book.title);
-        if (!cancelled) {
-          revokePreviousBlobs();
-          blobUrlsRef.current = parsed.blobUrls;
-          setLoadedChapters(parsed.chapters);
-          setIsImageHeavyBook(parsed.isImageHeavy);
-          if (parsed.author && parsed.author !== 'Unknown Author') {
-            setResolvedAuthor(parsed.author);
+
+        // 2. Zero-storage streaming: in-memory EPUB (ArrayBuffer -> JSZip) OR Live HTML Web Novel Chapter
+        const remoteUrl = activeStreamUrl;
+        const canStreamEpub =
+          Boolean(remoteUrl || book.archiveIdentifier) &&
+          (book.format === 'EPUB' || (remoteUrl ?? '').toLowerCase().includes('.epub'));
+
+        if (canStreamEpub) {
+          const streamed = await fetchRemoteEpubArrayBuffer({
+            ...book,
+            streamUrl: remoteUrl,
+          });
+          if (streamed) {
+            const bytes = new Uint8Array(streamed.buffer.slice(0, 4));
+            const isZip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+            if (isZip) {
+              const tempBlob = new Blob([streamed.buffer], { type: 'application/epub+zip' });
+              const parsed = await parseEpubBlob(tempBlob, book.title);
+              if (!cancelled) {
+                revokePreviousBlobs();
+                blobUrlsRef.current = parsed.blobUrls;
+                setLoadedChapters(parsed.chapters);
+                setIsImageHeavyBook(parsed.isImageHeavy);
+                setLiveHtmlNav(null);
+                if (parsed.author && parsed.author !== 'Unknown Author') {
+                  setResolvedAuthor(parsed.author);
+                }
+              } else {
+                parsed.blobUrls.forEach((u) => URL.revokeObjectURL(u));
+              }
+              return;
+            }
+            // If the URL returned an HTML chapter instead of a ZIP/EPUB, stream it as Live HTML
+            if (remoteUrl && streamed.contentType.toLowerCase().includes('html')) {
+              const liveCh = await streamHtmlChapter(remoteUrl);
+              if (!cancelled) {
+                setLoadedChapters([
+                  {
+                    id: `live-${Date.now()}`,
+                    title: liveCh.title,
+                    paragraphs: liveCh.paragraphs,
+                  },
+                ]);
+                setLiveHtmlNav(
+                  liveCh.prevUrl || liveCh.nextUrl
+                    ? { prevUrl: liveCh.prevUrl, nextUrl: liveCh.nextUrl }
+                    : null
+                );
+              }
+              return;
+            }
           }
-        } else {
-          parsed.blobUrls.forEach((u) => URL.revokeObjectURL(u));
+        }
+
+        // 3. Direct Live HTML Chapter streaming for web novels
+        if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
+          const liveCh = await streamHtmlChapter(remoteUrl);
+          if (!cancelled) {
+            setLoadedChapters([
+              {
+                id: `live-${Date.now()}`,
+                title: liveCh.title,
+                paragraphs: liveCh.paragraphs,
+              },
+            ]);
+            setLiveHtmlNav(
+              liveCh.prevUrl || liveCh.nextUrl
+                ? { prevUrl: liveCh.prevUrl, nextUrl: liveCh.nextUrl }
+                : null
+            );
+          }
+          return;
+        }
+
+        if (!cancelled) {
+          if (book.chapters && book.chapters.length > 0) {
+            setLoadedChapters(book.chapters);
+          } else {
+            setEpubError('No local EPUB file or streamable URL available for this title.');
+          }
         }
       } catch (err) {
         if (!cancelled) {
           if (book.chapters && book.chapters.length > 0) {
             setLoadedChapters(book.chapters);
           } else {
-            setEpubError(err instanceof Error ? err.message : 'Unable to parse EPUB archive.');
+            setEpubError(err instanceof Error ? err.message : 'Unable to stream or parse book.');
           }
         }
       } finally {
@@ -169,7 +254,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
       cancelled = true;
       revokePreviousBlobs();
     };
-  }, [book.id, book.title, book.author, book.chapters]);
+  }, [book.id, book.title, book.author, book.chapters, book.format, book.archiveIdentifier, activeStreamUrl]);
 
   const chapters = useMemo(
     () =>
@@ -576,6 +661,38 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                   <p className={`text-[11px] font-mono-tech pt-4 opacity-55 ${themeCfg.muted}`}>
                     Tip: Tap any paragraph to highlight, attach a note, or open the offline dictionary.
                   </p>
+                  {liveHtmlNav && (
+                    <div className="flex items-center justify-between gap-3 pt-4 border-t border-current/15">
+                      <button
+                        type="button"
+                        disabled={!liveHtmlNav.prevUrl || loadingEpub}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (liveHtmlNav.prevUrl) {
+                            setActiveStreamUrl(liveHtmlNav.prevUrl);
+                            setCurrentPageIdx(0);
+                          }
+                        }}
+                        className="min-h-[38px] px-3.5 rounded-xl border border-current/25 text-xs font-semibold disabled:opacity-35 cursor-pointer"
+                      >
+                        ← Previous Chapter
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!liveHtmlNav.nextUrl || loadingEpub}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (liveHtmlNav.nextUrl) {
+                            setActiveStreamUrl(liveHtmlNav.nextUrl);
+                            setCurrentPageIdx(0);
+                          }
+                        }}
+                        className="min-h-[38px] px-3.5 rounded-xl grad-cyan text-slate-950 text-xs font-bold disabled:opacity-35 cursor-pointer"
+                      >
+                        Next Chapter →
+                      </button>
+                    </div>
+                  )}
                 </>
               )}
             </div>

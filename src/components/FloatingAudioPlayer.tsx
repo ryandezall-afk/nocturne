@@ -28,6 +28,8 @@ interface FloatingAudioPlayerProps {
   onSetSleepTimer: (minutes: number | null) => void;
   onSelectChapter: (bookId: string, chapterNum: number) => void;
   onTogglePinOffline: (bookId: string) => void;
+  onDownloadForOffline?: (book: LibraryBook) => void;
+  onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
 }
 
 const SPEED_STEPS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5];
@@ -46,6 +48,8 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
   onSetSleepTimer,
   onSelectChapter,
   onTogglePinOffline,
+  onDownloadForOffline,
+  onRemoveDownloadKeepInLibrary,
 }) => {
   const isConnected = connectionMode === 'connected';
   const [expanded, setExpanded] = useState(false);
@@ -190,27 +194,32 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
                 </p>
               </div>
 
-              {isConnected ? (
-                <button
-                  type="button"
-                  onClick={() => onTogglePinOffline(track.id)}
-                  className="min-h-[36px] px-2.5 rounded-xl glass-panel text-[10px] font-mono-tech font-semibold text-cyan-600 dark:text-[#00F2FE] flex items-center gap-1 cursor-pointer"
-                >
-                  {track.cachedLocally ? (
-                    <>
-                      <PinOff className="w-3 h-3" />
-                      <span>Cached</span>
-                    </>
-                  ) : (
-                    <>
-                      <Pin className="w-3 h-3" />
-                      <span>Pin</span>
-                    </>
-                  )}
-                </button>
-              ) : (
-                <div className="w-10" />
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const isOffline = track.cachedLocally && track.storageMode !== 'stream';
+                  if (isOffline && onRemoveDownloadKeepInLibrary) {
+                    onRemoveDownloadKeepInLibrary(track.id);
+                  } else if (!isOffline && onDownloadForOffline) {
+                    onDownloadForOffline(track);
+                  } else {
+                    onTogglePinOffline(track.id);
+                  }
+                }}
+                className="min-h-[36px] px-2.5 rounded-xl glass-panel text-[10px] font-mono-tech font-semibold text-cyan-600 dark:text-[#00F2FE] flex items-center gap-1 cursor-pointer"
+              >
+                {track.cachedLocally && track.storageMode !== 'stream' ? (
+                  <>
+                    <PinOff className="w-3 h-3" />
+                    <span>📱 Offline</span>
+                  </>
+                ) : (
+                  <>
+                    <Pin className="w-3 h-3" />
+                    <span>☁️ Online</span>
+                  </>
+                )}
+              </button>
             </div>
 
             {/* Large Cover Art */}
@@ -234,15 +243,17 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
               </p>
             </div>
 
-            {isConnected && (
-              <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between text-[11px] font-mono-tech text-emerald-700 dark:text-[#00E676]">
-                <span className="flex items-center gap-1.5">
-                  <RefreshCw className="w-3 h-3" />
-                  Cross-Device Sync Active
-                </span>
-                <span>{track.cachedLocally ? 'Cached Offline' : 'Direct HLS Stream'}</span>
-              </div>
-            )}
+            <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between text-[11px] font-mono-tech text-emerald-700 dark:text-[#00E676]">
+              <span className="flex items-center gap-1.5">
+                <RefreshCw className="w-3 h-3" />
+                {isConnected ? 'Cross-Device Sync Active' : 'Nocturne Audio Engine'}
+              </span>
+              <span>
+                {track.cachedLocally && track.storageMode !== 'stream'
+                  ? '📱 Offline File'
+                  : '☁️ Direct Stream (0 B Vault)'}
+              </span>
+            </div>
 
             {/* Waveform Visualizer */}
             <div

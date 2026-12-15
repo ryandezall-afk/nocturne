@@ -3,7 +3,9 @@ import type {
   MusicFavorite,
   MusicPlaylist,
   NocturneBookmark,
+  NocturneLibraryItem,
   NocturneProgress,
+  UpsertNocturneLibraryItemInput,
 } from './types';
 
 // ============================================================================
@@ -109,6 +111,127 @@ export async function deleteNocturneBookmark(bookmarkId: string): Promise<void> 
   const supabase = requireEcosystemClient();
   const { error } = await supabase.from('nocturne_bookmarks').delete().eq('id', bookmarkId);
   if (error) throw new Error(error.message);
+}
+
+const NOCTURNE_LIBRARY_COLUMNS =
+  'id, user_id, item_key, title, author, cover_url, media_type, format, source_id, source_url, series_id, metadata, added_at, updated_at';
+
+export async function fetchNocturneLibrary(): Promise<NocturneLibraryItem[]> {
+  const supabase = getEcosystemClient();
+  if (!supabase) return [];
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData.session?.user?.id;
+  if (!userId) return [];
+
+  const { data, error } = await supabase
+    .from('nocturne_library')
+    .select(NOCTURNE_LIBRARY_COLUMNS)
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false });
+
+  if (error) throw new Error(error.message);
+  return (data as NocturneLibraryItem[]) ?? [];
+}
+
+export async function upsertNocturneLibraryItem(
+  input: UpsertNocturneLibraryItemInput
+): Promise<NocturneLibraryItem | null> {
+  const supabase = getEcosystemClient();
+  if (!supabase) return null;
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData.session?.user?.id;
+  if (!userId) return null;
+
+  const nowIso = new Date().toISOString();
+  const { data, error } = await supabase
+    .from('nocturne_library')
+    .upsert(
+      {
+        user_id: userId,
+        item_key: input.item_key,
+        title: input.title,
+        author: input.author ?? 'Unknown Author',
+        cover_url: input.cover_url ?? null,
+        media_type: input.media_type ?? 'book',
+        format: input.format ?? null,
+        source_id: input.source_id ?? null,
+        source_url: input.source_url ?? null,
+        series_id: input.series_id ?? null,
+        metadata: input.metadata ?? {},
+        ...(input.added_at ? { added_at: input.added_at } : {}),
+        updated_at: nowIso,
+      },
+      { onConflict: 'user_id,item_key' }
+    )
+    .select(NOCTURNE_LIBRARY_COLUMNS)
+    .single();
+
+  if (error) throw new Error(error.message);
+  return data as NocturneLibraryItem;
+}
+
+export async function deleteNocturneLibraryItem(itemKey: string): Promise<void> {
+  const supabase = getEcosystemClient();
+  if (!supabase) return;
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData.session?.user?.id;
+  if (!userId) return;
+
+  const { error } = await supabase
+    .from('nocturne_library')
+    .delete()
+    .eq('user_id', userId)
+    .eq('item_key', itemKey);
+
+  if (error) throw new Error(error.message);
+}
+
+export async function syncNocturneLibrary(
+  localItems: UpsertNocturneLibraryItemInput[]
+): Promise<NocturneLibraryItem[]> {
+  const supabase = getEcosystemClient();
+  if (!supabase) return [];
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData.session?.user?.id;
+  if (!userId) return [];
+
+  const remoteItems = await fetchNocturneLibrary();
+  const remoteByKey = new Map(remoteItems.map((item) => [item.item_key, item]));
+
+  const nowIso = new Date().toISOString();
+  const toUpload = localItems
+    .filter((item) => Boolean(item.item_key) && !remoteByKey.has(item.item_key))
+    .map((item) => ({
+      user_id: userId,
+      item_key: item.item_key,
+      title: item.title,
+      author: item.author ?? 'Unknown Author',
+      cover_url: item.cover_url ?? null,
+      media_type: item.media_type ?? 'book',
+      format: item.format ?? null,
+      source_id: item.source_id ?? null,
+      source_url: item.source_url ?? null,
+      series_id: item.series_id ?? null,
+      metadata: item.metadata ?? {},
+      added_at: item.added_at ?? nowIso,
+      updated_at: nowIso,
+    }));
+
+  if (toUpload.length > 0) {
+    const { data: inserted, error } = await supabase
+      .from('nocturne_library')
+      .upsert(toUpload, { onConflict: 'user_id,item_key' })
+      .select(NOCTURNE_LIBRARY_COLUMNS);
+
+    if (error) throw new Error(error.message);
+    for (const row of (inserted as NocturneLibraryItem[]) ?? []) {
+      remoteByKey.set(row.item_key, row);
+    }
+  }
+
+  return Array.from(remoteByKey.values()).sort(
+    (a, b) => Date.parse(b.updated_at || '') - Date.parse(a.updated_at || '')
+  );
 }
 
 export async function loadSyncedNocturneSources<T = unknown>(): Promise<T[] | null> {

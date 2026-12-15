@@ -100,6 +100,37 @@ export interface NocturneBookmark {
   created_at: string;
 }
 
+export interface NocturneLibraryItem {
+  id: string;
+  user_id: string;
+  item_key: string;
+  title: string;
+  author: string;
+  cover_url: string | null;
+  media_type: string;
+  format: string | null;
+  source_id: string | null;
+  source_url: string | null;
+  series_id: string | null;
+  metadata: Record<string, unknown>;
+  added_at: string;
+  updated_at: string;
+}
+
+export interface UpsertNocturneLibraryItemInput {
+  item_key: string;
+  title: string;
+  author?: string;
+  cover_url?: string | null;
+  media_type?: string;
+  format?: string | null;
+  source_id?: string | null;
+  source_url?: string | null;
+  series_id?: string | null;
+  metadata?: Record<string, unknown>;
+  added_at?: string;
+}
+
 export interface MusicPlaylist {
   id: string;
   user_id: string;

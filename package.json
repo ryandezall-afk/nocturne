@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/services/searchGrouping.test.ts",
+    "test": "tsx --test src/services/searchGrouping.test.ts src/services/librarySync.test.ts src/lib/updates.test.ts",
     "tauri": "tauri",
     "tauri:linux": "tauri build --bundles deb,appimage"
   },

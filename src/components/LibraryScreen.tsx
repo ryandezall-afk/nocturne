@@ -43,6 +43,8 @@ interface LibraryScreenProps {
     file?: File;
   }) => Promise<void>;
   onTogglePinOffline: (bookId: string) => void;
+  onDownloadForOffline?: (book: LibraryBook) => void;
+  onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
   onMarkFinished: (bookId: string) => void;
   onSyncLibrary: () => void;
   onOpenConnectModal: () => void;
@@ -60,6 +62,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onPlayAudio,
   onImportFile,
   onTogglePinOffline,
+  onDownloadForOffline,
+  onRemoveDownloadKeepInLibrary,
   onMarkFinished,
   onSyncLibrary,
   onOpenConnectModal,
@@ -93,7 +97,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     );
     if (isConnected) return readableOnly;
     return readableOnly.filter(
-      (b) => b.cachedLocally || b.location === 'local' || b.location === 'both'
+      (b) =>
+        b.cachedLocally ||
+        b.location === 'local' ||
+        b.location === 'both' ||
+        b.location === 'stream' ||
+        b.storageMode === 'stream'
     );
   }, [books, isConnected]);
 
@@ -177,40 +186,27 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   };
 
   const renderLocationBadge = (book: LibraryBook) => {
-    const isLocal = book.cachedLocally || book.location === 'local';
-    const isServer = book.location === 'server' || book.location === 'both';
+    const isOffline = book.storageMode === 'offline' || (book.storageMode !== 'stream' && book.cachedLocally);
 
-    if (isLocal && isServer && isConnected) {
+    if (isOffline) {
       return (
         <span
-          title="Pinned on device and synced on Home Server"
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/70 backdrop-blur-md border border-cyan-400/50 text-[9px] font-mono-tech text-[#00F2FE]"
+          title="Downloaded locally for offline reading"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/75 backdrop-blur-md border border-cyan-400/50 text-[9px] font-mono-tech text-cyan-200"
         >
-          <Smartphone className="w-2.5 h-2.5" />
-          <span>Local</span>
-        </span>
-      );
-    }
-
-    if (isLocal) {
-      return (
-        <span
-          title="Stored locally on this device"
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/70 backdrop-blur-md border border-cyan-400/45 text-[9px] font-mono-tech text-cyan-200"
-        >
-          <Smartphone className="w-2.5 h-2.5 text-[#00F2FE]" />
-          <span>Local</span>
+          <span aria-hidden="true">📱</span>
+          <span>Offline</span>
         </span>
       );
     }
 
     return (
       <span
-        title="Stored on Home Server"
-        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/70 backdrop-blur-md border border-violet-400/50 text-[9px] font-mono-tech text-violet-200"
+        title="Online stream — zero local storage used"
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/75 backdrop-blur-md border border-violet-400/50 text-[9px] font-mono-tech text-violet-200"
       >
-        <Cloud className="w-2.5 h-2.5 text-[#C084FC]" />
-        <span>Server</span>
+        <span aria-hidden="true">☁️</span>
+        <span>Online</span>
       </span>
     );
   };
@@ -308,38 +304,37 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           )}
         </div>
 
-        {/* Secondary Controls: Pin Offline / Remove Local Copy when Connected */}
-        <div className="grid grid-cols-2 gap-2.5">
-          {isConnected ? (
+        {/* Secondary Controls: Download for Offline (Online) / Remove Download Keep in Library (Offline) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {book.cachedLocally && book.storageMode !== 'stream' ? (
             <button
               type="button"
-              onClick={() => onTogglePinOffline(book.id)}
-              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                book.cachedLocally
-                  ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
-                  : 'border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/20'
-              }`}
+              onClick={() => {
+                if (onRemoveDownloadKeepInLibrary) {
+                  onRemoveDownloadKeepInLibrary(book.id);
+                } else {
+                  onTogglePinOffline(book.id);
+                }
+              }}
+              className="min-h-[44px] px-3 py-2 rounded-xl border border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
             >
-              {book.cachedLocally ? (
-                <>
-                  <PinOff className="w-3.5 h-3.5" />
-                  <span>Remove Local Copy</span>
-                </>
-              ) : (
-                <>
-                  <Pin className="w-3.5 h-3.5" />
-                  <span>Pin Offline</span>
-                </>
-              )}
+              <PinOff className="w-3.5 h-3.5 shrink-0" />
+              <span>Remove Download (Keep in Library)</span>
             </button>
           ) : (
             <button
               type="button"
-              onClick={onOpenConnectModal}
-              className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-[#2D3359] bg-white/60 dark:bg-[#141933] text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5 hover:border-violet-500 transition-colors cursor-pointer"
+              onClick={() => {
+                if (onDownloadForOffline) {
+                  onDownloadForOffline(book);
+                } else {
+                  onTogglePinOffline(book.id);
+                }
+              }}
+              className="min-h-[44px] px-3 py-2 rounded-xl border border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/20 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
             >
-              <HardDrive className="w-3.5 h-3.5 text-violet-500 dark:text-[#C084FC]" />
-              <span>Sync to Server</span>
+              <CloudDownload className="w-3.5 h-3.5 shrink-0" />
+              <span>Download for Offline</span>
             </button>
           )}
 

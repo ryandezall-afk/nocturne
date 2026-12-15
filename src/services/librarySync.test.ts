@@ -1,0 +1,179 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import type { DiscoverItem, SourceReleaseOption } from '../types/nocturne';
+import type { NocturneLibraryItem } from '../lib/ecosystem-core/types';
+import {
+  cloudRowToLibraryBook,
+  createStreamLibraryBook,
+  isBookOffline,
+  libraryBookToCloudInput,
+  mergeLibraryWithCloud,
+  toggleBookToOffline,
+  toggleBookToOnline,
+} from './librarySync';
+
+const sampleRelease: SourceReleaseOption = {
+  id: 'rel-1',
+  sourceId: 'standard-ebooks',
+  sourceName: 'Standard Ebooks',
+  sourceTier: 'direct',
+  format: 'EPUB',
+  sizeLabel: '1.8 MB',
+  sizeMb: 1.8,
+  isDirect: true,
+  downloadUrl: 'https://standardebooks.org/ebooks/frank-herbert/dune/downloads/dune.epub',
+};
+
+const sampleDiscover: DiscoverItem = {
+  id: 'se-dune',
+  title: 'Dune',
+  author: 'Frank Herbert',
+  kind: 'book',
+  format: 'EPUB',
+  sizeLabel: '1.8 MB',
+  sizeMb: 1.8,
+  sourceId: 'standard-ebooks',
+  sourceName: 'Standard Ebooks',
+  sourceTier: 'direct',
+  sourcesCount: 1,
+  seeds: 0,
+  coverTheme: 'dune',
+  coverImageUrl: 'https://example.com/dune.jpg',
+  downloadUrl: sampleRelease.downloadUrl,
+  synopsis: 'Desert planet sci-fi classic.',
+  year: 1965,
+  releases: [sampleRelease],
+};
+
+describe('librarySync Online <-> Offline toggling', () => {
+  it('creates lightweight Online (stream) items with zero local storage flags', () => {
+    const online = createStreamLibraryBook(sampleDiscover, sampleRelease);
+    assert.equal(online.storageMode, 'stream');
+    assert.equal(online.cachedLocally, false);
+    assert.equal(online.location, 'stream');
+    assert.equal(isBookOffline(online), false);
+    assert.equal(online.sourceUrl, sampleRelease.downloadUrl);
+  });
+
+  it('toggles Online -> Offline and back to Online while preserving progress & metadata', () => {
+    const online = {
+      ...createStreamLibraryBook(sampleDiscover, sampleRelease),
+      progress: 42,
+      statusLabel: '42% READ',
+    };
+
+    const offline = toggleBookToOffline(online, {
+      localFilePath: '/Documents/Nocturne/Dune.epub',
+    });
+    assert.equal(offline.storageMode, 'offline');
+    assert.equal(offline.cachedLocally, true);
+    assert.equal(offline.location, 'local');
+    assert.equal(isBookOffline(offline), true);
+    assert.equal(offline.progress, 42);
+    assert.equal(offline.localFilePath, '/Documents/Nocturne/Dune.epub');
+
+    const backOnline = toggleBookToOnline(offline);
+    assert.equal(backOnline.storageMode, 'stream');
+    assert.equal(backOnline.cachedLocally, false);
+    assert.equal(backOnline.location, 'stream');
+    assert.equal(isBookOffline(backOnline), false);
+    assert.equal(backOnline.progress, 42);
+    assert.equal(backOnline.statusLabel, '42% READ');
+    assert.equal(backOnline.sourceUrl, sampleRelease.downloadUrl);
+    assert.equal(backOnline.localFilePath, undefined);
+  });
+});
+
+describe('librarySync Cloud Library merge & restore', () => {
+  it('restores cloud-only items as Online and preserves local Offline status & higher progress', () => {
+    const localOffline = toggleBookToOffline({
+      ...createStreamLibraryBook(sampleDiscover, sampleRelease),
+      progress: 60,
+      statusLabel: '60% READ',
+    });
+
+    const cloudRows: NocturneLibraryItem[] = [
+      {
+        id: 'uuid-1',
+        user_id: 'user-1',
+        item_key: 'se-dune',
+        title: 'Dune',
+        author: 'Frank Herbert',
+        cover_url: 'https://example.com/dune.jpg',
+        media_type: 'book',
+        format: 'EPUB',
+        source_id: 'standard-ebooks',
+        source_url: sampleRelease.downloadUrl ?? null,
+        series_id: null,
+        metadata: { progress: 35 },
+        added_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-02T00:00:00.000Z',
+      },
+      {
+        id: 'uuid-2',
+        user_id: 'user-1',
+        item_key: 'lv-frankenstein',
+        title: 'Frankenstein',
+        author: 'Mary Shelley',
+        cover_url: null,
+        media_type: 'audiobook',
+        format: 'MP3',
+        source_id: 'librivox',
+        source_url: 'https://librivox.org/rss/123',
+        series_id: null,
+        metadata: {
+          progress: 75,
+          currentSeconds: 1800,
+          audioRssUrl: 'https://librivox.org/rss/123',
+        },
+        added_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-03T00:00:00.000Z',
+      },
+    ];
+
+    const merged = mergeLibraryWithCloud([localOffline], cloudRows);
+    assert.equal(merged.length, 2);
+
+    const dune = merged.find((b) => b.id === 'se-dune');
+    assert.ok(dune);
+    assert.equal(dune.cachedLocally, true);
+    assert.equal(dune.storageMode, 'offline');
+    assert.equal(dune.progress, 60);
+
+    const frank = merged.find((b) => b.id === 'lv-frankenstein');
+    assert.ok(frank);
+    assert.equal(frank.kind, 'audiobook');
+    assert.equal(frank.cachedLocally, false);
+    assert.equal(frank.storageMode, 'stream');
+    assert.equal(frank.progress, 75);
+    assert.equal(frank.currentSeconds, 1800);
+    assert.equal(frank.audioRssUrl, 'https://librivox.org/rss/123');
+  });
+
+  it('round-trips LibraryBook -> cloud input -> LibraryBook without heavy chapters', () => {
+    const book = createStreamLibraryBook(sampleDiscover, sampleRelease);
+    const input = libraryBookToCloudInput(book);
+    assert.equal(input.item_key, 'se-dune');
+    assert.equal(input.source_url, sampleRelease.downloadUrl);
+
+    const restored = cloudRowToLibraryBook({
+      id: 'uuid-3',
+      user_id: 'user-1',
+      item_key: input.item_key,
+      title: input.title,
+      author: input.author ?? 'Unknown',
+      cover_url: input.cover_url ?? null,
+      media_type: input.media_type ?? 'book',
+      format: input.format ?? null,
+      source_id: input.source_id ?? null,
+      source_url: input.source_url ?? null,
+      series_id: input.series_id ?? null,
+      metadata: input.metadata ?? {},
+      added_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    });
+    assert.equal(restored.id, book.id);
+    assert.equal(restored.title, book.title);
+    assert.equal(restored.storageMode, 'stream');
+  });
+});

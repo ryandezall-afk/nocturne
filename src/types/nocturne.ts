@@ -10,7 +10,9 @@ export type SourceTier = 'direct' | 'server';
 
 export type SourceMediaType = 'books' | 'light-novels' | 'manga' | 'audiobooks';
 
-export type BookLocation = 'local' | 'server' | 'both';
+export type BookLocation = 'local' | 'server' | 'both' | 'stream';
+
+export type StorageMode = 'stream' | 'offline';
 
 export type QueueOrigin = 'device' | 'server';
 
@@ -250,24 +252,33 @@ export interface LibraryBook {
   seriesId?: string;
   seriesOrder?: number;
   location: BookLocation;
+  storageMode?: StorageMode;
   cachedLocally: boolean;
   bitrate?: string;
   synopsis: string;
   year: number;
   lastOpenedAt: number;
+  addedAt?: number;
+  updatedAt?: number;
   chapters?: BookChapter[];
   mangaPages?: MangaPageSpec[];
   pageImageUrls?: string[];
   coverImageUrl?: string;
   streamUrl?: string;
-  serviceSource?: 'local' | 'readarr' | 'audiobookshelf' | 'kavita' | 'komga' | 'mangadex';
+  sourceId?: string;
+  sourceUrl?: string;
+  localFilePath?: string;
+  serviceSource?: 'local' | 'readarr' | 'audiobookshelf' | 'kavita' | 'komga' | 'mangadex' | 'direct';
   mangadexMangaId?: string;
+  mangadexChapterId?: string;
+  audioRssUrl?: string;
+  archiveIdentifier?: string;
   komgaSeriesId?: string;
   komgaBookId?: string;
   kavitaSeriesId?: string;
   kavitaChapterId?: string;
   audiobookshelfItemId?: string;
-  audioChapters?: { id: string; title: string; start: number; end: number }[];
+  audioChapters?: { id: string; title: string; start: number; end: number; streamUrl?: string }[];
 }
 
 export interface SeriesCollection {

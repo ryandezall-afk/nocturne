@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Contrast,
   Crop,
@@ -15,10 +17,16 @@ import {
 import { LibraryBook, MangaPageSpec } from '../types/nocturne';
 import { getVaultBlob } from '../services/localVault';
 import { extractCbzPageUrls } from '../services/archiveParser';
+import { nativeFetch } from '../lib/nativeFetch';
 import {
+  fetchKavitaChapterPages,
+  fetchKavitaSeriesChapters,
+  fetchKomgaBookPages,
+  fetchKomgaSeriesChapters,
   fetchKomgaSeriesPages,
   fetchMangaDexChapterPages,
   fetchMangaDexChapters,
+  streamHtmlMangaPages,
 } from '../services/api';
 
 interface MangaReaderProps {
@@ -57,6 +65,7 @@ const MangaPageCanvas: React.FC<{
           src={page.imageUrl}
           alt={`Page ${page.pageNumber}`}
           loading={thumbnail ? 'lazy' : 'eager'}
+          referrerPolicy="no-referrer"
           draggable={false}
           className="max-w-full max-h-full w-auto h-full object-contain"
         />
@@ -308,21 +317,49 @@ const MangaPageCanvas: React.FC<{
   );
 };
 
+interface StreamChapterEntry {
+  id: string;
+  title: string;
+  source: 'mangadex' | 'komga' | 'kavita';
+  pagesCount?: number;
+}
+
 export const MangaReader: React.FC<MangaReaderProps> = ({
   book,
   onClose,
   onUpdateProgress,
 }) => {
   const [imageUrls, setImageUrls] = useState<string[]>(book.pageImageUrls ?? []);
+  const [streamChapters, setStreamChapters] = useState<StreamChapterEntry[]>([]);
+  const [activeChapterIdx, setActiveChapterIdx] = useState<number>(0);
+  const [isStreamingRemote, setIsStreamingRemote] = useState(false);
+  const [blobWindowMap, setBlobWindowMap] = useState<Record<number, string>>({});
+  const blobWindowRef = useRef<Map<number, string>>(new Map());
+  const inFlightPagesRef = useRef<Set<number>>(new Set());
   const [loadingPages, setLoadingPages] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
+  const [pageIdx, setPageIdx] = useState(0);
 
+  const revokeAllWindowBlobs = () => {
+    blobWindowRef.current.forEach((u) => URL.revokeObjectURL(u));
+    blobWindowRef.current.clear();
+    inFlightPagesRef.current.clear();
+    setBlobWindowMap({});
+  };
+
+  // Load chapter list (for remote streaming) OR local CBZ pages (zero writes to localVault)
   useEffect(() => {
     let cancelled = false;
-    const createdObjectUrls: string[] = [];
+    const createdCbzObjectUrls: string[] = [];
+
+    revokeAllWindowBlobs();
+    setStreamChapters([]);
+    setActiveChapterIdx(0);
+    setPageIdx(0);
 
     if (book.pageImageUrls && book.pageImageUrls.length > 0) {
       setImageUrls(book.pageImageUrls);
+      setIsStreamingRemote(book.pageImageUrls.some((u) => /^https?:\/\//i.test(u)));
       setPageError(null);
       return;
     }
@@ -335,33 +372,106 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
         const blob = await getVaultBlob(book.id);
         if (blob) {
           const urls = await extractCbzPageUrls(blob);
-          createdObjectUrls.push(...urls);
+          createdCbzObjectUrls.push(...urls);
           if (!cancelled) {
+            setIsStreamingRemote(false);
             if (urls.length > 0) setImageUrls(urls);
             else setPageError('No image pages found inside this CBZ archive.');
           }
           return;
         }
 
+        // 1. Komga server streaming (with chapter list)
         if (book.komgaSeriesId) {
+          const chs = await fetchKomgaSeriesChapters(book.komgaSeriesId);
+          if (chs.length > 0 && !cancelled) {
+            const entries: StreamChapterEntry[] = chs.map((c) => ({
+              id: c.id,
+              title: c.title,
+              source: 'komga',
+              pagesCount: c.pagesCount,
+            }));
+            setStreamChapters(entries);
+            setIsStreamingRemote(true);
+            const urls = await fetchKomgaBookPages(chs[0].id, chs[0].pagesCount);
+            if (!cancelled) {
+              if (urls.length > 0) setImageUrls(urls);
+              else setPageError('No readable pages found on Komga for this series.');
+            }
+            return;
+          }
           const urls = await fetchKomgaSeriesPages(book.komgaSeriesId);
           if (!cancelled) {
+            setIsStreamingRemote(true);
             if (urls.length > 0) setImageUrls(urls);
             else setPageError('No readable pages found on Komga for this series.');
           }
           return;
         }
 
-        if (book.mangadexMangaId) {
-          const chapters = await fetchMangaDexChapters(book.mangadexMangaId);
-          if (chapters.length > 0) {
-            const urls = await fetchMangaDexChapterPages(chapters[0].id);
+        // 2. Kavita server streaming (with chapter list)
+        if (book.kavitaSeriesId) {
+          const chs = await fetchKavitaSeriesChapters(book.kavitaSeriesId);
+          if (chs.length > 0 && !cancelled) {
+            const entries: StreamChapterEntry[] = chs.map((c) => ({
+              id: c.id,
+              title: c.title,
+              source: 'kavita',
+              pagesCount: c.pagesCount,
+            }));
+            setStreamChapters(entries);
+            setIsStreamingRemote(true);
+            const urls = await fetchKavitaChapterPages(chs[0].id, chs[0].pagesCount);
             if (!cancelled) {
+              if (urls.length > 0) setImageUrls(urls);
+              else setPageError('No readable pages found on Kavita for this series.');
+            }
+            return;
+          }
+        }
+
+        // 3. MangaDex direct zero-storage streaming (with chapter list & Next/Prev chapter)
+        if (book.mangadexMangaId || book.mangadexChapterId) {
+          let entries: StreamChapterEntry[] = [];
+          let startIndex = 0;
+          if (book.mangadexMangaId) {
+            const chapters = await fetchMangaDexChapters(book.mangadexMangaId);
+            entries = chapters.map((c) => ({
+              id: c.id,
+              title: c.title,
+              source: 'mangadex',
+            }));
+            if (book.mangadexChapterId) {
+              const found = entries.findIndex((e) => e.id === book.mangadexChapterId);
+              if (found >= 0) startIndex = found;
+            }
+          }
+          const targetChapterId = book.mangadexChapterId || entries[startIndex]?.id;
+          if (targetChapterId) {
+            if (!cancelled && entries.length > 0) {
+              setStreamChapters(entries);
+              setActiveChapterIdx(startIndex);
+            }
+            const urls = await fetchMangaDexChapterPages(targetChapterId);
+            if (!cancelled) {
+              setIsStreamingRemote(true);
               if (urls.length > 0) setImageUrls(urls);
               else setPageError('MangaDex returned no pages for this chapter.');
             }
             return;
           }
+        }
+
+        // 4. HTML manga source streaming
+        const remoteHtmlUrl = book.streamUrl || book.sourceUrl;
+        if (remoteHtmlUrl && /^https?:\/\//i.test(remoteHtmlUrl)) {
+          const urls = await streamHtmlMangaPages(remoteHtmlUrl);
+          if (!cancelled) {
+            setIsStreamingRemote(true);
+            if (urls.length > 0) setImageUrls(urls);
+            else setPageError('No manga page images found at this source URL.');
+          }
+          return;
         }
 
         if (!cancelled && (!book.mangaPages || book.mangaPages.length === 0)) {
@@ -378,26 +488,120 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
 
     return () => {
       cancelled = true;
-      for (const u of createdObjectUrls) {
+      for (const u of createdCbzObjectUrls) {
         URL.revokeObjectURL(u);
       }
+      revokeAllWindowBlobs();
     };
-  }, [book.id, book.komgaSeriesId, book.mangadexMangaId, book.pageImageUrls, book.mangaPages]);
+  }, [
+    book.id,
+    book.komgaSeriesId,
+    book.kavitaSeriesId,
+    book.mangadexMangaId,
+    book.mangadexChapterId,
+    book.streamUrl,
+    book.sourceUrl,
+    book.pageImageUrls,
+    book.mangaPages,
+  ]);
+
+  // Sliding in-memory ObjectURL window for remote manga streams:
+  // Preload [pageIdx - 1 .. pageIdx + 3] via nativeFetch and revoke old ObjectURLs immediately
+  useEffect(() => {
+    if (!isStreamingRemote || imageUrls.length === 0) return;
+    let cancelled = false;
+    const minKeep = Math.max(0, pageIdx - 1);
+    const maxKeep = Math.min(imageUrls.length - 1, pageIdx + 3);
+
+    // Revoke any ObjectURLs outside the sliding window
+    let revokedAny = false;
+    for (const [idx, objUrl] of Array.from(blobWindowRef.current.entries())) {
+      if (idx < minKeep || idx > maxKeep) {
+        URL.revokeObjectURL(objUrl);
+        blobWindowRef.current.delete(idx);
+        revokedAny = true;
+      }
+    }
+    if (revokedAny) {
+      setBlobWindowMap(Object.fromEntries(blobWindowRef.current.entries()));
+    }
+
+    // Fetch missing pages inside the sliding window into temporary in-memory blobs
+    for (let idx = minKeep; idx <= maxKeep; idx += 1) {
+      const remoteUrl = imageUrls[idx];
+      if (!remoteUrl || !/^https?:\/\//i.test(remoteUrl)) continue;
+      if (blobWindowRef.current.has(idx) || inFlightPagesRef.current.has(idx)) continue;
+
+      inFlightPagesRef.current.add(idx);
+      void nativeFetch(remoteUrl, { method: 'GET' })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const blob = await res.blob();
+          if (cancelled) return;
+          const objUrl = URL.createObjectURL(blob);
+          blobWindowRef.current.set(idx, objUrl);
+          setBlobWindowMap(Object.fromEntries(blobWindowRef.current.entries()));
+        })
+        .catch(() => {
+          // Direct <img referrerPolicy="no-referrer"> fallback handles it gracefully
+        })
+        .finally(() => {
+          inFlightPagesRef.current.delete(idx);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isStreamingRemote, imageUrls, pageIdx]);
+
+  // Switch streamed chapter (Next / Previous Chapter)
+  const loadStreamChapterAt = async (nextIdx: number) => {
+    const target = streamChapters[nextIdx];
+    if (!target) return;
+    setLoadingPages(true);
+    setPageError(null);
+    revokeAllWindowBlobs();
+    setActiveChapterIdx(nextIdx);
+    setPageIdx(0);
+    try {
+      let urls: string[] = [];
+      if (target.source === 'mangadex') {
+        urls = await fetchMangaDexChapterPages(target.id);
+      } else if (target.source === 'komga') {
+        urls = await fetchKomgaBookPages(target.id, target.pagesCount ?? 20);
+      } else if (target.source === 'kavita') {
+        urls = await fetchKavitaChapterPages(target.id, target.pagesCount ?? 20);
+      }
+      if (urls.length > 0) {
+        setImageUrls(urls);
+      } else {
+        setPageError(`No pages returned for ${target.title}.`);
+      }
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Unable to stream chapter.');
+    } finally {
+      setLoadingPages(false);
+    }
+  };
+
+  const activeChapterTitle = streamChapters[activeChapterIdx]?.title || book.title;
+  const hasPrevChapter = streamChapters.length > 1 && activeChapterIdx > 0;
+  const hasNextChapter = streamChapters.length > 1 && activeChapterIdx < streamChapters.length - 1;
 
   const pages = useMemo<RealMangaPage[]>(() => {
     if (imageUrls.length > 0) {
       return imageUrls.map((url, idx) => ({
-        id: `${book.id}-p-${idx + 1}`,
+        id: `${book.id}-ch-${activeChapterIdx}-p-${idx + 1}`,
         pageNumber: idx + 1,
-        chapterTitle: `${book.title} · Page ${idx + 1}`,
+        chapterTitle: `${activeChapterTitle} · Page ${idx + 1}`,
         sceneType: 'cityscape',
         bubbles: [],
-        imageUrl: url,
+        imageUrl: blobWindowMap[idx] || url,
       }));
     }
     return book.mangaPages ?? [];
-  }, [imageUrls, book.id, book.title, book.mangaPages]);
-  const [pageIdx, setPageIdx] = useState(0);
+  }, [imageUrls, blobWindowMap, book.id, activeChapterIdx, activeChapterTitle, book.mangaPages]);
   const [spreadHalfStep, setSpreadHalfStep] = useState<'right' | 'left'>('right');
   const [direction, setDirection] = useState<ReadDirection>('rtl');
   const [dualSpreadEnabled, setDualSpreadEnabled] = useState(
@@ -975,8 +1179,20 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
             })}
           </div>
 
-          {/* Discrete Page Slider */}
-          <div className="flex items-center gap-3">
+          {/* Discrete Page Slider + Seamless Prev / Next Chapter Streaming */}
+          <div className="flex items-center gap-2.5">
+            {streamChapters.length > 1 && (
+              <button
+                type="button"
+                disabled={!hasPrevChapter || loadingPages}
+                onClick={() => void loadStreamChapterAt(activeChapterIdx - 1)}
+                title="Previous chapter"
+                className="min-h-[32px] px-2.5 rounded-lg bg-[#161B36] border border-[#2D3359] text-[11px] font-mono-tech text-slate-200 hover:border-[#00F2FE] disabled:opacity-35 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Prev Ch</span>
+              </button>
+            )}
             <span className="text-[11px] font-mono-tech text-[#00F2FE] shrink-0">
               Pg {pageIdx + 1} / {pages.length}
             </span>
@@ -994,9 +1210,22 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
               className="flex-1 nocturne-range"
               dir={direction === 'rtl' ? 'rtl' : 'ltr'}
             />
-            <span className="text-[11px] font-mono-tech text-slate-400 shrink-0 hidden sm:inline">
-              {activePage.chapterTitle}
-            </span>
+            {streamChapters.length > 1 ? (
+              <button
+                type="button"
+                disabled={!hasNextChapter || loadingPages}
+                onClick={() => void loadStreamChapterAt(activeChapterIdx + 1)}
+                title="Next chapter"
+                className="min-h-[32px] px-2.5 rounded-lg bg-violet-500/20 border border-violet-400/50 text-[11px] font-mono-tech text-[#E9D5FF] hover:bg-violet-500/30 disabled:opacity-35 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <span className="hidden sm:inline">Next Ch</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <span className="text-[11px] font-mono-tech text-slate-400 shrink-0 hidden sm:inline">
+                {activePage.chapterTitle}
+              </span>
+            )}
           </div>
         </div>
       </footer>

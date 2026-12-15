@@ -28,6 +28,7 @@ import {
   saveVaultBook,
   getVaultStorageBreakdown,
 } from './localVault';
+import { mirrorBlobToDeviceFolder } from './deviceFolder';
 import {
   extractAudioCoverDataUrl,
   inspectCbzBlob,
@@ -1662,6 +1663,209 @@ export async function fetchKomgaSeriesPages(seriesId: string): Promise<string[]>
   return urls;
 }
 
+export async function fetchKomgaSeriesChapters(
+  seriesId: string
+): Promise<Array<{ id: string; title: string; pagesCount: number }>> {
+  const booksResp = await companionProxy<{
+    content?: Array<{ id: string; name?: string; metadata?: { title?: string; number?: string }; media?: { pagesCount?: number } }>;
+  }>('komga', {
+    method: 'GET',
+    path: `/api/v1/series/${encodeURIComponent(seriesId)}/books`,
+    params: { size: 100 },
+  });
+  const list = booksResp?.data?.content ?? [];
+  return list.map((b, idx) => ({
+    id: b.id,
+    title: b.metadata?.title || b.name || `Chapter ${b.metadata?.number ?? idx + 1}`,
+    pagesCount: Math.min(b.media?.pagesCount ?? 20, 200),
+  }));
+}
+
+export async function fetchKomgaBookPages(bookId: string, pagesCount: number): Promise<string[]> {
+  const safeCount = Math.max(1, Math.min(pagesCount || 20, 200));
+  const urls: string[] = [];
+  for (let p = 1; p <= safeCount; p += 1) {
+    const u = await buildCompanionMediaUrl(
+      'komga',
+      `/api/v1/books/${encodeURIComponent(bookId)}/pages/${p}`
+    );
+    if (u) urls.push(u);
+  }
+  return urls;
+}
+
+export async function fetchKavitaSeriesChapters(
+  seriesId: string
+): Promise<Array<{ id: string; title: string; pagesCount: number }>> {
+  const volResp = await companionProxy<
+    Array<{
+      id: number;
+      name?: string;
+      chapters?: Array<{ id: number; title?: string; range?: string; pages?: number }>;
+    }>
+  >('kavita', {
+    method: 'GET',
+    path: '/api/Series/volumes',
+    params: { seriesId },
+  });
+  const volumes = Array.isArray(volResp?.data) ? volResp.data : [];
+  const chapters: Array<{ id: string; title: string; pagesCount: number }> = [];
+  for (const vol of volumes) {
+    for (const ch of vol.chapters ?? []) {
+      chapters.push({
+        id: String(ch.id),
+        title: ch.title || (ch.range ? `Ch. ${ch.range}` : `Chapter ${chapters.length + 1}`),
+        pagesCount: Math.max(1, Math.min(ch.pages ?? 20, 200)),
+      });
+    }
+  }
+  return chapters;
+}
+
+export async function fetchKavitaChapterPages(
+  chapterId: string,
+  pagesCount: number
+): Promise<string[]> {
+  const safeCount = Math.max(1, Math.min(pagesCount || 20, 200));
+  const urls: string[] = [];
+  for (let p = 0; p < safeCount; p += 1) {
+    const u = await buildCompanionMediaUrl(
+      'kavita',
+      `/api/Reader/image?chapterId=${encodeURIComponent(chapterId)}&page=${p}`
+    );
+    if (u) urls.push(u);
+  }
+  return urls;
+}
+
+export async function streamHtmlMangaPages(pageUrl: string): Promise<string[]> {
+  const res = await nativeFetchWithTimeout(pageUrl, { method: 'GET' }, 12000);
+  if (!res.ok) throw new Error(`HTTP ${res.status} loading manga page`);
+  const html = await res.text();
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const imgs = Array.from(doc.querySelectorAll('img'));
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  for (const img of imgs) {
+    const raw =
+      img.getAttribute('data-src') ||
+      img.getAttribute('data-original') ||
+      img.getAttribute('data-lazy-src') ||
+      img.getAttribute('src') ||
+      '';
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('data:')) continue;
+    try {
+      const abs = new URL(trimmed, pageUrl).toString();
+      if (!/^https?:\/\//i.test(abs)) continue;
+      if (/logo|avatar|icon|banner|ads|spinner|loading/i.test(abs)) continue;
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        urls.push(abs);
+      }
+    } catch {
+      // ignore invalid URLs
+    }
+  }
+  return urls;
+}
+
+export interface StreamedHtmlChapter {
+  title: string;
+  paragraphs: string[];
+  nextUrl?: string;
+  prevUrl?: string;
+}
+
+export async function streamHtmlChapter(chapterUrl: string): Promise<StreamedHtmlChapter> {
+  const res = await nativeFetchWithTimeout(chapterUrl, { method: 'GET' }, 12000);
+  if (!res.ok) throw new Error(`HTTP ${res.status} loading web chapter`);
+  const html = await res.text();
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelectorAll('script, style, nav, header, footer, aside, noscript, iframe, form').forEach((n) => n.remove());
+
+  const title =
+    doc.querySelector('h1')?.textContent?.trim() ||
+    doc.querySelector('title')?.textContent?.trim() ||
+    'Live Chapter';
+
+  const container =
+    doc.querySelector('article') ||
+    doc.querySelector('main') ||
+    doc.querySelector('.chapter-content, .entry-content, .reading-content, #chapter-content') ||
+    doc.body;
+
+  const pNodes = Array.from(container?.querySelectorAll('p') ?? []);
+  const paragraphs = pNodes
+    .map((p) => (p.textContent || '').replace(/\s+/g, ' ').trim())
+    .filter((t) => t.length >= 2);
+
+  const fallbackText =
+    paragraphs.length > 0
+      ? paragraphs
+      : (container?.textContent || '')
+          .split(/\n{2,}/)
+          .map((s) => s.replace(/\s+/g, ' ').trim())
+          .filter((s) => s.length >= 2);
+
+  let nextUrl: string | undefined;
+  let prevUrl: string | undefined;
+  for (const a of Array.from(doc.querySelectorAll('a[href]'))) {
+    const label = (a.textContent || '').trim().toLowerCase();
+    const rel = (a.getAttribute('rel') || '').toLowerCase();
+    const href = a.getAttribute('href') || '';
+    if (!href || href.startsWith('#') || href.startsWith('javascript:')) continue;
+    try {
+      const abs = new URL(href, chapterUrl).toString();
+      if (!nextUrl && (rel === 'next' || /\bnext\b|next chapter|→|»/i.test(label))) {
+        nextUrl = abs;
+      }
+      if (!prevUrl && (rel === 'prev' || /\bprev(ious)?\b|prev chapter|←|«/i.test(label))) {
+        prevUrl = abs;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  return {
+    title,
+    paragraphs: fallbackText.length > 0 ? fallbackText : ['No readable chapter text found on this page.'],
+    nextUrl,
+    prevUrl,
+  };
+}
+
+/**
+ * Streams a remote `.epub` directly into an in-memory ArrayBuffer without writing
+ * any bytes to IndexedDB (`localVault.ts`). Caller unpacks with JSZip and releases on close.
+ */
+export async function fetchRemoteEpubArrayBuffer(book: LibraryBook): Promise<{
+  buffer: ArrayBuffer;
+  contentType: string;
+} | null> {
+  let targetUrl = book.streamUrl || book.sourceUrl;
+  if (!targetUrl && book.archiveIdentifier) {
+    targetUrl = (await resolveArchiveDownloadUrl(book.archiveIdentifier, 'EPUB')) ?? undefined;
+  }
+  if (!targetUrl) return null;
+
+  let res = await nativeFetchWithTimeout(targetUrl, { method: 'GET' }, 25000);
+  if (!res.ok && book.archiveIdentifier) {
+    const resolved = await resolveArchiveDownloadUrl(book.archiveIdentifier, 'EPUB');
+    if (resolved && resolved !== targetUrl) {
+      targetUrl = resolved;
+      res = await nativeFetchWithTimeout(targetUrl, { method: 'GET' }, 25000);
+    }
+  }
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} while streaming EPUB.`);
+  }
+  const contentType = res.headers.get('content-type') || 'application/epub+zip';
+  const buffer = await res.arrayBuffer();
+  return { buffer, contentType };
+}
+
 async function fetchServerAudiobooks(primaryUrl: string): Promise<LibraryBook[]> {
   const libsResp = await companionProxy<{
     libraries?: Array<{ id: string; name: string; mediaType?: string }>;
@@ -1870,8 +2074,20 @@ export const libraryService: LibraryService = {
   },
 
   saveLocalLibrary(books: LibraryBook[]) {
-    const localOnly = books.filter((b) => b.location === 'local' || b.cachedLocally);
-    saveLocalJson(LOCAL_LIBRARY_KEY, localOnly);
+    const persistable = books
+      .filter(
+        (b) =>
+          b.location === 'local' ||
+          b.location === 'stream' ||
+          b.storageMode === 'stream' ||
+          b.cachedLocally
+      )
+      .map((b) => ({
+        ...b,
+        // Never duplicate heavy parsed chapters into localStorage
+        chapters: undefined,
+      }));
+    saveLocalJson(LOCAL_LIBRARY_KEY, persistable);
   },
 
   async getSeries(books = []) {
@@ -2162,7 +2378,7 @@ export const queueService: QueueService = {
   },
 };
 
-async function resolveArchiveDownloadUrl(
+export async function resolveArchiveDownloadUrl(
   identifier: string,
   preferredFormat: FileFormat,
   signal?: AbortSignal
@@ -2195,24 +2411,47 @@ async function resolveArchiveDownloadUrl(
   }
 }
 
-async function resolveLibriVoxFirstMp3(
+export async function resolveLibriVoxTracks(
   rssUrl: string,
   signal?: AbortSignal
-): Promise<{ mp3Url: string; trackCount: number } | null> {
+): Promise<{
+  firstUrl: string;
+  tracks: Array<{ id: string; title: string; start: number; end: number; streamUrl: string }>;
+} | null> {
   try {
     const res = await nativeFetchWithTimeout(rssUrl, { method: 'GET', signal }, 10000);
     if (!res.ok) return null;
     const xml = await res.text();
     const doc = new DOMParser().parseFromString(xml, 'application/xml');
-    const enclosures = Array.from(doc.querySelectorAll('enclosure'));
-    const mp3Urls = enclosures
-      .map((el) => el.getAttribute('url'))
-      .filter((u): u is string => Boolean(u && /^https?:\/\//i.test(u)));
-    if (mp3Urls.length === 0) return null;
-    return { mp3Url: mp3Urls[0], trackCount: mp3Urls.length };
+    const items = Array.from(doc.querySelectorAll('item'));
+    const tracks: Array<{ id: string; title: string; start: number; end: number; streamUrl: string }> = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const el = items[i];
+      const url = el.querySelector('enclosure')?.getAttribute('url');
+      if (!url || !/^https?:\/\//i.test(url)) continue;
+      const title = el.querySelector('title')?.textContent?.trim() || `Chapter ${i + 1}`;
+      tracks.push({
+        id: `lv-ch-${i + 1}`,
+        title,
+        start: 0,
+        end: 0,
+        streamUrl: url,
+      });
+    }
+    if (tracks.length === 0) return null;
+    return { firstUrl: tracks[0].streamUrl, tracks };
   } catch {
     return null;
   }
+}
+
+async function resolveLibriVoxFirstMp3(
+  rssUrl: string,
+  signal?: AbortSignal
+): Promise<{ mp3Url: string; trackCount: number } | null> {
+  const res = await resolveLibriVoxTracks(rssUrl, signal);
+  if (!res) return null;
+  return { mp3Url: res.firstUrl, trackCount: res.tracks.length };
 }
 
 async function validateDownloadedBlob(
@@ -2270,6 +2509,7 @@ export async function executeDirectDownload(
   release: SourceReleaseOption | undefined,
   options: {
     signal?: AbortSignal;
+    bookIdOverride?: string;
     onProgress: (progress: number, speedMbps: number, etaLabel: string) => void;
   }
 ): Promise<LibraryBook> {
@@ -2505,7 +2745,7 @@ export async function executeDirectDownload(
   }
 
   const savedBook: LibraryBook = {
-    id: `vault-${item.id}`,
+    id: options.bookIdOverride || `vault-${item.id}`,
     title,
     author,
     kind: item.kind === 'manga' ? 'manga' : item.kind === 'audiobook' ? 'audiobook' : 'book',
@@ -2521,16 +2761,29 @@ export async function executeDirectDownload(
     statusLabel: 'NEW',
     coverTheme: item.coverTheme,
     coverImageUrl: coverDataUrl,
-    streamUrl: resolvedStreamUrl,
+    streamUrl: resolvedStreamUrl || release?.downloadUrl || item.downloadUrl,
+    sourceId: release?.sourceId || item.sourceId,
+    sourceUrl: release?.downloadUrl || release?.audioRssUrl || item.downloadUrl,
+    audioRssUrl: release?.audioRssUrl,
+    archiveIdentifier: release?.archiveIdentifier,
     location: 'local',
+    storageMode: 'offline',
     cachedLocally: true,
     synopsis,
     year: item.year,
     lastOpenedAt: Date.now(),
+    addedAt: Date.now(),
+    updatedAt: Date.now(),
     chapters,
     mangadexMangaId: item.mangadexMangaId,
+    mangadexChapterId: release?.mangadexChapterId,
     serviceSource: item.sourceId === 'mangadex' ? 'mangadex' : 'local',
   };
+
+  const mirroredPath = await mirrorBlobToDeviceFolder(title, format, blob).catch(() => null);
+  if (mirroredPath) {
+    savedBook.localFilePath = mirroredPath;
+  }
 
   await saveVaultBook(savedBook, blob, coverDataUrl?.startsWith('data:') ? coverDataUrl : undefined);
   return savedBook;

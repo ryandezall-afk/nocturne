@@ -4,10 +4,15 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8'));
+
 export default defineConfig(() => {
   return {
     clearScreen: false,
     envPrefix: ['VITE_', 'TAURI_ENV_'],
+    define: {
+      __APP_VERSION__: JSON.stringify(pkg.version || '1.0.6'),
+    },
     plugins: [
       react(),
       tailwindcss(),

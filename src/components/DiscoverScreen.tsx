@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookImage,
   BookOpen,
+  BookmarkPlus,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
   Layers,
   Loader2,
   Lock,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -64,6 +66,12 @@ interface DiscoverScreenProps {
   onDownloadSeries?: (
     entries: Array<{ item: DiscoverItem; release: SourceReleaseOption }>,
     target: QueueOrigin,
+    seriesTitle: string
+  ) => void;
+  onStreamItem?: (item: DiscoverItem, release?: SourceReleaseOption) => void;
+  onAddToLibrary?: (item: DiscoverItem, release?: SourceReleaseOption) => void;
+  onAddSeriesToLibrary?: (
+    entries: Array<{ item: DiscoverItem; release: SourceReleaseOption }>,
     seriesTitle: string
   ) => void;
   onOpenConnectModal: () => void;
@@ -325,6 +333,9 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   library,
   onDownloadItem,
   onDownloadSeries,
+  onStreamItem,
+  onAddToLibrary,
+  onAddSeriesToLibrary,
   onOpenConnectModal,
   onManageSources,
   onNavigateTab,
@@ -522,10 +533,12 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
 
     const inLib = library.find(
       (b) =>
-        b.title.toLowerCase() === item.title.toLowerCase() &&
-        (isConnected || b.cachedLocally)
+        (b.id === item.id ||
+          b.id === `vault-${item.id}` ||
+          b.title.toLowerCase() === item.title.toLowerCase()) &&
+        (isConnected || b.cachedLocally || b.storageMode === 'stream' || b.location === 'stream')
     );
-    if (inLib) return { state: 'library' as const };
+    if (inLib) return { state: 'library' as const, book: inLib };
     return { state: 'available' as const };
   };
 
@@ -1187,7 +1200,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                   <span className="truncate">{reasonSummary}</span>
                 </div>
 
-                {/* Primary One-Tap Smart Download Action + Expandable Sources & Coverage Drawer */}
+                {/* Primary Actions: Read/Listen Now + Download + Add (Series) to Library */}
                 <div className="space-y-2">
                   {status.state === 'queued' ? (
                     <button
@@ -1200,42 +1213,112 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                         In Queue ({Math.round(status.queueItem.progress)}%) · View Transfers
                       </span>
                     </button>
-                  ) : status.state === 'library' ? (
-                    <button
-                      type="button"
-                      onClick={() => onNavigateTab('library')}
-                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-emerald-500/50 dark:border-[#00E676]/50 bg-emerald-500/10 text-emerald-700 dark:text-[#00E676] text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer hover:bg-emerald-500/20 transition-colors"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>In Library · Open</span>
-                    </button>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (requiresServerConnect) {
-                          onOpenConnectModal();
-                        } else {
-                          onDownloadItem(item, routedTarget, bestRelease);
-                        }
-                      }}
-                      className={`w-full min-h-[44px] px-4 py-2.5 rounded-xl text-xs sm:text-[13px] font-bold flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition-transform ${smartButtonClass}`}
-                    >
-                      {requiresServerConnect ? (
-                        <>
-                          <Lock className="w-4 h-4" />
-                          <span>Smart Download · Connect Power of Simple</span>
-                        </>
-                      ) : (
-                        <>
+                    <div className="space-y-2">
+                      {/* Row 1: Read Now / Listen Now + Download */}
+                      <div className="flex items-center gap-2">
+                        {onStreamItem && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (requiresServerConnect) {
+                                onOpenConnectModal();
+                              } else {
+                                onStreamItem(item, bestRelease);
+                              }
+                            }}
+                            className={`flex-1 min-h-[44px] px-3.5 py-2.5 rounded-xl text-xs sm:text-[13px] font-bold flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.985] transition-transform ${
+                              requiresServerConnect
+                                ? 'border border-violet-500/60 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/20'
+                                : isAudio
+                                ? 'grad-emerald text-slate-950 shadow-[0_6px_22px_rgba(0,230,118,0.28)]'
+                                : item.kind === 'manga'
+                                ? 'grad-violet text-white shadow-[0_6px_22px_rgba(127,0,255,0.34)]'
+                                : 'grad-cyan text-slate-950 shadow-[0_6px_22px_rgba(0,242,254,0.25)]'
+                            }`}
+                          >
+                            {requiresServerConnect ? (
+                              <>
+                                <Lock className="w-4 h-4" />
+                                <span>Connect Server</span>
+                              </>
+                            ) : isAudio ? (
+                              <>
+                                <Play className="w-4 h-4 fill-current" />
+                                <span>Listen Now</span>
+                              </>
+                            ) : (
+                              <>
+                                <BookOpen className="w-4 h-4" />
+                                <span>Read Now</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          title={
+                            requiresServerConnect
+                              ? 'Connect Power of Simple Home Server to download'
+                              : `Download to ${routedTarget === 'server' ? 'Home Server' : 'Device'}`
+                          }
+                          onClick={() => {
+                            if (requiresServerConnect) {
+                              onOpenConnectModal();
+                            } else {
+                              onDownloadItem(item, routedTarget, bestRelease);
+                            }
+                          }}
+                          className={`min-h-[44px] px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.985] transition-transform shrink-0 ${
+                            onStreamItem
+                              ? 'border border-cyan-500/55 bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/22'
+                              : `w-full ${smartButtonClass}`
+                          }`}
+                        >
                           <Download className="w-4 h-4" />
-                          <span>Smart Download</span>
-                          <span className="text-[11px] font-mono-tech opacity-80">
-                            · {routedTarget === 'server' ? 'Home Server' : 'Device'}
-                          </span>
-                        </>
-                      )}
-                    </button>
+                          <span>{onStreamItem ? 'Download' : 'Smart Download'}</span>
+                        </button>
+                      </div>
+
+                      {/* Row 2: Add to Library / Add Series to Library (or In Library) */}
+                      {status.state === 'library' ? (
+                        <button
+                          type="button"
+                          onClick={() => onNavigateTab('library')}
+                          className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-emerald-500/50 dark:border-[#00E676]/50 bg-emerald-500/10 text-emerald-700 dark:text-[#00E676] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer hover:bg-emerald-500/20 transition-colors"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>In Library · View Shelf</span>
+                        </button>
+                      ) : (onAddSeriesToLibrary && isSeries) || onAddToLibrary ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const bestBd = visibleBreakdowns.find((b) => b.sourceId === bestSourceId) ?? visibleBreakdowns[0];
+                            const bdLazy = bestBd?.mangadexMangaId ? lazyMangaMap[bestBd.mangadexMangaId] : undefined;
+                            const seriesEntries =
+                              bdLazy && !bdLazy.loading && bdLazy.items.length > 1
+                                ? bdLazy.items
+                                : bestBd && bestBd.items.length > 1
+                                ? bestBd.items
+                                : [];
+                            if (isSeries && seriesEntries.length > 1 && onAddSeriesToLibrary) {
+                              onAddSeriesToLibrary(
+                                seriesEntries.map((ci) => ({ item: ci.discoverItem, release: ci.release })),
+                                item.title
+                              );
+                            } else {
+                              onAddToLibrary?.(item, bestRelease);
+                            }
+                          }}
+                          className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-violet-500/45 bg-violet-500/10 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/20 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <BookmarkPlus className="w-3.5 h-3.5" />
+                          <span>{isSeries ? 'Add Series to Library' : 'Add to Library'}</span>
+                        </button>
+                      ) : null}
+                    </div>
                   )}
 
                   {/* Expandable "Compare Sources (N) v" Drawer Trigger */}
@@ -1447,24 +1530,44 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                                             <span>Queued</span>
                                           </span>
                                         ) : (
-                                          <button
-                                            type="button"
-                                            title={`Download ${ci.title}`}
-                                            onClick={() => {
-                                              if (lockedSource) {
-                                                onOpenConnectModal();
-                                              } else {
-                                                onDownloadItem(
-                                                  ci.discoverItem,
-                                                  sourceTarget,
-                                                  ci.release
-                                                );
-                                              }
-                                            }}
-                                            className="min-w-[32px] min-h-[30px] px-2 rounded-lg border border-cyan-500/45 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-[#00F2FE] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
-                                          >
-                                            <Download className="w-3.5 h-3.5" />
-                                          </button>
+                                          <div className="flex items-center gap-1 shrink-0">
+                                            {onStreamItem && !lockedSource && (
+                                              <button
+                                                type="button"
+                                                title={
+                                                  ci.discoverItem.kind === 'audiobook'
+                                                    ? `Listen to ${ci.title}`
+                                                    : `Read ${ci.title}`
+                                                }
+                                                onClick={() => onStreamItem(ci.discoverItem, ci.release)}
+                                                className="min-w-[32px] min-h-[30px] px-2 rounded-lg border border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-[#00E676] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                                              >
+                                                {ci.discoverItem.kind === 'audiobook' ? (
+                                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                                ) : (
+                                                  <BookOpen className="w-3.5 h-3.5" />
+                                                )}
+                                              </button>
+                                            )}
+                                            <button
+                                              type="button"
+                                              title={`Download ${ci.title}`}
+                                              onClick={() => {
+                                                if (lockedSource) {
+                                                  onOpenConnectModal();
+                                                } else {
+                                                  onDownloadItem(
+                                                    ci.discoverItem,
+                                                    sourceTarget,
+                                                    ci.release
+                                                  );
+                                                }
+                                              }}
+                                              className="min-w-[32px] min-h-[30px] px-2 rounded-lg border border-cyan-500/45 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-[#00F2FE] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                                            >
+                                              <Download className="w-3.5 h-3.5" />
+                                            </button>
+                                          </div>
                                         )}
                                       </div>
                                     );

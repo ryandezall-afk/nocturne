@@ -33,13 +33,29 @@ import {
   libraryService,
   loadPersistedLocalSources,
   queueService,
+  resolveArchiveDownloadUrl,
+  resolveLibriVoxTracks,
   storageService,
 } from './services/api';
 import {
   clearVaultCategory,
+  deleteVaultBlobOnly,
   deleteVaultBook,
   getVaultBlob,
 } from './services/localVault';
+import {
+  createStreamLibraryBook,
+  libraryBookToCloudInput,
+  mergeLibraryWithCloud,
+  toggleBookToOffline,
+  toggleBookToOnline,
+} from './services/librarySync';
+import { relinkDeviceFolderFiles } from './services/deviceFolder';
+import {
+  checkForAppUpdate,
+  shouldRunAutoUpdateCheck,
+  type AppUpdateInfo,
+} from './lib/updates';
 import {
   addNocturneBookmark,
   deleteNocturneBookmark,
@@ -48,7 +64,9 @@ import {
   listNocturneBookmarks,
   listNocturneProgress,
   onAuthStateChange,
+  syncNocturneLibrary,
   syncPreferences,
+  upsertNocturneLibraryItem,
   upsertNocturneProgress,
   type EcosystemConnectionState,
 } from './lib/ecosystem';
@@ -178,7 +196,35 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(initialPrefs.bookmarks);
 
   const [activeReaderBookId, setActiveReaderBookId] = useState<string | null>(null);
+  const [ephemeralReaderBook, setEphemeralReaderBook] = useState<LibraryBook | null>(null);
+  const [ephemeralAudioBook, setEphemeralAudioBook] = useState<LibraryBook | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const libraryRef = useRef<LibraryBook[]>([]);
+  libraryRef.current = library;
+
+  // In-app GitHub Releases updater state
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  const handleCheckUpdates = useCallback(async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await checkForAppUpdate();
+      if (res.info) setUpdateInfo(res.info);
+      if (res.error) setUpdateError(res.error);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  // Throttled automatic update check on app launch
+  useEffect(() => {
+    if (shouldRunAutoUpdateCheck()) {
+      void handleCheckUpdates();
+    }
+  }, [handleCheckUpdates]);
 
   const [audioPlayer, setAudioPlayer] = useState<AudioPlayerState>({
     activeBookId: null,
@@ -199,11 +245,14 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Sync cloud profile preferences & Nocturne progress/bookmarks whenever signed in
+  // Sync cloud profile preferences, persistent Nocturne library, progress & bookmarks whenever signed in
+  // Works for BOTH `cloud_synced` (no server) AND `server_connected` users.
   const syncCloudStateFromSupabase = useCallback(async () => {
     try {
-      const [profile, progressRows, cloudBookmarks] = await Promise.all([
+      const localCloudInputs = libraryRef.current.map(libraryBookToCloudInput);
+      const [profile, cloudLibraryRows, progressRows, cloudBookmarks] = await Promise.all([
         getProfile().catch(() => null),
+        syncNocturneLibrary(localCloudInputs).catch(() => []),
         listNocturneProgress().catch(() => []),
         listNocturneBookmarks().catch(() => []),
       ]);
@@ -216,16 +265,20 @@ export default function App() {
         }));
       }
 
-      if (progressRows.length > 0) {
+      if (cloudLibraryRows.length > 0 || progressRows.length > 0) {
         const progressByKey = new Map(progressRows.map((row) => [row.item_key, row]));
-        setLibrary((prev) =>
-          prev.map((book) => {
+        setLibrary((prev) => {
+          const merged =
+            cloudLibraryRows.length > 0
+              ? mergeLibraryWithCloud(prev, cloudLibraryRows)
+              : prev;
+          return merged.map((book) => {
             const match = progressByKey.get(book.id);
             if (!match) return book;
-            const pct = Math.round(match.percent_complete);
+            const pct = Math.max(book.progress ?? 0, Math.round(match.percent_complete));
             const sec =
               book.kind === 'audiobook' && match.current_location
-                ? Number(match.current_location) || book.currentSeconds
+                ? Math.max(book.currentSeconds ?? 0, Number(match.current_location) || 0)
                 : book.currentSeconds;
             return {
               ...book,
@@ -240,8 +293,8 @@ export default function App() {
                   ? `${pct}% LISTENED`
                   : `${pct}% READ`,
             };
-          })
-        );
+          });
+        });
       }
 
       if (cloudBookmarks.length > 0) {
@@ -326,16 +379,26 @@ export default function App() {
         sourcesRef.current = srcs;
         setSources(srcs);
         setPresets(presetList);
-        setLibrary(lib);
-        const ser = await libraryService.getSeries(lib);
+
+        // Auto-scan persistent Documents/Nocturne folder on Tauri native startup to relink downloads after reinstall
+        const folderScan = await relinkDeviceFolderFiles(lib).catch(() => ({
+          updatedLibrary: lib,
+          relinkedCount: 0,
+          importedCount: 0,
+        }));
+        const hydratedLib = folderScan.updatedLibrary;
+        setLibrary(hydratedLib);
+        const ser = await libraryService.getSeries(hydratedLib);
         if (!cancelled) setSeries(ser);
         setQueue(q);
         setStorageSnapshot(snap);
 
-        const firstLocalAudio = lib.find(
-          (b) => b.kind === 'audiobook' && (b.cachedLocally || b.location === 'local')
+        const firstLocalAudio = hydratedLib.find(
+          (b) =>
+            b.kind === 'audiobook' &&
+            (b.cachedLocally || b.location === 'local' || b.location === 'stream' || b.storageMode === 'stream')
         );
-        const firstAnyAudio = lib.find((b) => b.kind === 'audiobook');
+        const firstAnyAudio = hydratedLib.find((b) => b.kind === 'audiobook');
         setAudioPlayer((p) => ({
           ...p,
           activeBookId: p.activeBookId ?? firstLocalAudio?.id ?? firstAnyAudio?.id ?? null,
@@ -515,12 +578,21 @@ export default function App() {
   );
 
   const activeAudioTrack = useMemo(() => {
+    if (ephemeralAudioBook && audioPlayer.activeBookId === ephemeralAudioBook.id) {
+      return ephemeralAudioBook;
+    }
     const visible =
       connectionMode === 'connected'
         ? audiobooks
-        : audiobooks.filter((b) => b.cachedLocally || b.location === 'local');
+        : audiobooks.filter(
+            (b) =>
+              b.cachedLocally ||
+              b.location === 'local' ||
+              b.location === 'stream' ||
+              b.storageMode === 'stream'
+          );
     return visible.find((b) => b.id === audioPlayer.activeBookId) ?? visible[0] ?? null;
-  }, [audiobooks, audioPlayer.activeBookId, connectionMode]);
+  }, [audiobooks, audioPlayer.activeBookId, connectionMode, ephemeralAudioBook]);
 
   // Real HTML5 <audio> + HLS.js Playback Engine
   useEffect(() => {
@@ -552,13 +624,43 @@ export default function App() {
     void (async () => {
       let srcUrl: string | null = activeAudioTrack.streamUrl ?? null;
 
-      // 1. Prefer local IndexedDB blob if cached locally
+      // 1. Prefer local IndexedDB blob if cached locally (writes 0 bytes when streaming)
       const vaultBlob = await getVaultBlob(activeAudioTrack.id);
       if (vaultBlob) {
         createdObjUrl = URL.createObjectURL(vaultBlob);
         srcUrl = createdObjUrl;
+      } else if (
+        activeAudioTrack.audioRssUrl &&
+        (!srcUrl || srcUrl === activeAudioTrack.audioRssUrl || srcUrl.includes('/rss/'))
+      ) {
+        // 2. Direct zero-storage LibriVox RSS chapter stream
+        const lv = await resolveLibriVoxTracks(activeAudioTrack.audioRssUrl);
+        if (lv && !cancelled) {
+          const chIdx = Math.max(0, (activeAudioTrack.currentChapter ?? 1) - 1);
+          srcUrl = lv.tracks[chIdx]?.streamUrl || lv.firstUrl;
+          const patchTrack = (b: LibraryBook): LibraryBook =>
+            b.id === activeAudioTrack.id
+              ? {
+                  ...b,
+                  streamUrl: srcUrl ?? b.streamUrl,
+                  audioChapters: lv.tracks,
+                  totalChapters: lv.tracks.length,
+                }
+              : b;
+          setLibrary((prev) => prev.map(patchTrack));
+          setEphemeralAudioBook((prev) => (prev ? patchTrack(prev) : null));
+        }
+      } else if (!srcUrl && activeAudioTrack.archiveIdentifier) {
+        // 3. Direct zero-storage Internet Archive audio stream
+        const archiveUrl = await resolveArchiveDownloadUrl(
+          activeAudioTrack.archiveIdentifier,
+          activeAudioTrack.format
+        );
+        if (archiveUrl && !cancelled) {
+          srcUrl = archiveUrl;
+        }
       } else if (!srcUrl && activeAudioTrack.audiobookshelfItemId) {
-        // 2. Fetch Audiobookshelf stream URL (with stream_token & Range support)
+        // 4. Fetch Audiobookshelf stream URL (with stream_token & HTTP Range seeking)
         const playback = await fetchAudiobookshelfPlayback(activeAudioTrack.audiobookshelfItemId);
         srcUrl = playback.streamUrl;
         if (!cancelled && (playback.chapters.length > 0 || playback.durationSeconds)) {
@@ -712,8 +814,12 @@ export default function App() {
   );
 
   const activeReaderBook = useMemo(
-    () => library.find((b) => b.id === activeReaderBookId) ?? null,
-    [library, activeReaderBookId]
+    () =>
+      library.find((b) => b.id === activeReaderBookId) ??
+      (ephemeralReaderBook && ephemeralReaderBook.id === activeReaderBookId
+        ? ephemeralReaderBook
+        : null),
+    [library, activeReaderBookId, ephemeralReaderBook]
   );
 
   // Live Smart Search handler (Progressive streaming + abort cancellation + category pruning)
@@ -1433,6 +1539,9 @@ export default function App() {
           const filtered = prev.filter((b) => b.id !== savedBook.id);
           return [savedBook, ...filtered];
         });
+        if (ecosystemState !== 'standalone') {
+          void upsertNocturneLibraryItem(libraryBookToCloudInput(savedBook)).catch(() => {});
+        }
         const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
         setStorageSnapshot(snap);
         pushToast({
@@ -1515,6 +1624,263 @@ export default function App() {
       actionLabel: 'View Queue',
       onAction: () => setActiveTab('queue'),
     });
+  };
+
+  // Zero-storage immediate streaming ("Read Now" / "Listen Now") from Discover
+  const handleStreamDiscoverItem = (
+    item: DiscoverItem,
+    release?: SourceReleaseOption
+  ) => {
+    const existing = library.find(
+      (b) => b.id === item.id || b.id === `vault-${item.id}`
+    );
+    const streamBook = existing ?? createStreamLibraryBook(item, release);
+
+    if (streamBook.kind === 'audiobook') {
+      if (!existing) {
+        setEphemeralAudioBook(streamBook);
+      }
+      loadedAudioIdRef.current = null;
+      setAudioPlayer((p) => ({
+        ...p,
+        activeBookId: streamBook.id,
+        isPlaying: true,
+      }));
+      pushToast({
+        message: 'Streaming Audiobook',
+        detail: `${streamBook.title} · Zero local storage used`,
+        tone: 'emerald',
+      });
+      return;
+    }
+
+    if (!existing) {
+      setEphemeralReaderBook(streamBook);
+    }
+    setActiveReaderBookId(streamBook.id);
+  };
+
+  // Add lightweight Online (`storageMode: 'stream'`) item to Library/Audio without downloading media
+  const handleAddToLibrary = (
+    item: DiscoverItem,
+    release?: SourceReleaseOption
+  ) => {
+    const existing = library.find(
+      (b) =>
+        b.id === item.id ||
+        b.id === `vault-${item.id}` ||
+        b.title.trim().toLowerCase() === item.title.trim().toLowerCase()
+    );
+    if (existing) {
+      pushToast({
+        message: 'Already in Library',
+        detail: existing.title,
+        tone: 'cyan',
+      });
+      return;
+    }
+    const streamBook = createStreamLibraryBook(item, release);
+    setLibrary((prev) => [streamBook, ...prev]);
+    if (ecosystemState !== 'standalone') {
+      void upsertNocturneLibraryItem(libraryBookToCloudInput(streamBook)).catch(() => {});
+    }
+    pushToast({
+      message:
+        streamBook.kind === 'audiobook'
+          ? 'Added to Audio (☁️ Online)'
+          : 'Added to Library (☁️ Online)',
+      detail: `${streamBook.title} · Stream anytime or download for offline`,
+      tone: 'emerald',
+      actionLabel: streamBook.kind === 'audiobook' ? 'Open Audio' : 'Open Library',
+      onAction: () => setActiveTab(streamBook.kind === 'audiobook' ? 'audio' : 'library'),
+    });
+  };
+
+  // Add all items in a grouped series as lightweight Online (`storageMode: 'stream'`) entries
+  const handleAddSeriesToLibrary = (
+    entries: Array<{ item: DiscoverItem; release: SourceReleaseOption }>,
+    seriesTitle: string
+  ) => {
+    const existingKeys = new Set(
+      library.map((b) => b.title.trim().toLowerCase())
+    );
+    const additions: LibraryBook[] = [];
+    for (const entry of entries) {
+      const key = entry.item.title.trim().toLowerCase();
+      if (existingKeys.has(key)) continue;
+      existingKeys.add(key);
+      additions.push(createStreamLibraryBook(entry.item, entry.release));
+    }
+    if (additions.length === 0) {
+      pushToast({
+        message: 'Series already in Library',
+        detail: seriesTitle,
+        tone: 'cyan',
+      });
+      return;
+    }
+    setLibrary((prev) => [...additions, ...prev]);
+    if (ecosystemState !== 'standalone') {
+      for (const b of additions) {
+        void upsertNocturneLibraryItem(libraryBookToCloudInput(b)).catch(() => {});
+      }
+    }
+    pushToast({
+      message: `Added ${additions.length} titles from ${seriesTitle}`,
+      detail: 'Saved as ☁️ Online — stream anytime or download for offline',
+      tone: 'emerald',
+      actionLabel: 'Open Library',
+      onAction: () => setActiveTab('library'),
+    });
+  };
+
+  // Flip an ☁️ Online Library/Audio item to 📱 Offline by downloading it locally
+  const handleDownloadForOffline = (book: LibraryBook) => {
+    const syntheticRelease: SourceReleaseOption = {
+      id: `rel-offline-${book.id}`,
+      sourceId: book.sourceId || book.serviceSource || 'direct',
+      sourceName: book.sourceId || 'Direct',
+      sourceTier: 'direct',
+      format: book.format,
+      sizeLabel: book.sizeLabel,
+      sizeMb: book.sizeMb,
+      durationLabel: book.durationLabel,
+      isDirect: true,
+      downloadUrl: book.sourceUrl || book.streamUrl,
+      mangadexChapterId: book.mangadexChapterId,
+      audioRssUrl: book.audioRssUrl,
+      archiveIdentifier: book.archiveIdentifier,
+    };
+    const syntheticItem: DiscoverItem = {
+      id: book.id,
+      title: book.title,
+      author: book.author,
+      kind: book.kind,
+      format: book.format,
+      sizeLabel: book.sizeLabel,
+      sizeMb: book.sizeMb,
+      durationLabel: book.durationLabel,
+      sourceId: syntheticRelease.sourceId,
+      sourceName: syntheticRelease.sourceName,
+      sourceTier: 'direct',
+      sourcesCount: 1,
+      seeds: 0,
+      coverTheme: book.coverTheme,
+      coverImageUrl: book.coverImageUrl,
+      downloadUrl: book.sourceUrl || book.streamUrl,
+      mangadexMangaId: book.mangadexMangaId,
+      synopsis: book.synopsis,
+      year: book.year,
+      releases: [syntheticRelease],
+    };
+
+    const queueItem = queueService.buildQueueItem(syntheticItem, 'device', false, syntheticRelease);
+    setQueue((prev) => [queueItem, ...prev]);
+    pushToast({
+      message: 'Downloading for Offline',
+      detail: `${book.title} (${book.format})`,
+      tone: 'cyan',
+    });
+
+    const controller = new AbortController();
+    downloadAbortRef.current.set(queueItem.id, controller);
+
+    void executeDirectDownload(syntheticItem, syntheticRelease, {
+      signal: controller.signal,
+      bookIdOverride: book.id,
+      onProgress: (progress, speedMbps, etaLabel) => {
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === queueItem.id
+              ? { ...q, status: 'downloading', progress, speedMbps, etaLabel }
+              : q
+          )
+        );
+      },
+    })
+      .then(async (savedBook) => {
+        downloadAbortRef.current.delete(queueItem.id);
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === queueItem.id
+              ? { ...q, status: 'completed', progress: 100, speedMbps: 0, etaLabel: 'Saved' }
+              : q
+          )
+        );
+        setLibrary((prev) =>
+          prev.map((b) =>
+            b.id === book.id
+              ? toggleBookToOffline(b, {
+                  sizeMb: savedBook.sizeMb,
+                  sizeLabel: savedBook.sizeLabel,
+                  coverImageUrl: savedBook.coverImageUrl || b.coverImageUrl,
+                  durationSeconds: savedBook.durationSeconds ?? b.durationSeconds,
+                  localFilePath: savedBook.localFilePath,
+                })
+              : b
+          )
+        );
+        const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
+        setStorageSnapshot(snap);
+        pushToast({
+          message: 'Ready Offline (📱)',
+          detail: `${book.title} saved to device vault`,
+          tone: 'emerald',
+        });
+      })
+      .catch((err) => {
+        downloadAbortRef.current.delete(queueItem.id);
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === queueItem.id
+              ? { ...q, status: 'paused', speedMbps: 0, etaLabel: 'Error' }
+              : q
+          )
+        );
+        pushToast({
+          message: 'Offline download failed',
+          detail: err instanceof Error ? err.message : 'Unable to fetch file.',
+          tone: 'amber',
+        });
+      });
+  };
+
+  // Flip a 📱 Offline item back to ☁️ Online by deleting its heavy local blob while preserving Library entry & progress
+  const handleRemoveDownloadKeepInLibrary = (bookId: string) => {
+    void deleteVaultBlobOnly(bookId).then(async () => {
+      const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
+      setStorageSnapshot(snap);
+    });
+    setLibrary((prev) =>
+      prev.map((b) => (b.id === bookId ? toggleBookToOnline(b) : b))
+    );
+    pushToast({
+      message: 'Removed local download',
+      detail: 'Kept in Library as ☁️ Online with your progress intact.',
+      tone: 'cyan',
+    });
+  };
+
+  // Manual "Scan Device Folder" (Documents/Nocturne) handler for Settings -> Storage
+  const handleScanDeviceFolder = async () => {
+    const res = await relinkDeviceFolderFiles(libraryRef.current);
+    if (res.relinkedCount > 0 || res.importedCount > 0) {
+      setLibrary(res.updatedLibrary);
+      setSeries(await libraryService.getSeries(res.updatedLibrary));
+      const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
+      setStorageSnapshot(snap);
+      pushToast({
+        message: 'Device folder scan complete',
+        detail: `Relinked ${res.relinkedCount} offline file${res.relinkedCount === 1 ? '' : 's'} · Imported ${res.importedCount} new`,
+        tone: 'emerald',
+      });
+    } else {
+      pushToast({
+        message: 'Documents/Nocturne scanned',
+        detail: 'All detected offline files are already linked in your Library.',
+        tone: 'cyan',
+      });
+    }
   };
 
   const handleOpenBook = (book: LibraryBook) => {
@@ -1692,39 +2058,52 @@ export default function App() {
 
   const handleAudioSelectChapter = useCallback(
     (bookId: string, chapterNum: number) => {
-      const targetBook = library.find((b) => b.id === bookId);
+      const targetBook =
+        library.find((b) => b.id === bookId) ??
+        (ephemeralAudioBook?.id === bookId ? ephemeralAudioBook : undefined);
       if (targetBook) {
         const total = targetBook.durationSeconds ?? 36000;
         const ch = targetBook.audioChapters?.[chapterNum - 1];
         const count = targetBook.totalChapters ?? 18;
-        const sec = ch
-          ? Math.floor(ch.start)
-          : Math.floor(((chapterNum - 1) / count) * total);
-        if (audioRef.current && audioPlayer.activeBookId === bookId) {
-          audioRef.current.currentTime = sec;
-        }
-      }
-      setLibrary((prev) =>
-        prev.map((b) => {
-          if (b.id !== bookId) return b;
-          const total = b.durationSeconds ?? 36000;
-          const ch = b.audioChapters?.[chapterNum - 1];
-          const count = b.totalChapters ?? 18;
+        if (ch?.streamUrl && audioRef.current && audioPlayer.activeBookId === bookId) {
+          audioRef.current.src = ch.streamUrl;
+          audioRef.current.currentTime = 0;
+          if (audioPlayer.isPlaying) {
+            void audioRef.current.play().catch(() => {});
+          }
+        } else {
           const sec = ch
             ? Math.floor(ch.start)
             : Math.floor(((chapterNum - 1) / count) * total);
-          const pct = Math.round((sec / total) * 100);
-          return {
-            ...b,
-            currentChapter: chapterNum,
-            currentSeconds: sec,
-            progress: pct,
-            statusLabel: `${pct}% LISTENED`,
-          };
-        })
-      );
+          if (audioRef.current && audioPlayer.activeBookId === bookId) {
+            audioRef.current.currentTime = sec;
+          }
+        }
+      }
+      const applyChapter = (b: LibraryBook): LibraryBook => {
+        if (b.id !== bookId) return b;
+        const total = b.durationSeconds ?? 36000;
+        const ch = b.audioChapters?.[chapterNum - 1];
+        const count = b.totalChapters ?? 18;
+        const sec = ch?.streamUrl
+          ? 0
+          : ch
+          ? Math.floor(ch.start)
+          : Math.floor(((chapterNum - 1) / count) * total);
+        const pct = Math.round((sec / total) * 100);
+        return {
+          ...b,
+          currentChapter: chapterNum,
+          currentSeconds: sec,
+          streamUrl: ch?.streamUrl || b.streamUrl,
+          progress: pct,
+          statusLabel: `${pct}% LISTENED`,
+        };
+      };
+      setLibrary((prev) => prev.map(applyChapter));
+      setEphemeralAudioBook((prev) => (prev ? applyChapter(prev) : null));
     },
-    [library, audioPlayer.activeBookId]
+    [library, ephemeralAudioBook, audioPlayer.activeBookId, audioPlayer.isPlaying]
   );
 
   return (
@@ -1749,6 +2128,9 @@ export default function App() {
         onAudioSetSleepTimer={handleAudioSetSleepTimer}
         onAudioSelectChapter={handleAudioSelectChapter}
         onTogglePinOffline={handleTogglePinOffline}
+        onDownloadForOffline={handleDownloadForOffline}
+        onRemoveDownloadKeepInLibrary={handleRemoveDownloadKeepInLibrary}
+        hasAppUpdate={Boolean(updateInfo?.hasUpdate)}
       >
         {activeTab === 'discover' && (
           <DiscoverScreen
@@ -1768,6 +2150,9 @@ export default function App() {
             library={library}
             onDownloadItem={handleDownloadDiscoverItem}
             onDownloadSeries={handleDownloadSeries}
+            onStreamItem={handleStreamDiscoverItem}
+            onAddToLibrary={handleAddToLibrary}
+            onAddSeriesToLibrary={handleAddSeriesToLibrary}
             onOpenConnectModal={() => setConnectModalOpen(true)}
             onManageSources={() => setSourceManagerModalOpen(true)}
             onNavigateTab={(tab) => setActiveTab(tab)}
@@ -1790,6 +2175,9 @@ export default function App() {
             onImportFile={async (input) => {
               const created = await libraryService.createImportedBook(input);
               setLibrary((prev) => [created, ...prev]);
+              if (ecosystemState !== 'standalone') {
+                void upsertNocturneLibraryItem(libraryBookToCloudInput(created)).catch(() => {});
+              }
               pushToast({
                 message: 'Imported to On-Device Vault',
                 detail: `${created.title} (${created.format})`,
@@ -1797,6 +2185,8 @@ export default function App() {
               });
             }}
             onTogglePinOffline={handleTogglePinOffline}
+            onDownloadForOffline={handleDownloadForOffline}
+            onRemoveDownloadKeepInLibrary={handleRemoveDownloadKeepInLibrary}
             onMarkFinished={(bookId) => {
               setLibrary((prev) =>
                 prev.map((b) => {
@@ -1867,6 +2257,9 @@ export default function App() {
                 file,
               });
               setLibrary((prev) => [created, ...prev]);
+              if (ecosystemState !== 'standalone') {
+                void upsertNocturneLibraryItem(libraryBookToCloudInput(created)).catch(() => {});
+              }
               setAudioPlayer((p) => ({ ...p, activeBookId: created.id, isPlaying: true }));
               pushToast({
                 message: 'Audiobook imported locally',
@@ -1875,6 +2268,8 @@ export default function App() {
               });
             }}
             onTogglePinOffline={handleTogglePinOffline}
+            onDownloadForOffline={handleDownloadForOffline}
+            onRemoveDownloadKeepInLibrary={handleRemoveDownloadKeepInLibrary}
             onOpenConnectModal={() => setConnectModalOpen(true)}
           />
         )}
@@ -2031,6 +2426,18 @@ export default function App() {
               });
             }}
             onExportBackup={handleExportBackup}
+            onScanDeviceFolder={handleScanDeviceFolder}
+            updateInfo={updateInfo}
+            updateError={updateError}
+            checkingUpdate={checkingUpdate}
+            onCheckUpdates={handleCheckUpdates}
+            onUpdateNotice={(ok, message) =>
+              pushToast({
+                message: ok ? 'App Update' : 'Update Notice',
+                detail: message,
+                tone: ok ? 'emerald' : 'amber',
+              })
+            }
             onSyncNow={async () => {
               const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
               setStorageSnapshot(snap);

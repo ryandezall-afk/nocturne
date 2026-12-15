@@ -193,6 +193,38 @@ export async function deleteVaultBook(id: string): Promise<void> {
   }
 }
 
+/**
+ * Deletes only the heavy binary file blob for a book while preserving its
+ * lightweight Library entry & progress (flips the book from Offline back to Online).
+ */
+export async function deleteVaultBlobOnly(id: string): Promise<void> {
+  try {
+    const db = await openVaultDb();
+    const readTx = db.transaction(STORE_BOOKS, 'readonly');
+    const existing = await reqPromise<LibraryBook | undefined>(readTx.objectStore(STORE_BOOKS).get(id));
+
+    const tx = db.transaction([STORE_BLOBS, STORE_BOOKS], 'readwrite');
+    tx.objectStore(STORE_BLOBS).delete(id);
+    if (existing) {
+      tx.objectStore(STORE_BOOKS).put({
+        ...existing,
+        cachedLocally: false,
+        storageMode: 'stream',
+        location:
+          existing.location === 'both'
+            ? 'server'
+            : existing.location === 'local'
+            ? 'stream'
+            : existing.location,
+        chapters: undefined,
+      });
+    }
+    await txDone(tx);
+  } catch {
+    // ignore
+  }
+}
+
 export async function getVaultStorageBreakdown(): Promise<VaultStorageBreakdown> {
   try {
     const db = await openVaultDb();

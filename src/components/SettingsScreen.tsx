@@ -5,15 +5,20 @@ import {
   CheckCircle2,
   ChevronRight,
   Cloud,
+  Download,
+  Eye,
+  EyeOff,
   HardDrive,
   LogOut,
   Monitor,
   Moon,
   QrCode,
+  RefreshCw,
   Server,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   Type,
   Wifi,
@@ -33,11 +38,19 @@ import {
   TextSizeScale,
 } from '../types/nocturne';
 import type { EcosystemConnectionState } from '../lib/ecosystem';
+import {
+  CURRENT_APP_VERSION,
+  detectPlatform,
+  installUpdateInApp,
+  platformDisplayName,
+  type AppUpdateInfo,
+} from '../lib/updates';
+import { platformFeatures } from '../lib/platform';
 import { CreateSourceInput } from '../services/api';
 import { StorageScreen } from './StorageScreen';
 import { SourcesManager } from './SourcesManager';
 
-export type SettingsSubTab = 'general' | 'sources' | 'storage' | 'power-of-simple';
+export type SettingsSubTab = 'general' | 'sources' | 'storage' | 'power-of-simple' | 'updates';
 
 interface SettingsScreenProps {
   connectionMode: ConnectionMode;
@@ -74,7 +87,13 @@ interface SettingsScreenProps {
   onCleanUpFiles: () => void;
   onExportBackup: () => void;
   onSyncNow: () => void;
+  onScanDeviceFolder?: () => Promise<void>;
   onOpenBook: (book: LibraryBook) => void;
+  updateInfo: AppUpdateInfo | null;
+  updateError: string | null;
+  checkingUpdate: boolean;
+  onCheckUpdates: () => Promise<void>;
+  onUpdateNotice?: (ok: boolean, message: string) => void;
   initialSubTab?: SettingsSubTab;
 }
 
@@ -86,22 +105,39 @@ const TEXT_SIZE_OPTIONS: { id: TextSizeScale; label: string }[] = [
   { id: 'xlarge', label: 'Extra Large' },
 ];
 
+const FREE_ACCOUNT_BENEFITS = [
+  {
+    title: 'Automatic Cloud Library & Progress Sync',
+    detail:
+      'Back up your entire Library, reading/listening spot, bookmarks, custom sources, and theme/text preferences automatically.',
+  },
+  {
+    title: 'Safe Across Devices, Updates & Reinstalls',
+    detail:
+      'Keep your library and reading spot intact across phones, tablets, in-place app updates, and fresh reinstalls.',
+  },
+  {
+    title: 'One Unified Power of Simple Login',
+    detail:
+      'Sign in once across all Power of Simple ecosystem apps with Quick Phone Sign-In QR support.',
+  },
+];
+
 const SERVER_SUPERPOWERS = [
   {
-    title: 'VPN-Protected Readarr & Private Trackers',
-    detail: 'Route torrent & usenet acquisitions exclusively through your Home Server ProtonVPN killswitch.',
+    title: 'Stream Massive M4B Audiobooks & Manga',
+    detail:
+      'Stream directly from your Home Server (Audiobookshelf, Kavita / Komga) without filling phone storage.',
   },
   {
-    title: 'Zero-Storage Audiobookshelf Streaming',
-    detail: 'Stream your complete M4B audiobook library with synced chapter positions across every device.',
+    title: 'VPN-Protected Torrents & Private Trackers',
+    detail:
+      'Unlock Readarr, Prowlarr, and qBittorrent behind ProtonVPN running 24/7 in the background.',
   },
   {
-    title: 'Multi-TB Offloading & Auto-Cache',
-    detail: 'Keep active reads pinned locally and offload finished manga volumes automatically to /mnt/media.',
-  },
-  {
-    title: 'Single Session Token — Zero Manual API Keys',
-    detail: 'Power of Simple auto-provisions Readarr, Audiobookshelf, and qBittorrent with one login.',
+    title: 'Automatic /mnt/media Offloading',
+    detail:
+      'Keep active reads pinned locally and offload finished downloads to your server drive automatically.',
   },
 ];
 
@@ -136,7 +172,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onCleanUpFiles,
   onExportBackup,
   onSyncNow,
+  onScanDeviceFolder,
   onOpenBook,
+  updateInfo,
+  updateError,
+  checkingUpdate,
+  onCheckUpdates,
+  onUpdateNotice,
   initialSubTab = 'general',
 }) => {
   const isConnected = connectionMode === 'connected' && !!session;
@@ -147,8 +189,24 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [serverUrl, setServerUrl] = useState(session?.serverUrl ?? '');
   const [username, setUsername] = useState(accountEmail ?? '');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+
+  const canSelfUpdate = platformFeatures.supportsSelfUpdateUI();
+  const platformLabel = platformDisplayName(detectPlatform());
+
+  const handleInstallUpdate = async () => {
+    if (!canSelfUpdate || !updateInfo) return;
+    setInstallingUpdate(true);
+    try {
+      const res = await installUpdateInApp(updateInfo);
+      onUpdateNotice?.(res.ok, res.message);
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
 
   const activeSourcesCount = sources.filter(
     (s) => s.enabled && (s.tier === 'direct' || isConnected)
@@ -204,7 +262,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             App Settings
           </h1>
           <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
-            v1.0.3 · Standalone-First · Power of Simple Companion
+            v{CURRENT_APP_VERSION} · Standalone-First · Power of Simple Companion
           </p>
         </div>
 
@@ -217,6 +275,30 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <span>{isConnected ? 'Mode Switcher' : 'Quick Phone Sign-In'}</span>
         </button>
       </div>
+
+      {/* Update Available Banner */}
+      {canSelfUpdate && updateInfo?.hasUpdate && activeTab !== 'updates' && (
+        <section className="glass-panel-elevated rounded-2xl p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 border border-cyan-500/55 bg-cyan-500/8">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Sparkles className="w-4 h-4 text-cyan-600 dark:text-[#00F2FE] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                Update Available (v{updateInfo.latestVersion})
+              </p>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                Installed: v{CURRENT_APP_VERSION} · Tap to view release notes &amp; install
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('updates')}
+            className="min-h-[36px] px-3.5 rounded-xl grad-cyan text-slate-950 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            View Update
+          </button>
+        </section>
+      )}
 
       {/* Unified Status Banner */}
       <section className="glass-panel-elevated rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-cyan-500/30">
@@ -233,15 +315,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {isConnected
                 ? `Power of Simple · ${session.username}`
                 : isCloudSynced
-                ? `Cloud Synced · ${accountEmail || 'Ecosystem Account'}`
+                ? `Cloud Synced · ${accountEmail || 'Power of Simple Account'}`
                 : 'Nocturne Standalone Mode'}
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isConnected
-                ? `${session.serverUrl} · All server services auto-synced`
+                ? `${session.serverUrl} · Cloud sync + Home Server services active`
                 : isCloudSynced
-                ? 'Theme, progress & bookmarks synced · Link a Home Server to unlock streaming'
-                : 'Using direct on-device downloads & local vault storage'}
+                ? 'Library, progress, bookmarks & sources backed up for free · Home Server optional'
+                : 'On-device vault active · Sign in for free cloud backup (no server required)'}
             </p>
           </div>
         </div>
@@ -254,33 +336,43 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               : 'text-cyan-600 dark:text-[#00F2FE]'
           }`}
         >
-          {isConnected ? `Live · ${session.latencyMs}ms` : isCloudSynced ? 'Cloud Synced' : 'On-Device Only'}
+          {isConnected ? `Live · ${session.latencyMs}ms` : isCloudSynced ? 'Free Cloud Sync' : 'On-Device Only'}
         </span>
       </section>
 
-      {/* Scrollable Pill Bar: General | Sources | Storage | Server */}
+      {/* Scrollable Pill Bar: General | Sources | Storage | Account | Updates */}
       <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
         {(
           [
             { id: 'general', label: 'General' },
             { id: 'sources', label: 'Sources' },
             { id: 'storage', label: 'Storage' },
-            { id: 'power-of-simple', label: 'Server' },
+            { id: 'power-of-simple', label: 'Account' },
+            ...(canSelfUpdate ? [{ id: 'updates' as const, label: 'Updates' }] : []),
           ] as const
         ).map((tab) => {
           const active = activeTab === tab.id;
+          const showUpdateDot = tab.id === 'updates' && Boolean(updateInfo?.hasUpdate);
           return (
             <button
               key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`min-h-[40px] px-4 py-2 rounded-full text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 border ${
+              onClick={() => {
+                setActiveTab(tab.id);
+                if (tab.id === 'updates' && !updateInfo && !checkingUpdate) {
+                  void onCheckUpdates();
+                }
+              }}
+              className={`min-h-[40px] px-4 py-2 rounded-full text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 border inline-flex items-center gap-1.5 ${
                 active
                   ? 'bg-cyan-500/18 dark:bg-[#1E264D] text-cyan-700 dark:text-[#00F2FE] border-cyan-500/60 dark:border-[#00F2FE]/60 shadow-[0_0_16px_rgba(0,242,254,0.16)]'
                   : 'glass-panel text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border-transparent'
               }`}
             >
-              {tab.label}
+              <span>{tab.label}</span>
+              {showUpdateDot && (
+                <span className="w-2 h-2 rounded-full bg-[#00F2FE] shadow-[0_0_8px_#00F2FE]" />
+              )}
             </button>
           );
         })}
@@ -325,12 +417,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 />
                 <div>
                   <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                    Power of Simple Connection
+                    Power of Simple Account &amp; Server
                   </p>
                   <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
                     {isConnected
-                      ? `Connected · Tailscale Mesh + ProtonVPN`
-                      : 'Standalone Mode · Sign in to supercharge'}
+                      ? `Connected · Cloud Sync + Tailscale Mesh + ProtonVPN`
+                      : isCloudSynced
+                      ? 'Free Cloud Sync Active · Link a Home Server anytime'
+                      : 'No server required · Free library & progress backup'}
                   </p>
                 </div>
               </div>
@@ -495,6 +589,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           onCleanUpFiles={onCleanUpFiles}
           onExportBackup={onExportBackup}
           onSyncNow={onSyncNow}
+          onScanDeviceFolder={onScanDeviceFolder}
           onOpenBook={onOpenBook}
           onOpenConnectModal={onOpenConnectModal}
         />
@@ -508,12 +603,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <section className="glass-panel-elevated rounded-2xl p-5 space-y-4 border border-violet-500/40">
               <div className="space-y-1">
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  {isCloudSynced ? 'Link Your Home Server' : 'Sign in with Power of Simple'}
+                  {isCloudSynced ? 'Account Synced · Optional Home Server' : 'Sign in to Power of Simple'}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {isCloudSynced
-                    ? `Signed in as ${accountEmail}. Point Nocturne to your Power of Simple server URL.`
-                    : 'Sign in once to sync reading progress and auto-discover your Home Server.'}
+                    ? `Signed in as ${accountEmail}. Your library & progress sync for free. Optionally link a Home Server URL below.`
+                    : 'No server required — sync your library for free, or link a Home Server anytime.'}
                 </p>
               </div>
 
@@ -593,26 +688,21 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   </div>
                 </form>
               ) : (
-                <form onSubmit={handleSignIn} className="space-y-3 pt-1">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      Home Server URL <span className="font-normal opacity-70">(optional · auto-discovered)</span>
-                    </label>
-                    <input
-                      type="url"
-                      value={serverUrl}
-                      onChange={(e) => setServerUrl(e.target.value)}
-                      placeholder="https://my-server.ts.net:8443"
-                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                    />
-                  </div>
+                <form onSubmit={handleSignIn} autoComplete="on" className="space-y-3 pt-1">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      <label htmlFor="settings-pos-email" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                         Email
                       </label>
                       <input
+                        id="settings-pos-email"
+                        name="email"
                         type="email"
+                        inputMode="email"
+                        autoComplete="username"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         required
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
@@ -621,18 +711,47 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      <label htmlFor="settings-pos-password" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                         Password
                       </label>
-                      <input
-                        type="password"
-                        required
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="••••••••••••"
-                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                      />
+                      <div className="relative">
+                        <input
+                          id="settings-pos-password"
+                          name="password"
+                          type={showPassword ? 'text' : 'password'}
+                          autoComplete="current-password"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          required
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="••••••••••••"
+                          className="w-full min-h-[44px] pl-3.5 pr-10 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((v) => !v)}
+                          aria-label={showPassword ? 'Hide password' : 'Show password'}
+                          className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Home Server URL <span className="font-normal opacity-70">(optional · no server needed)</span>
+                    </label>
+                    <input
+                      type="url"
+                      value={serverUrl}
+                      onChange={(e) => setServerUrl(e.target.value)}
+                      placeholder="https://my-server.ts.net:8443"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                    />
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
@@ -657,30 +776,56 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               )}
             </section>
 
-            {/* Checklist of Server Superpowers */}
-            <section className="glass-panel rounded-2xl p-5 space-y-3.5">
-              <div className="flex items-center gap-2">
-                <Zap className="w-4 h-4 text-violet-600 dark:text-[#C084FC]" />
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                  What Connecting Unlocks
-                </h2>
-              </div>
-              <div className="space-y-3">
-                {SERVER_SUPERPOWERS.map((item) => (
-                  <div key={item.title} className="flex items-start gap-2.5">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-500 dark:text-[#00E676] shrink-0 mt-0.5" />
-                    <div>
-                      <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white">
-                        {item.title}
-                      </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed mt-0.5">
-                        {item.detail}
-                      </p>
+            {/* Two-Tier Benefits Breakdown: Free Account + Optional Home Server */}
+            <div className="space-y-4">
+              <section className="glass-panel rounded-2xl p-5 space-y-3.5 border border-cyan-500/35">
+                <div className="flex items-center gap-2">
+                  <Cloud className="w-4 h-4 text-cyan-600 dark:text-[#00F2FE]" />
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Free Power of Simple Account (No Server Needed)
+                  </h2>
+                </div>
+                <div className="space-y-3">
+                  {FREE_ACCOUNT_BENEFITS.map((item) => (
+                    <div key={item.title} className="flex items-start gap-2.5">
+                      <CheckCircle2 className="w-4 h-4 text-cyan-600 dark:text-[#00F2FE] shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white">
+                          {item.title}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed mt-0.5">
+                          {item.detail}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
-            </section>
+                  ))}
+                </div>
+              </section>
+
+              <section className="glass-panel rounded-2xl p-5 space-y-3.5 border border-violet-500/35">
+                <div className="flex items-center gap-2">
+                  <Zap className="w-4 h-4 text-violet-600 dark:text-[#C084FC]" />
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Add a Home Server (Optional Superpowers)
+                  </h2>
+                </div>
+                <div className="space-y-3">
+                  {SERVER_SUPERPOWERS.map((item) => (
+                    <div key={item.title} className="flex items-start gap-2.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 dark:text-[#00E676] shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white">
+                          {item.title}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed mt-0.5">
+                          {item.detail}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
           </div>
         ) : (
           /* CONNECTED: ACCOUNT STATUS, TAILSCALE MESH + PROTONVPN KILLSWITCH, AUTO-SYNCED SERVICES */
@@ -796,6 +941,87 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </section>
           </div>
         ))}
+
+      {/* TAB 5: APP UPDATES (EXACT MATCH TO POWER OF SIMPLE) */}
+      {canSelfUpdate && activeTab === 'updates' && (
+        <div className="space-y-4 max-w-2xl">
+          <div className="glass-panel-elevated flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4 border border-cyan-500/35">
+            <div>
+              <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Installed App ({platformLabel})
+              </span>
+              <p className="mt-0.5 font-mono-tech text-base font-bold text-slate-900 dark:text-white">
+                v{CURRENT_APP_VERSION}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={() => void onCheckUpdates()}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl glass-panel border border-cyan-500/50 text-xs font-semibold text-cyan-700 dark:text-[#00F2FE] inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              <span>{checkingUpdate ? 'Checking...' : 'Check for Updates'}</span>
+            </button>
+          </div>
+
+          {updateError && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-700 dark:text-amber-300">
+              {updateError}
+            </div>
+          )}
+
+          {updateInfo && (
+            <div className="glass-panel-elevated rounded-2xl p-4 sm:p-5 border border-slate-200 dark:border-[#22263F]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {updateInfo.hasUpdate ? (
+                    <Sparkles className="w-4 h-4 text-[#00F2FE]" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-500 dark:text-[#00E676]" />
+                  )}
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                    {updateInfo.hasUpdate
+                      ? `Update Available (v${updateInfo.latestVersion})`
+                      : `App Is Up to Date (v${updateInfo.latestVersion})`}
+                  </h4>
+                </div>
+                {updateInfo.publishedAt && (
+                  <span className="font-mono-tech text-[10px] text-slate-500 dark:text-slate-400">
+                    {new Date(updateInfo.publishedAt).toLocaleDateString()}
+                  </span>
+                )}
+              </div>
+
+              <div className="mt-3 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-200 dark:border-[#22263F] bg-slate-100/70 dark:bg-black/25 p-3 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                {updateInfo.releaseNotes}
+              </div>
+
+              {updateInfo.assetName && (
+                <p className="mt-2.5 truncate font-mono-tech text-[11px] text-slate-500 dark:text-slate-400">
+                  Package: {updateInfo.assetName}
+                </p>
+              )}
+
+              {updateInfo.hasUpdate && (
+                <button
+                  type="button"
+                  disabled={installingUpdate}
+                  onClick={() => void handleInstallUpdate()}
+                  className="mt-3.5 min-h-[44px] inline-flex w-full items-center justify-center gap-2 rounded-xl grad-cyan text-slate-950 px-4 py-2.5 text-xs font-bold disabled:opacity-50 cursor-pointer shadow-[0_6px_22px_rgba(0,242,254,0.28)]"
+                >
+                  <Download className={`w-4 h-4 ${installingUpdate ? 'animate-bounce' : ''}`} />
+                  <span>
+                    {installingUpdate
+                      ? `Downloading & Installing v${updateInfo.latestVersion}...`
+                      : `Download & Install Update (v${updateInfo.latestVersion})`}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };
