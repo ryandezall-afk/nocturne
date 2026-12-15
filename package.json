@@ -1,7 +1,7 @@
 {
   "name": "nocturne",
   "private": true,
-  "version": "1.0.7",
+  "version": "1.0.8",
   "type": "module",
   "scripts": {
     "dev": "vite --port=1420 --host=0.0.0.0",
