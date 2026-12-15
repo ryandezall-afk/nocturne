@@ -36,17 +36,14 @@ import {
   probeAudioDurationSeconds,
 } from './archiveParser';
 import {
-  getDirectSourceProbeUrl,
-  searchGutendex,
-  searchInternetArchive,
-  searchLibriVox,
-  searchMangaDex,
-  searchOpdsOrCustomSource,
-  searchOpenLibrary,
-  searchStandardEbooks,
+  searchViaAdapter,
+  testSourceViaAdapter,
   SEARCH_SOURCE_TIMEOUT_MS,
   type SourceSearchOutcome,
 } from './directSearch';
+import { getBuiltinAdapter, getImageRefererForUrl } from './sources/registry';
+import { htmlToParagraphs } from './sources/html';
+import type { SourceChapter, SourceSearchResult } from './sources/types';
 import { groupAndMergeSearchResults } from './searchGrouping';
 import {
   claimQrSignInSession,
@@ -75,7 +72,8 @@ import {
 export const USE_MOCK_DATA = false;
 
 const LEGACY_SOURCES_KEY = 'nocturne_sources_v1';
-const LOCAL_SOURCES_KEY = 'nocturne_sources_v2';
+const LEGACY_SOURCES_V2_KEY = 'nocturne_sources_v2';
+const LOCAL_SOURCES_KEY = 'nocturne_sources_v3';
 const LOCAL_LIBRARY_KEY = 'nocturne_local_library_v1';
 const LOCAL_QUEUE_KEY = 'nocturne_local_queue_v1';
 
@@ -686,13 +684,30 @@ function withHardTimeout<T>(
 }
 
 export function loadPersistedLocalSources(): SearchSource[] {
-  const v2 = loadLocalJson<SearchSource[] | null>(LOCAL_SOURCES_KEY, null);
-  if (Array.isArray(v2) && v2.length > 0) {
-    return v2;
+  const defaultIds = new Set(DEFAULT_DIRECT_SOURCES.map((d) => d.id));
+  const v3 = loadLocalJson<SearchSource[] | null>(LOCAL_SOURCES_KEY, null);
+  if (Array.isArray(v3) && v3.length > 0) {
+    // Ensure all 15 built-in adapters exist in v3 while preserving user toggles & custom sources
+    const byId = new Map(v3.map((s) => [s.id, s]));
+    const hydratedBuiltins = DEFAULT_DIRECT_SOURCES.map((def) => {
+      const existing = byId.get(def.id);
+      return existing
+        ? { ...def, enabled: existing.enabled, priority: existing.priority, latencyMs: existing.latencyMs ?? 0, status: existing.status ?? 'online' }
+        : { ...def };
+    });
+    const customSources = v3.filter(
+      (s) => !defaultIds.has(s.id) && s.isCustom && !s.id.startsWith('readarr-idx-') && !s.id.startsWith('prowlarr-idx-')
+    );
+    return [...hydratedBuiltins, ...customSources];
   }
 
-  // Migrate legacy nocturne_sources_v1 while ensuring all 5 default standalone sources are present & enabled
-  const legacy = loadLocalJson<SearchSource[] | null>(LEGACY_SOURCES_KEY, null);
+  // Migrate legacy nocturne_sources_v2 or v1 -> v3:
+  // Hydrate all 15 live-tested built-in adapters immediately enabled on first launch,
+  // while preserving any user-added Custom OPDS / Custom Direct Sites.
+  const legacy =
+    loadLocalJson<SearchSource[] | null>(LEGACY_SOURCES_V2_KEY, null) ??
+    loadLocalJson<SearchSource[] | null>(LEGACY_SOURCES_KEY, null);
+
   if (Array.isArray(legacy) && legacy.length > 0) {
     const legacyById = new Map(legacy.map((s) => [s.id, s]));
     const merged: SearchSource[] = DEFAULT_DIRECT_SOURCES.map((def) => {
@@ -700,15 +715,19 @@ export function loadPersistedLocalSources(): SearchSource[] {
       if (!prev) return { ...def };
       return {
         ...def,
-        enabled: prev.enabled,
+        enabled: true,
         latencyMs: prev.latencyMs ?? 0,
-        status: prev.status ?? 'online',
+        status: 'online',
       };
     });
-    const defaultIds = new Set(DEFAULT_DIRECT_SOURCES.map((d) => d.id));
     let nextPrio = merged.length + 1;
     for (const s of legacy) {
-      if (!defaultIds.has(s.id) && !s.id.startsWith('readarr-idx-') && !s.id.startsWith('prowlarr-idx-')) {
+      if (
+        s.isCustom &&
+        !defaultIds.has(s.id) &&
+        !s.id.startsWith('readarr-idx-') &&
+        !s.id.startsWith('prowlarr-idx-')
+      ) {
         merged.push({ ...s, priority: nextPrio++ });
       }
     }
@@ -1061,39 +1080,7 @@ export const discoverService: DiscoverService = {
           }
 
           const started = performance.now();
-          let inner: Promise<SourceSearchOutcome>;
-          switch (src.id) {
-            case 'gutenberg':
-              inner = searchGutendex(query, page, src.name, perSourceController.signal);
-              break;
-            case 'openlibrary':
-              inner = searchOpenLibrary(query, page, src.name, perSourceController.signal);
-              break;
-            case 'standard-ebooks':
-              inner = searchStandardEbooks(query, page, src.name, perSourceController.signal);
-              break;
-            case 'librivox':
-              inner = searchLibriVox(query, page, src.name, perSourceController.signal);
-              break;
-            case 'mangadex':
-              inner = searchMangaDex(query, page, src.name, perSourceController.signal);
-              break;
-            case 'internet-archive':
-              inner = searchInternetArchive(query, page, src.name, 'books', perSourceController.signal);
-              break;
-            case 'internet-archive-audio':
-              inner = searchInternetArchive(
-                query,
-                page,
-                src.name,
-                'audiobooks',
-                perSourceController.signal
-              );
-              break;
-            default:
-              inner = searchOpdsOrCustomSource(src, query, page, perSourceController.signal);
-              break;
-          }
+          const inner = searchViaAdapter(src, query, perSourceController.signal);
 
           return withHardTimeout(
             inner,
@@ -1108,7 +1095,7 @@ export const discoverService: DiscoverService = {
                   status: 'error' as const,
                   count: 0,
                   hasMore: false,
-                  error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (5s)',
+                  error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (8s)',
                   latencyMs: Math.max(1, Math.round(performance.now() - started)),
                 },
               };
@@ -1431,47 +1418,7 @@ export const discoverService: DiscoverService = {
       };
     }
 
-    const probeUrl = getDirectSourceProbeUrl(source);
-    if (!/^https?:\/\//i.test(probeUrl)) {
-      return { status: 'error', latencyMs: 0, error: 'Invalid URL' };
-    }
-    try {
-      const res = await nativeFetchWithTimeout(
-        probeUrl,
-        {
-          method: 'GET',
-          headers:
-            source.protocol === 'OPDS'
-              ? { Accept: 'application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8' }
-              : undefined,
-        },
-        8000
-      );
-      const latencyMs = Math.max(1, Math.round(performance.now() - started));
-      return {
-        status: res.ok ? 'online' : 'error',
-        latencyMs: res.ok ? latencyMs : 0,
-        error: res.ok ? undefined : `HTTP ${res.status}`,
-      };
-    } catch (err) {
-      // Only on non-Tauri web builds, fall back to an opaque no-cors reachability probe
-      if (!isTauriNative() && err instanceof TypeError) {
-        try {
-          await window.fetch(probeUrl, { method: 'GET', mode: 'no-cors' });
-          return {
-            status: 'online',
-            latencyMs: Math.max(1, Math.round(performance.now() - started)),
-          };
-        } catch {
-          return { status: 'error', latencyMs: 0, error: 'Network error' };
-        }
-      }
-      return {
-        status: 'error',
-        latencyMs: 0,
-        error: err instanceof Error ? err.message : 'Unreachable',
-      };
-    }
+    return testSourceViaAdapter(source);
   },
 };
 
@@ -1883,22 +1830,154 @@ export async function streamHtmlChapter(chapterUrl: string): Promise<StreamedHtm
  * Streams a remote `.epub` directly into an in-memory ArrayBuffer without writing
  * any bytes to IndexedDB (`localVault.ts`). Caller unpacks with JSZip and releases on close.
  */
+/**
+ * Adapter-powered streaming helpers for MangaReader and EpubReader so ALL 15
+ * built-in sources stream cleanly without touching disk storage.
+ */
+function buildPseudoSourceResultFromBook(book: LibraryBook): SourceSearchResult {
+  const srcId = book.sourceId || (book.mangadexMangaId ? 'mangadex' : '');
+  const adapter = getBuiltinAdapter(srcId);
+  return {
+    id: book.id,
+    sourceId: srcId,
+    sourceName: adapter?.name || srcId,
+    title: book.title,
+    author: book.author,
+    category: adapter?.category || (book.kind === 'manga' ? 'manga' : book.kind === 'audiobook' ? 'audiobooks' : 'ebooks'),
+    kind: book.kind,
+    format: book.format,
+    coverUrl: book.coverImageUrl,
+    pageUrl: book.sourceUrl || book.streamUrl,
+    downloadUrl: book.streamUrl || book.sourceUrl,
+    externalId: book.mangadexMangaId || book.archiveIdentifier || book.id.replace(/^(?:vault-|stream-)?[a-z0-9-]+?-/, ''),
+    audioRssUrl: book.audioRssUrl,
+  };
+}
+
+export async function fetchAdapterChapters(book: LibraryBook): Promise<SourceChapter[]> {
+  const srcId = book.sourceId || (book.mangadexMangaId ? 'mangadex' : '');
+  const adapter = getBuiltinAdapter(srcId);
+  if (!adapter?.getChapters) return [];
+  return adapter.getChapters(buildPseudoSourceResultFromBook(book));
+}
+
+export async function fetchAdapterStreamPages(
+  sourceId: string,
+  chapter: SourceChapter
+): Promise<string[]> {
+  const adapter = getBuiltinAdapter(sourceId);
+  if (!adapter?.getStreamPages) return [];
+  return adapter.getStreamPages(chapter);
+}
+
+export async function fetchAdapterChapterHtml(
+  sourceId: string,
+  chapter: SourceChapter
+): Promise<{ title: string; html: string; paragraphs: string[] }> {
+  const adapter = getBuiltinAdapter(sourceId);
+  if (!adapter?.getChapterHtml) {
+    throw new Error(`No live chapter reader available for source "${sourceId}"`);
+  }
+  const html = await adapter.getChapterHtml(chapter);
+  return {
+    title: chapter.title,
+    html,
+    paragraphs: htmlToParagraphs(html),
+  };
+}
+
+async function packWebNovelChaptersToEpub(
+  title: string,
+  author: string,
+  chapters: Array<{ title: string; html: string }>
+): Promise<Blob> {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`
+  );
+
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const manifestItems: string[] = [];
+  const spineItems: string[] = [];
+
+  chapters.forEach((ch, idx) => {
+    const fileId = `ch${idx + 1}`;
+    const fileName = `ch${idx + 1}.xhtml`;
+    manifestItems.push(`<item id="${fileId}" href="${fileName}" media-type="application/xhtml+xml"/>`);
+    spineItems.push(`<itemref idref="${fileId}"/>`);
+    zip.file(
+      `OEBPS/${fileName}`,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>${esc(ch.title)}</title></head>
+<body><h1>${esc(ch.title)}</h1>${ch.html}</body>
+</html>`
+    );
+  });
+
+  zip.file(
+    'OEBPS/content.opf',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>${esc(title)}</dc:title>
+    <dc:creator>${esc(author)}</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="bookid">nocturne-${Date.now()}</dc:identifier>
+  </metadata>
+  <manifest>${manifestItems.join('\n')}</manifest>
+  <spine>${spineItems.join('\n')}</spine>
+</package>`
+  );
+
+  return zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
+}
+
 export async function fetchRemoteEpubArrayBuffer(book: LibraryBook): Promise<{
   buffer: ArrayBuffer;
   contentType: string;
 } | null> {
   let targetUrl = book.streamUrl || book.sourceUrl;
+  let customHeaders: Record<string, string> | undefined;
+
+  const adapter = book.sourceId ? getBuiltinAdapter(book.sourceId) : undefined;
+  if (adapter?.getDownloadUrl) {
+    try {
+      const resolved = await adapter.getDownloadUrl(buildPseudoSourceResultFromBook(book));
+      if (resolved.url) {
+        targetUrl = resolved.url;
+        customHeaders = resolved.headers;
+      }
+    } catch {
+      // fall through to direct streamUrl
+    }
+  }
+
   if (!targetUrl && book.archiveIdentifier) {
     targetUrl = (await resolveArchiveDownloadUrl(book.archiveIdentifier, 'EPUB')) ?? undefined;
   }
   if (!targetUrl) return null;
 
-  let res = await nativeFetchWithTimeout(targetUrl, { method: 'GET' }, 25000);
+  let res = await nativeFetchWithTimeout(
+    targetUrl,
+    { method: 'GET', headers: customHeaders },
+    25000
+  );
   if (!res.ok && book.archiveIdentifier) {
     const resolved = await resolveArchiveDownloadUrl(book.archiveIdentifier, 'EPUB');
     if (resolved && resolved !== targetUrl) {
       targetUrl = resolved;
-      res = await nativeFetchWithTimeout(targetUrl, { method: 'GET' }, 25000);
+      res = await nativeFetchWithTimeout(targetUrl, { method: 'GET', headers: customHeaders }, 25000);
     }
   }
   if (!res.ok) {
@@ -2563,30 +2642,69 @@ export async function executeDirectDownload(
   let resolvedDurationSec: number | undefined;
   let resolvedTotalChapters: number | undefined;
 
-  // MangaDex: fetch specified (or first) English chapter pages via nativeFetch and bundle into a real .cbz archive
-  if (item.mangadexMangaId || item.sourceId === 'mangadex' || release?.mangadexChapterId) {
-    let targetChapterId = release?.mangadexChapterId;
-    if (!targetChapterId) {
+  const activeSourceId = release?.sourceId || item.sourceId;
+  const builtinAdapter = getBuiltinAdapter(activeSourceId);
+
+  // 1. Manga adapters (MangaDex, Weeb Central, MangaBat, MangaPill, MangaKatana):
+  // fetch chapter page images with per-source Referer and bundle into a real .cbz archive
+  if (
+    item.mangadexMangaId ||
+    release?.mangadexChapterId ||
+    (builtinAdapter?.category === 'manga' && builtinAdapter.getChapters && builtinAdapter.getStreamPages)
+  ) {
+    let pageUrls: string[] = [];
+    let imgHeaders: Record<string, string> | undefined;
+
+    if (release?.mangadexChapterId) {
+      options.onProgress(5, 0.5, 'Fetching chapter pages...');
+      pageUrls = await fetchMangaDexChapterPages(release.mangadexChapterId);
+      imgHeaders = { Referer: 'https://mangadex.org/' };
+    } else if (builtinAdapter?.getChapters && builtinAdapter.getStreamPages) {
+      options.onProgress(5, 0.5, `Fetching chapters from ${builtinAdapter.name}...`);
+      const chapters = await builtinAdapter.getChapters(
+        {
+          id: item.id,
+          sourceId: builtinAdapter.id,
+          sourceName: builtinAdapter.name,
+          title: item.title,
+          author: item.author,
+          category: 'manga',
+          kind: 'manga',
+          format: 'CBZ',
+          pageUrl: release?.downloadUrl || item.downloadUrl,
+          externalId: item.mangadexMangaId || item.foreignBookId,
+        },
+        options.signal
+      );
+      if (chapters.length === 0) {
+        throw new Error(`No chapters found on ${builtinAdapter.name} for "${item.title}".`);
+      }
+      options.onProgress(10, 0.5, 'Fetching chapter pages...');
+      pageUrls = await builtinAdapter.getStreamPages(chapters[0], options.signal);
+      imgHeaders = chapters[0].headers || (builtinAdapter.imageReferer ? { Referer: builtinAdapter.imageReferer } : undefined);
+    } else {
       const mangaId = item.mangadexMangaId || item.id.replace(/^mangadex-/, '');
       options.onProgress(5, 0.5, 'Fetching chapters...');
       const chapters = await fetchMangaDexChapters(mangaId);
       if (chapters.length === 0) {
         throw new Error('No English chapters found on MangaDex for this title.');
       }
-      targetChapterId = chapters[0].id;
-    } else {
-      options.onProgress(5, 0.5, 'Fetching chapter pages...');
+      pageUrls = await fetchMangaDexChapterPages(chapters[0].id);
     }
-    const pageUrls = await fetchMangaDexChapterPages(targetChapterId);
+
     if (pageUrls.length === 0) {
-      throw new Error('No chapter pages returned by MangaDex.');
+      throw new Error(`No chapter pages returned for "${item.title}".`);
     }
     const zip = new JSZip();
     const started = performance.now();
     let totalBytes = 0;
     for (let i = 0; i < pageUrls.length; i += 1) {
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const pageRes = await nativeFetch(pageUrls[i], { signal: options.signal });
+      const ref = imgHeaders?.Referer || getImageRefererForUrl(pageUrls[i], activeSourceId);
+      const pageRes = await nativeFetch(pageUrls[i], {
+        signal: options.signal,
+        headers: ref ? { Referer: ref } : undefined,
+      });
       if (!pageRes.ok) continue;
       const buf = await pageRes.arrayBuffer();
       totalBytes += buf.byteLength;
@@ -2598,8 +2716,48 @@ export async function executeDirectDownload(
       options.onProgress(pct, mbps, `Page ${i + 1}/${pageUrls.length}`);
     }
     blob = await zip.generateAsync({ type: 'blob' });
+    format = 'CBZ';
     const inspected = await inspectCbzBlob(blob).catch(() => null);
     if (inspected?.coverDataUrl) coverDataUrl = inspected.coverDataUrl;
+    options.onProgress(100, 0, 'Saved');
+  } else if (
+    builtinAdapter?.category === 'novels' &&
+    builtinAdapter.getChapters &&
+    builtinAdapter.getChapterHtml &&
+    !builtinAdapter.getDownloadUrl
+  ) {
+    // 2. Web Novel adapters: fetch chapter HTML and pack into an offline .epub
+    options.onProgress(5, 0.3, `Loading chapters from ${builtinAdapter.name}...`);
+    const chapters = await builtinAdapter.getChapters(
+      {
+        id: item.id,
+        sourceId: builtinAdapter.id,
+        sourceName: builtinAdapter.name,
+        title: item.title,
+        author: item.author,
+        category: 'novels',
+        kind: 'book',
+        format: 'EPUB',
+        pageUrl: release?.downloadUrl || item.downloadUrl,
+        externalId: item.foreignBookId,
+      },
+      options.signal
+    );
+    if (chapters.length === 0) {
+      throw new Error(`No readable chapters found on ${builtinAdapter.name}.`);
+    }
+    const batch = chapters.slice(0, 15);
+    const packed: Array<{ title: string; html: string }> = [];
+    for (let i = 0; i < batch.length; i += 1) {
+      if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const html = await builtinAdapter.getChapterHtml(batch[i], options.signal);
+      packed.push({ title: batch[i].title, html });
+      const pct = Math.min(95, Math.round(((i + 1) / batch.length) * 85) + 10);
+      options.onProgress(pct, 0.5, `Ch. ${i + 1}/${batch.length}`);
+    }
+    blob = await packWebNovelChaptersToEpub(item.title, item.author, packed);
+    format = 'EPUB';
+    resolvedTotalChapters = packed.length;
     options.onProgress(100, 0, 'Saved');
   } else {
     // Build ordered candidate mirrors (primary release first, then fallback releases from item)
@@ -2636,8 +2794,37 @@ export async function executeDirectDownload(
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const candFormat = candidate.format;
       let url = candidate.downloadUrl;
+      let downloadHeaders: Record<string, string> | undefined;
 
       try {
+        // Resolve direct binary URL via dedicated built-in adapter (Standard Ebooks token, Wikisource UA, IA/OpenLibrary metadata, LibriVox RSS)
+        const candAdapter = getBuiltinAdapter(candidate.sourceId);
+        if (candAdapter?.getDownloadUrl) {
+          options.onProgress(5, 0.2, `Resolving ${candAdapter.name} download...`);
+          const resolved = await candAdapter.getDownloadUrl(
+            {
+              id: item.id,
+              sourceId: candAdapter.id,
+              sourceName: candAdapter.name,
+              title: item.title,
+              author: item.author,
+              category: candAdapter.category,
+              kind: item.kind,
+              format: candFormat,
+              downloadUrl: url,
+              pageUrl: url,
+              externalId: candidate.archiveIdentifier || item.foreignBookId,
+              audioRssUrl: candidate.audioRssUrl,
+            },
+            options.signal
+          );
+          if (resolved.url) {
+            url = resolved.url;
+            downloadHeaders = resolved.headers;
+            if (item.kind === 'audiobook') resolvedStreamUrl = resolved.url;
+          }
+        }
+
         // LibriVox RSS: resolve direct MP3 audio track from RSS enclosures
         if (candidate.audioRssUrl && (url === candidate.audioRssUrl || !url || url.includes('/rss/'))) {
           options.onProgress(5, 0.2, 'Resolving MP3 chapters...');
@@ -2668,7 +2855,7 @@ export async function executeDirectDownload(
           continue;
         }
 
-        let res = await nativeFetch(url, { signal: options.signal });
+        let res = await nativeFetch(url, { signal: options.signal, headers: downloadHeaders });
 
         // If guessed Internet Archive filename returned 404, query IA metadata for the real filename
         if (!res.ok && candidate.archiveIdentifier) {

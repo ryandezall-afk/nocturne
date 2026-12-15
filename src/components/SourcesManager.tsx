@@ -91,9 +91,8 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
   const [formVpn, setFormVpn] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [testingAll, setTestingAll] = useState(false);
   const [addingPresetId, setAddingPresetId] = useState<string | null>(null);
-  const [catalogCategory, setCatalogCategory] = useState<'all' | SourceMediaType>('all');
-  const [catalogSearch, setCatalogSearch] = useState('');
 
   const directSources = useMemo(
     () =>
@@ -102,6 +101,68 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
         .sort((a, b) => a.priority - b.priority),
     [sources]
   );
+
+  const groupedDirectSources = useMemo(() => {
+    const groups: Array<{ id: string; label: string; badgeClass: string; items: SearchSource[] }> = [
+      {
+        id: 'ebooks',
+        label: 'eBooks',
+        badgeClass: 'bg-cyan-500/15 text-cyan-700 dark:text-[#00F2FE]',
+        items: [],
+      },
+      {
+        id: 'manga',
+        label: 'Manga & Manhwa',
+        badgeClass: 'bg-pink-500/15 text-pink-700 dark:text-[#FF66B2]',
+        items: [],
+      },
+      {
+        id: 'novels',
+        label: 'Light & Web Novels',
+        badgeClass: 'bg-violet-500/15 text-violet-700 dark:text-[#D8B4FE]',
+        items: [],
+      },
+      {
+        id: 'audiobooks',
+        label: 'Audiobooks',
+        badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-[#00E676]',
+        items: [],
+      },
+      {
+        id: 'custom',
+        label: 'Custom OPDS & Direct Sites',
+        badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+        items: [],
+      },
+    ];
+
+    for (const src of directSources) {
+      if (src.isCustom) {
+        groups[4].items.push(src);
+      } else if (src.mediaTypes.includes('manga')) {
+        groups[1].items.push(src);
+      } else if (src.mediaTypes.includes('light-novels')) {
+        groups[2].items.push(src);
+      } else if (src.mediaTypes.includes('audiobooks')) {
+        groups[3].items.push(src);
+      } else {
+        groups[0].items.push(src);
+      }
+    }
+
+    return groups.filter((g) => g.items.length > 0);
+  }, [directSources]);
+
+  const handleTestAllSources = async () => {
+    if (testingAll) return;
+    setTestingAll(true);
+    try {
+      const targets = directSources.filter((s) => s.enabled);
+      await Promise.allSettled(targets.map((src) => onTestSource(src)));
+    } finally {
+      setTestingAll(false);
+    }
+  };
 
   const serverSources = useMemo(
     () =>
@@ -115,29 +176,6 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
     () => presets.filter((p) => p.tier === 'direct'),
     [presets]
   );
-
-  // Browse Catalog only shows un-added standalone presets (never duplicating Active Sources)
-  const unaddedCatalogPresets = useMemo(() => {
-    const q = catalogSearch.trim().toLowerCase();
-    return standalonePresets.filter((preset) => {
-      if (preset.isCustomTemplate) return false;
-      const alreadyAdded = sources.some(
-        (s) =>
-          (preset.sourceId && s.id === preset.sourceId) ||
-          s.name.toLowerCase() === preset.name.toLowerCase()
-      );
-      if (alreadyAdded) return false;
-      if (catalogCategory !== 'all' && !preset.mediaTypes.includes(catalogCategory)) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        preset.name.toLowerCase().includes(q) ||
-        preset.subtitle.toLowerCase().includes(q) ||
-        preset.protocol.toLowerCase().includes(q)
-      );
-    });
-  }, [standalonePresets, sources, catalogCategory, catalogSearch]);
 
   const openAddModal = (defaultTab?: ModalMode) => {
     setEditingSource(null);
@@ -632,7 +670,20 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={testingAll || directSources.length === 0}
+                onClick={handleTestAllSources}
+                className="min-h-[34px] px-2.5 rounded-lg border border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-[#00E676] text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-50"
+              >
+                {testingAll ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Activity className="w-3.5 h-3.5" />
+                )}
+                <span>{testingAll ? 'Testing...' : 'Test All Sources'}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => openAddModal('opds')}
@@ -655,14 +706,31 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
           {directSources.length === 0 ? (
             <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-[#2D3359] text-center space-y-2">
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                No active direct sources yet. Enable any source from Browse Catalog below.
+                No active direct sources yet. Add a Custom OPDS feed or Direct Site above.
               </p>
             </div>
           ) : (
-            <div className="space-y-2.5">
-              {directSources.map((src, idx) =>
-                renderSourceRow(src, idx, directSources.length, false)
-              )}
+            <div className="space-y-4">
+              {groupedDirectSources.map((group) => (
+                <div key={group.id} className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <span
+                      className={`text-[11px] font-mono-tech font-bold px-2 py-0.5 rounded-md ${group.badgeClass}`}
+                    >
+                      {group.label}
+                    </span>
+                    <span className="text-[10px] font-mono-tech text-slate-400 dark:text-slate-500">
+                      {group.items.filter((s) => s.enabled).length}/{group.items.length} active
+                    </span>
+                  </div>
+                  <div className="space-y-2.5">
+                    {group.items.map((src) => {
+                      const globalIdx = directSources.findIndex((d) => d.id === src.id);
+                      return renderSourceRow(src, globalIdx, directSources.length, false);
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </section>
@@ -742,140 +810,6 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
           )}
         </section>
       </div>
-
-      {/* BROWSE CATALOG: 50+ CURATED 1-TAP STANDALONE SOURCES (NEVER DUPLICATES ACTIVE SOURCES) */}
-      <section className="glass-panel-elevated rounded-2xl p-4 sm:p-5 space-y-4 border border-emerald-500/35">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-[#00E676] flex items-center justify-center shrink-0">
-              <Sparkles className="w-4 h-4" />
-            </span>
-            <div>
-              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
-                Browse Catalog · 1-Tap Standalone Sources
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Tap to enable &amp; add directly to Active Sources — zero server or API keys required
-              </p>
-            </div>
-          </div>
-          <span className="text-[11px] font-mono-tech font-semibold text-emerald-600 dark:text-[#00E676] whitespace-nowrap">
-            {unaddedCatalogPresets.length} available
-          </span>
-        </div>
-
-        {/* Category Pills + Search Filter */}
-        <div className="flex flex-col sm:flex-row gap-2.5">
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-            {CATALOG_CATEGORIES.map((cat) => {
-              const active = catalogCategory === cat.id;
-              return (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => setCatalogCategory(cat.id)}
-                  className={`min-h-[36px] px-3 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-                    active
-                      ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-700 dark:text-[#00E676]'
-                      : 'bg-white/50 dark:bg-[#0D1124] border-slate-200 dark:border-[#242B4F] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {cat.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="relative flex-1 sm:max-w-xs sm:ml-auto">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={catalogSearch}
-              onChange={(e) => setCatalogSearch(e.target.value)}
-              placeholder="Filter catalog..."
-              aria-label="Filter source catalog"
-              className="w-full min-h-[36px] pl-8 pr-8 rounded-xl bg-white/70 dark:bg-[#0D1124] border border-slate-200 dark:border-[#242B4F] text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00F2FE]"
-            />
-            {catalogSearch && (
-              <button
-                type="button"
-                onClick={() => setCatalogSearch('')}
-                aria-label="Clear catalog filter"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {unaddedCatalogPresets.length === 0 ? (
-          <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-[#2D3359] text-center text-xs text-slate-500 dark:text-slate-400">
-            {catalogSearch
-              ? `No catalog sources match "${catalogSearch}".`
-              : 'All sources in this category are already in Active Sources above!'}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {unaddedCatalogPresets.map((preset) => {
-              const isBusy = addingPresetId === preset.id;
-              return (
-                <div
-                  key={preset.id}
-                  className="p-3.5 rounded-xl border bg-white/65 dark:bg-[#0E1328]/85 border-slate-200 dark:border-[#242B4F] flex flex-col justify-between gap-3 transition-colors hover:border-cyan-500/45"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <Globe className="w-3.5 h-3.5 shrink-0 text-cyan-600 dark:text-[#00F2FE]" />
-                        <p className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-white truncate">
-                          {preset.name}
-                        </p>
-                      </div>
-                      {preset.badge && (
-                        <span className="text-[10px] font-mono-tech px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-[#1B2246] text-slate-600 dark:text-slate-300 shrink-0">
-                          {preset.badge}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug line-clamp-2">
-                      {preset.subtitle}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-[#22263F]">
-                    <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400 truncate">
-                      {preset.mediaTypes
-                        .map((m) => m.replace('-', ' '))
-                        .join(' · ')}{' '}
-                      / {preset.protocol}
-                    </span>
-
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => handlePresetClick(preset)}
-                      className="min-h-[34px] px-3 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1 cursor-pointer transition-all grad-cyan text-slate-950 shadow-[0_4px_14px_rgba(0,242,254,0.2)] disabled:opacity-60"
-                    >
-                      {isBusy ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Adding...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>Enable / Add</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
 
       {/* "+ ADD SOURCE / INDEXER" (AND EDIT) MODAL */}
       {modalOpen && (

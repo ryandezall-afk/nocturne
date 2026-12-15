@@ -24,7 +24,7 @@ export async function nativeFetch(
       ...init,
     });
   }
-  return window.fetch(input, { redirect: 'follow', ...init });
+  return globalThis.fetch(input, { redirect: 'follow', ...init });
 }
 
 /**

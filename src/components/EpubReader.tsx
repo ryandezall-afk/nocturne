@@ -17,7 +17,13 @@ import { BookmarkItem, HighlightItem, LibraryBook } from '../types/nocturne';
 import { OFFLINE_DICTIONARY } from '../data/mockData';
 import { getVaultBlob } from '../services/localVault';
 import { parseEpubBlob } from '../services/archiveParser';
-import { fetchRemoteEpubArrayBuffer, streamHtmlChapter } from '../services/api';
+import {
+  fetchAdapterChapterHtml,
+  fetchAdapterChapters,
+  fetchRemoteEpubArrayBuffer,
+  streamHtmlChapter,
+} from '../services/api';
+import { getBuiltinAdapter } from '../services/sources/registry';
 
 interface EpubReaderProps {
   book: LibraryBook;
@@ -157,7 +163,45 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
           return;
         }
 
-        // 2. Zero-storage streaming: in-memory EPUB (ArrayBuffer -> JSZip) OR Live HTML Web Novel Chapter
+        // 2. Built-in Web Novel adapter streaming (ReadNovelFull, Tapas Novels, Syosetu)
+        const novelAdapter = book.sourceId ? getBuiltinAdapter(book.sourceId) : undefined;
+        if (
+          novelAdapter &&
+          novelAdapter.category === 'novels' &&
+          novelAdapter.getChapters &&
+          novelAdapter.getChapterHtml
+        ) {
+          const chs = await fetchAdapterChapters(book);
+          if (chs.length > 0) {
+            const activeChIdx = Math.max(
+              0,
+              chs.findIndex((c) => c.url === activeStreamUrl)
+            );
+            const activeCh = chs[activeChIdx] ?? chs[0];
+            const loaded = await fetchAdapterChapterHtml(novelAdapter.id, activeCh);
+            if (!cancelled) {
+              setLoadedChapters([
+                {
+                  id: activeCh.id,
+                  title: loaded.title,
+                  paragraphs: loaded.paragraphs,
+                  html: loaded.html,
+                },
+              ]);
+              setLiveHtmlNav(
+                activeChIdx > 0 || activeChIdx < chs.length - 1
+                  ? {
+                      prevUrl: activeChIdx > 0 ? chs[activeChIdx - 1].url : undefined,
+                      nextUrl: activeChIdx < chs.length - 1 ? chs[activeChIdx + 1].url : undefined,
+                    }
+                  : null
+              );
+            }
+            return;
+          }
+        }
+
+        // 3. Zero-storage streaming: in-memory EPUB (ArrayBuffer -> JSZip) OR Live HTML Web Novel Chapter
         const remoteUrl = activeStreamUrl;
         const canStreamEpub =
           Boolean(remoteUrl || book.archiveIdentifier) &&

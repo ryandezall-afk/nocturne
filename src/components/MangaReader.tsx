@@ -19,6 +19,8 @@ import { getVaultBlob } from '../services/localVault';
 import { extractCbzPageUrls } from '../services/archiveParser';
 import { nativeFetch } from '../lib/nativeFetch';
 import {
+  fetchAdapterChapters,
+  fetchAdapterStreamPages,
   fetchKavitaChapterPages,
   fetchKavitaSeriesChapters,
   fetchKomgaBookPages,
@@ -28,6 +30,8 @@ import {
   fetchMangaDexChapters,
   streamHtmlMangaPages,
 } from '../services/api';
+import { getBuiltinAdapter, getImageRefererForUrl } from '../services/sources/registry';
+import type { SourceChapter } from '../services/sources/types';
 
 interface MangaReaderProps {
   book: LibraryBook;
@@ -320,8 +324,10 @@ const MangaPageCanvas: React.FC<{
 interface StreamChapterEntry {
   id: string;
   title: string;
-  source: 'mangadex' | 'komga' | 'kavita';
+  source: 'mangadex' | 'komga' | 'kavita' | 'adapter';
+  sourceId?: string;
   pagesCount?: number;
+  adapterChapter?: SourceChapter;
 }
 
 export const MangaReader: React.FC<MangaReaderProps> = ({
@@ -462,6 +468,36 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
           }
         }
 
+        // 3b. Built-in Manga source adapter streaming (Weeb Central, MangaBat, MangaPill, MangaKatana)
+        const builtinMangaAdapter = book.sourceId ? getBuiltinAdapter(book.sourceId) : undefined;
+        if (
+          builtinMangaAdapter &&
+          builtinMangaAdapter.category === 'manga' &&
+          builtinMangaAdapter.id !== 'mangadex' &&
+          builtinMangaAdapter.getChapters &&
+          builtinMangaAdapter.getStreamPages
+        ) {
+          const chs = await fetchAdapterChapters(book);
+          if (chs.length > 0 && !cancelled) {
+            const entries: StreamChapterEntry[] = chs.map((c) => ({
+              id: c.id,
+              title: c.title,
+              source: 'adapter',
+              sourceId: builtinMangaAdapter.id,
+              adapterChapter: c,
+            }));
+            setStreamChapters(entries);
+            setActiveChapterIdx(0);
+            const urls = await fetchAdapterStreamPages(builtinMangaAdapter.id, chs[0]);
+            if (!cancelled) {
+              setIsStreamingRemote(true);
+              if (urls.length > 0) setImageUrls(urls);
+              else setPageError(`${builtinMangaAdapter.name} returned no pages for this chapter.`);
+            }
+            return;
+          }
+        }
+
         // 4. HTML manga source streaming
         const remoteHtmlUrl = book.streamUrl || book.sourceUrl;
         if (remoteHtmlUrl && /^https?:\/\//i.test(remoteHtmlUrl)) {
@@ -533,7 +569,14 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
       if (blobWindowRef.current.has(idx) || inFlightPagesRef.current.has(idx)) continue;
 
       inFlightPagesRef.current.add(idx);
-      void nativeFetch(remoteUrl, { method: 'GET' })
+      const imgReferer = getImageRefererForUrl(remoteUrl, book.sourceId);
+      void nativeFetch(remoteUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          ...(imgReferer ? { Referer: imgReferer } : {}),
+        },
+      })
         .then(async (res) => {
           if (!res.ok) return;
           const blob = await res.blob();
@@ -568,6 +611,8 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
       let urls: string[] = [];
       if (target.source === 'mangadex') {
         urls = await fetchMangaDexChapterPages(target.id);
+      } else if (target.source === 'adapter' && target.sourceId && target.adapterChapter) {
+        urls = await fetchAdapterStreamPages(target.sourceId, target.adapterChapter);
       } else if (target.source === 'komga') {
         urls = await fetchKomgaBookPages(target.id, target.pagesCount ?? 20);
       } else if (target.source === 'kavita') {

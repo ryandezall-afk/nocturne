@@ -1,5 +1,6 @@
 import { nativeFetchWithTimeout } from '../lib/nativeFetch';
 import { MediaKind } from '../types/nocturne';
+import { getImageRefererForUrl } from './sources/registry';
 
 const MAX_BLOB_CACHE = 200;
 const FALLBACK_TTL_MS = 10 * 60 * 1000;
@@ -33,7 +34,10 @@ function setBlobCache(key: string, value: string | null) {
  * returns a cached Blob object URL. Used as an anti-hotlink fallback when a normal
  * <img referrerPolicy="no-referrer"> fails to load in WebView.
  */
-export async function fetchCoverAsBlobUrl(imageUrl: string): Promise<string | null> {
+export async function fetchCoverAsBlobUrl(
+  imageUrl: string,
+  sourceId?: string
+): Promise<string | null> {
   const cleanUrl = imageUrl.trim();
   if (!cleanUrl || cleanUrl.startsWith('blob:') || cleanUrl.startsWith('data:')) {
     return cleanUrl || null;
@@ -46,6 +50,8 @@ export async function fetchCoverAsBlobUrl(imageUrl: string): Promise<string | nu
   const existing = inflightBlobFetches.get(cleanUrl);
   if (existing) return existing;
 
+  const referer = getImageRefererForUrl(cleanUrl, sourceId);
+
   const task = (async (): Promise<string | null> => {
     try {
       const res = await nativeFetchWithTimeout(
@@ -54,9 +60,10 @@ export async function fetchCoverAsBlobUrl(imageUrl: string): Promise<string | nu
           method: 'GET',
           headers: {
             Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+            ...(referer ? { Referer: referer } : {}),
           },
         },
-        5000
+        6000
       );
       if (!res.ok) {
         setBlobCache(cleanUrl, null);
