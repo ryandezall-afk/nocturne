@@ -7,6 +7,12 @@ export const DOWNLOAD_TIMEOUT_MS = 30000;
 export const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
+export const CHROME_ANDROID_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36';
+
+export const IMAGE_ACCEPT_HEADER =
+  'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
+
 export class CloudflareBlockedError extends Error {
   readonly status: number;
   readonly url: string;
@@ -279,6 +285,84 @@ export function validateBinaryHead(
   }
 
   return { valid: true };
+}
+
+/**
+ * Fetches a remote manga/cover image through Tauri's native HTTP client
+ * (@tauri-apps/plugin-http via nativeFetch) with explicit Chrome Android
+ * User-Agent, Referer, and Accept headers so image CDNs never return HTTP 403.
+ * Returns a local `blob:` ObjectURL that the caller must revoke when done.
+ */
+function sniffImageMime(head: Uint8Array, fallbackType: string): string {
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    head.length >= 4 &&
+    head[0] === 0x89 &&
+    head[1] === 0x50 &&
+    head[2] === 0x4e &&
+    head[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+  if (
+    head.length >= 12 &&
+    head[0] === 0x52 &&
+    head[1] === 0x49 &&
+    head[2] === 0x46 &&
+    head[3] === 0x46 &&
+    head[8] === 0x57 &&
+    head[9] === 0x45 &&
+    head[10] === 0x42 &&
+    head[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (head.length >= 3 && head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46) {
+    return 'image/gif';
+  }
+  if (head.length >= 12 && head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70) {
+    return 'image/avif';
+  }
+  return fallbackType.startsWith('image/') ? fallbackType : 'image/jpeg';
+}
+
+export async function fetchImageAsBlobUrl(
+  imageUrl: string,
+  referer?: string,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {}
+): Promise<string> {
+  const res = await sourceFetch(imageUrl, {
+    method: 'GET',
+    referer,
+    accept: IMAGE_ACCEPT_HEADER,
+    headers: { 'User-Agent': CHROME_ANDROID_USER_AGENT },
+    timeoutMs: options.timeoutMs ?? DOWNLOAD_TIMEOUT_MS,
+    signal: options.signal,
+  });
+
+  if (!res.ok) {
+    throw new SourceHttpError(imageUrl, res.status, res.statusText);
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
+    throw new SourceHttpError(
+      imageUrl,
+      res.status,
+      `Expected image but received ${contentType}`
+    );
+  }
+
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength === 0) {
+    throw new SourceHttpError(imageUrl, res.status, 'Empty image response');
+  }
+
+  const mime = sniffImageMime(new Uint8Array(buf.slice(0, 16)), contentType.split(';')[0].trim());
+  const blob = new Blob([buf], { type: mime });
+  return URL.createObjectURL(blob);
 }
 
 /**

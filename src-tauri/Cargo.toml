@@ -1,6 +1,6 @@
 [package]
 name = "nocturne"
-version = "1.0.9"
+version = "1.0.10"
 description = "Self-hosted book, manga, and audiobook companion app"
 authors = ["Nocturne"]
 license = "AGPL-3.0"

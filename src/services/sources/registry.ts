@@ -75,6 +75,9 @@ export function getImageRefererForUrl(url: string, sourceId?: string): string | 
     if (adapter?.imageReferer) return adapter.imageReferer;
   }
   const lower = url.toLowerCase();
+  if (lower.includes('chapmanganato')) {
+    return 'https://chapmanganato.to/';
+  }
   if (
     lower.includes('mangabats') ||
     lower.includes('manganato') ||
@@ -85,7 +88,12 @@ export function getImageRefererForUrl(url: string, sourceId?: string): string | 
   ) {
     return 'https://www.mangabats.com/';
   }
-  if (lower.includes('weebcentral') || lower.includes('compsci88') || lower.includes('planeptune')) {
+  if (
+    lower.includes('weebcentral') ||
+    lower.includes('compsci88') ||
+    lower.includes('planeptune') ||
+    lower.includes('official.lowee')
+  ) {
     return 'https://weebcentral.com/';
   }
   if (lower.includes('readdetectiveconan') || lower.includes('mangapill')) {
@@ -93,6 +101,12 @@ export function getImageRefererForUrl(url: string, sourceId?: string): string | 
   }
   if (lower.includes('mangakatana')) {
     return 'https://mangakatana.com/';
+  }
+  if (lower.includes('bato.to') || lower.includes('mbwww') || lower.includes('mbznp') || lower.includes('xbato')) {
+    return 'https://bato.to/';
+  }
+  if (lower.includes('asuracomic') || lower.includes('asurascans') || lower.includes('gg.asuracomic')) {
+    return 'https://asuracomic.net/';
   }
   if (lower.includes('mangadex')) {
     return 'https://mangadex.org/';

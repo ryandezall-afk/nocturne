@@ -1,9 +1,13 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  CheckCircle2,
+  ChevronDown,
   Cloud,
   CloudDownload,
   FileUp,
   Headphones,
+  List,
+  Loader2,
   Pause,
   PinOff,
   Play,
@@ -14,7 +18,17 @@ import {
   Zap,
 } from 'lucide-react';
 import { AudioPlayerState, ConnectionMode, FileFormat, LibraryBook } from '../types/nocturne';
+import { fetchAdapterChapters, resolveLibriVoxTracks } from '../services/api';
 import { BookCover } from './BookCover';
+
+interface AudioTrackRow {
+  id: string;
+  title: string;
+  start?: number;
+  end?: number;
+  streamUrl?: string;
+  durationLabel?: string;
+}
 
 interface AudioScreenProps {
   connectionMode: ConnectionMode;
@@ -22,6 +36,12 @@ interface AudioScreenProps {
   audiobooks: LibraryBook[];
   player: AudioPlayerState;
   onSelectTrack: (bookId: string, autoPlay?: boolean) => void;
+  onSelectAudioChapter?: (
+    bookId: string,
+    chapterIdx: number,
+    streamUrl?: string,
+    startSeconds?: number
+  ) => void;
   onTogglePlay: () => void;
   onImportAudiobook: (
     title: string,
@@ -57,6 +77,7 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
   audiobooks,
   player,
   onSelectTrack,
+  onSelectAudioChapter,
   onTogglePlay,
   onImportAudiobook,
   onTogglePinOffline,
@@ -75,6 +96,67 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
   const [pickedFile, setPickedFile] = useState<File | undefined>(undefined);
   const [pickedFileName, setPickedFileName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [expandedAudioId, setExpandedAudioId] = useState<string | null>(null);
+  const [tracksCache, setTracksCache] = useState<
+    Record<string, { loading: boolean; tracks: AudioTrackRow[] }>
+  >({});
+
+  const toggleExpandTracks = (book: LibraryBook) => {
+    if (expandedAudioId === book.id) {
+      setExpandedAudioId(null);
+      return;
+    }
+    setExpandedAudioId(book.id);
+    if (tracksCache[book.id]) return;
+
+    if (book.audioChapters && book.audioChapters.length > 0) {
+      setTracksCache((prev) => ({
+        ...prev,
+        [book.id]: {
+          loading: false,
+          tracks: book.audioChapters!.map((c) => ({
+            id: c.id,
+            title: c.title,
+            start: c.start,
+            end: c.end,
+            streamUrl: c.streamUrl,
+          })),
+        },
+      }));
+      return;
+    }
+
+    setTracksCache((prev) => ({ ...prev, [book.id]: { loading: true, tracks: [] } }));
+    void (async () => {
+      try {
+        let rows: AudioTrackRow[] = [];
+        if (book.audioRssUrl) {
+          const lv = await resolveLibriVoxTracks(book.audioRssUrl);
+          if (lv?.tracks.length) {
+            rows = lv.tracks.map((t) => ({
+              id: t.id,
+              title: t.title,
+              start: t.start,
+              end: t.end,
+              streamUrl: t.streamUrl,
+            }));
+          }
+        }
+        if (rows.length === 0 && book.sourceId) {
+          const chs = await fetchAdapterChapters(book);
+          rows = chs.map((c) => ({
+            id: c.id,
+            title: c.title,
+            streamUrl: c.audioUrl || c.url,
+            durationLabel: c.durationLabel,
+          }));
+        }
+        setTracksCache((prev) => ({ ...prev, [book.id]: { loading: false, tracks: rows } }));
+      } catch {
+        setTracksCache((prev) => ({ ...prev, [book.id]: { loading: false, tracks: [] } }));
+      }
+    })();
+  };
 
   // Strict Audiobook Library: M4B, MP3, Audiobookshelf, and Online stream audiobooks
   const visibleAudiobooks = useMemo(() => {
@@ -404,8 +486,12 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                         </div>
 
                         <p className="text-[11px] font-mono-tech text-cyan-600 dark:text-[#00F2FE] mt-1">
-                          {isPlaying ? 'Playing' : isCurrent ? 'Paused' : 'Ready'} · Ch.{' '}
+                          {isPlaying ? 'Playing' : isCurrent ? 'Paused' : book.progress >= 100 ? 'Finished' : book.progress > 0 ? 'In Progress' : 'Ready'} · Ch.{' '}
                           {book.currentChapter ?? 1}
+                          {(book.totalChapters || book.audioChapters?.length)
+                            ? ` / ${book.totalChapters || book.audioChapters?.length}`
+                            : ''}
+                          {book.progress > 0 ? ` · ${book.progress}%` : ''}
                         </p>
 
                         <div className="mt-2.5 flex items-center gap-2.5">
@@ -466,12 +552,33 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                         />
                       </div>
                       <div className="flex items-center justify-between text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
-                        <span>{formatTimecode(curSec)}</span>
+                        <span>
+                          {formatTimecode(curSec)} / {formatTimecode(totalSec)}
+                          {totalSec > curSec ? ` · ${formatTimecode(totalSec - curSec)} left` : ''}
+                        </span>
                         <span>
                           {book.format} · {book.bitrate ?? '128kbps'}
                         </span>
                       </div>
-                      <div className="pt-1.5 flex items-center justify-end">
+                      <div className="pt-1.5 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => toggleExpandTracks(book)}
+                          className="min-h-[30px] px-2.5 py-1 rounded-lg border border-slate-300/70 dark:border-[#2D3359] bg-white/60 dark:bg-[#12162B] text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:border-emerald-500/60 transition-colors"
+                        >
+                          <List className="w-3 h-3 text-emerald-500 dark:text-[#00E676]" />
+                          <span>
+                            Chapters
+                            {(tracksCache[book.id]?.tracks.length || book.audioChapters?.length || book.totalChapters)
+                              ? ` (${tracksCache[book.id]?.tracks.length || book.audioChapters?.length || book.totalChapters})`
+                              : ''}
+                          </span>
+                          <ChevronDown
+                            className={`w-3 h-3 transition-transform ${
+                              expandedAudioId === book.id ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
                         {book.cachedLocally && book.storageMode !== 'stream' ? (
                           <button
                             type="button"
@@ -485,7 +592,7 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                             className="min-h-[30px] px-2.5 py-1 rounded-lg border border-amber-500/45 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-amber-500/20 transition-colors"
                           >
                             <PinOff className="w-3 h-3" />
-                            <span>Remove Download (Keep in Library)</span>
+                            <span>Remove Download</span>
                           </button>
                         ) : (
                           <button
@@ -500,10 +607,86 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                             className="min-h-[30px] px-2.5 py-1 rounded-lg border border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-cyan-500/20 transition-colors"
                           >
                             <CloudDownload className="w-3 h-3" />
-                            <span>Download for Offline</span>
+                            <span>Download</span>
                           </button>
                         )}
                       </div>
+
+                      {/* Expandable Audiobook Chapters / Tracks List */}
+                      {expandedAudioId === book.id && (
+                        <div className="mt-2 rounded-xl border border-slate-200/80 dark:border-[#22263F] bg-slate-50/70 dark:bg-[#080B19]/80 divide-y divide-slate-200/60 dark:divide-[#1B203A] max-h-48 overflow-y-auto">
+                          {tracksCache[book.id]?.loading ? (
+                            <div className="px-3 py-3 flex items-center justify-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                              <span>Loading audiobook chapters...</span>
+                            </div>
+                          ) : (tracksCache[book.id]?.tracks.length ?? 0) === 0 ? (
+                            <div className="px-3 py-2.5 text-[11px] text-slate-500 dark:text-slate-400">
+                              Single continuous audio file ({book.format} · {formatTimecode(totalSec)}).
+                            </div>
+                          ) : (
+                            tracksCache[book.id]!.tracks.map((tr, idx) => {
+                              const curChIdx = (book.currentChapter ?? 1) - 1;
+                              const isListened = book.progress >= 100 || idx < curChIdx;
+                              const isActiveCh = idx === curChIdx && book.progress < 100;
+                              return (
+                                <button
+                                  key={tr.id}
+                                  type="button"
+                                  onClick={() => {
+                                    if (onSelectAudioChapter) {
+                                      onSelectAudioChapter(book.id, idx, tr.streamUrl, tr.start);
+                                    } else {
+                                      onSelectTrack(book.id, true);
+                                    }
+                                  }}
+                                  className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                                    isActiveCh
+                                      ? 'bg-emerald-500/10 dark:bg-[#0F2422]'
+                                      : 'hover:bg-slate-100/80 dark:hover:bg-[#111730]'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                                    {isListened ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-[#00E676] shrink-0" />
+                                    ) : isActiveCh ? (
+                                      <Volume2 className="w-3.5 h-3.5 text-emerald-500 dark:text-[#00E676] shrink-0" />
+                                    ) : (
+                                      <span className="w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 mx-[3px] shrink-0" />
+                                    )}
+                                    <span
+                                      className={`truncate ${
+                                        isListened
+                                          ? 'text-slate-500 dark:text-slate-400'
+                                          : 'font-medium text-slate-800 dark:text-slate-100'
+                                      }`}
+                                    >
+                                      {tr.title}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold shrink-0 ${
+                                      isListened
+                                        ? 'bg-emerald-500/12 text-emerald-700 dark:text-[#00E676]'
+                                        : isActiveCh
+                                          ? 'bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE]'
+                                          : 'bg-slate-200/70 dark:bg-[#192040] text-slate-500 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    {isListened
+                                      ? 'Listened'
+                                      : isActiveCh
+                                        ? isPlaying
+                                          ? 'Playing'
+                                          : 'Current'
+                                        : tr.durationLabel || (tr.end && tr.start !== undefined ? formatTimecode(tr.end - tr.start) : 'Play')}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
                     </div>
                   </article>
                 );

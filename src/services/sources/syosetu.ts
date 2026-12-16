@@ -74,7 +74,12 @@ export const syosetuAdapter: SourceAdapter = {
   },
 
   async getChapters(item, signal): Promise<SourceChapter[]> {
-    const ncode = (item.externalId || item.id.replace(/^syosetu-/, '')).toLowerCase();
+    const ncode = (
+      (item.externalId && /^n[a-z0-9]+$/i.test(item.externalId) ? item.externalId : undefined) ||
+      (item.pageUrl || item.downloadUrl)?.match(/ncode\.syosetu\.com\/(n[a-z0-9]+)/i)?.[1] ||
+      item.id.match(/syosetu-(n[a-z0-9]+)/i)?.[1] ||
+      ''
+    ).toLowerCase();
     if (!ncode) return [];
 
     const { text } = await fetchTextWithMirrors(

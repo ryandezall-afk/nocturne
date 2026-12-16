@@ -112,9 +112,19 @@ export const wikisourceAdapter: SourceAdapter = {
   },
 
   async getDownloadUrl(item): Promise<ResolvedDownload> {
-    const slug = item.externalId || item.title.replace(/\s+/g, '_');
+    if (item.downloadUrl && item.downloadUrl.includes('ws-export.wmcloud.org')) {
+      return {
+        url: item.downloadUrl,
+        format: 'EPUB',
+        headers: { 'User-Agent': 'Nocturne/1.0 (ebook reader)' },
+      };
+    }
+    const slug =
+      (item.externalId && !/^\d+$/.test(item.externalId) ? item.externalId : undefined) ||
+      item.pageUrl?.match(/\/wiki\/([^?#]+)/)?.[1] ||
+      item.title.replace(/\s+/g, '_');
     return {
-      url: `${WSEXPORT_BASE}/?lang=en&format=epub&page=${encodeURIComponent(slug)}`,
+      url: `${WSEXPORT_BASE}/?lang=en&format=epub&page=${encodeURIComponent(decodeURIComponent(slug))}`,
       format: 'EPUB',
       filename: `${slug}.epub`,
       headers: { 'User-Agent': 'Nocturne/1.0 (ebook reader)' },

@@ -184,22 +184,26 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
     >
       <div className="w-full sm:max-w-3xl max-h-[92vh] flex flex-col glass-panel-elevated rounded-t-3xl sm:rounded-3xl border border-slate-300/60 dark:border-[#2D3359] overflow-hidden shadow-2xl">
         {/* Top Header Bar */}
-        <div className="px-5 py-3.5 border-b border-slate-200/70 dark:border-[#22263F] flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="px-4 py-2.5 border-b border-slate-200/70 dark:border-[#22263F] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             {snapshot?.status === 'resolving' ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono-tech bg-cyan-500/12 dark:bg-[#00F2FE]/12 text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/35">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono-tech bg-cyan-500/12 dark:bg-[#00F2FE]/12 text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/35">
                 <Loader2 className="w-3 h-3 animate-spin" />
                 <span>
-                  Found on {resolvedSources.length} source{resolvedSources.length === 1 ? '' : 's'} • Checking {snapshot.pendingSources} more...
+                  {resolvedSources.length} active · Checking {snapshot.pendingSources} more...
                 </span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono-tech bg-emerald-500/12 dark:bg-[#00E676]/12 text-emerald-700 dark:text-[#00E676] border border-emerald-500/35">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono-tech bg-emerald-500/12 dark:bg-[#00E676]/12 text-emerald-700 dark:text-[#00E676] border border-emerald-500/35">
                 <CheckCircle2 className="w-3 h-3" />
                 <span>
                   {resolvedSources.length > 0
-                    ? `Found on ${resolvedSources.length} source${resolvedSources.length === 1 ? '' : 's'}`
-                    : 'No live sources matched'}
+                    ? `${resolvedSources.length} active source${resolvedSources.length === 1 ? '' : 's'}${
+                        snapshot && snapshot.unavailableSources.length > 0
+                          ? ` · ${snapshot.unavailableSources.length} without`
+                          : ''
+                      }`
+                    : 'No active sources found'}
                 </span>
               </span>
             )}
@@ -209,16 +213,16 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close detail view"
-            className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-[#1E2447] cursor-pointer"
+            className="min-w-[32px] min-h-[32px] rounded-xl flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-[#1E2447] cursor-pointer"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* Canonical Metadata Hero */}
-          <div className="flex gap-4">
+        <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5">
+          {/* Compact Canonical Metadata Hero */}
+          <div className="flex gap-3 items-start rounded-2xl p-3 bg-white/50 dark:bg-[#0D1124]/70 border border-slate-200/70 dark:border-[#22263F]">
             <BookCover
               theme={item.coverTheme}
               title={item.title}
@@ -226,23 +230,23 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
               imageUrl={item.coverImageUrl}
               kind={item.kind}
               enableFallbackLookup
-              className="w-24 h-36 sm:w-28 sm:h-40 rounded-2xl shrink-0 border border-white/15 shadow-xl"
+              className="w-[72px] h-[104px] sm:w-20 sm:h-28 rounded-xl shrink-0 border border-white/15 shadow-lg"
             />
-            <div className="min-w-0 flex-1 space-y-2">
-              <div className="flex flex-wrap items-center gap-1.5">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-1">
                 {item.isSeriesGroup && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono-tech font-bold bg-violet-500/15 text-violet-700 dark:text-[#D8B4FE] border border-violet-500/40">
-                    <Layers className="w-3 h-3" />
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-bold bg-violet-500/15 text-violet-700 dark:text-[#D8B4FE] border border-violet-500/40">
+                    <Layers className="w-2.5 h-2.5" />
                     <span>Series</span>
                   </span>
                 )}
                 {item.status && (
-                  <span className="px-2 py-0.5 rounded-md text-[10px] font-mono-tech font-semibold bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/35">
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/35">
                     {item.status}
                   </span>
                 )}
                 {item.year > 0 && (
-                  <span className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-400">
+                  <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
                     {item.year}
                   </span>
                 )}
@@ -253,31 +257,31 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                 )}
               </div>
 
-              <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white leading-snug">
+              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-tight line-clamp-2">
                 {item.title}
               </h2>
-              <p className="text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-300">
+              <p className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
                 {item.author}
               </p>
-              <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-3 leading-relaxed">
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 line-clamp-2 leading-snug">
                 {item.synopsis}
               </p>
 
               {/* Quick Top-Level Library Action */}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
                 {isInLibrary(item.title) ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/12 border border-emerald-500/40 text-emerald-700 dark:text-[#00E676] text-xs font-semibold">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/12 border border-emerald-500/40 text-emerald-700 dark:text-[#00E676] text-[11px] font-semibold">
+                    <CheckCircle2 className="w-3 h-3" />
                     <span>In Library</span>
                   </span>
                 ) : onAddToLibrary && activeSource ? (
                   <button
                     type="button"
                     onClick={() => onAddToLibrary(item, activeSource.bestRelease)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-violet-500/45 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/20 text-xs font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-violet-500/45 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/20 text-[11px] font-semibold cursor-pointer"
                   >
-                    <BookmarkPlus className="w-3.5 h-3.5" />
-                    <span>Add to Library (☁️ Online)</span>
+                    <BookmarkPlus className="w-3 h-3" />
+                    <span>Add to Library</span>
                   </button>
                 ) : null}
               </div>
@@ -286,10 +290,10 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
 
           {/* Series Coverage Summary Bar (for Multi-Book & Audiobook Series) */}
           {isBookSeries && item.seriesBooks && (
-            <section className="space-y-3">
-              <div className="glass-panel rounded-2xl p-3.5 space-y-2">
+            <section className="space-y-2.5">
+              <div className="glass-panel rounded-xl p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
                     Series Coverage ({item.seriesBooks.length} Books)
                   </span>
                   {onAddSeriesToLibrary && resolvedSources.length > 0 && (
@@ -313,15 +317,15 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                           onAddSeriesToLibrary(entries, item.title);
                         }
                       }}
-                      className="px-2.5 py-1 rounded-lg border border-violet-500/45 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] text-[11px] font-semibold cursor-pointer"
+                      className="px-2 py-0.5 rounded-lg border border-violet-500/45 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] text-[10px] font-semibold cursor-pointer"
                     >
-                      Add Series to Library
+                      Add Series
                     </button>
                   )}
                 </div>
 
                 {resolvedSources.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex flex-wrap gap-1">
                     {resolvedSources.map((src) => {
                       const matchedCount = item.seriesBooks!.filter((b) =>
                         (snapshot?.bookMatchesByTitle[normalizeKey(b.title)] ?? []).some(
@@ -332,12 +336,13 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                       return (
                         <span
                           key={src.sourceId}
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono-tech border ${
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono-tech border ${
                             smartPick?.sourceId === src.sourceId
                               ? 'bg-cyan-500/12 border-cyan-500/45 text-cyan-700 dark:text-[#00F2FE]'
                               : 'bg-white/60 dark:bg-[#12162B] border-slate-200 dark:border-[#22263F] text-slate-700 dark:text-slate-300'
                           }`}
                         >
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-[#00E676]" />
                           <span className="font-semibold">{src.sourceName}:</span>
                           <span>
                             {displayCount}/{item.seriesBooks!.length} {src.bestFormat}
@@ -347,7 +352,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                     })}
                   </div>
                 ) : (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {snapshot?.status === 'resolving'
                       ? 'Checking enabled sources for each book in this series...'
                       : 'No sources matched books in this series.'}
@@ -356,8 +361,8 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
               </div>
 
               {/* Ordered Books in Series List */}
-              <div className="space-y-2">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
+              <div className="space-y-1.5">
+                <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
                   Books in Series
                 </h3>
                 {item.seriesBooks.map((book, idx) => {
@@ -369,31 +374,37 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                   return (
                     <div
                       key={book.id}
-                      className="rounded-2xl border border-slate-200/80 dark:border-[#22263F] bg-white/60 dark:bg-[#0D1124]/80 overflow-hidden"
+                      className="rounded-xl border border-slate-200/80 dark:border-[#22263F] bg-white/60 dark:bg-[#0D1124]/80 overflow-hidden"
                     >
                       <button
                         type="button"
                         onClick={() => setExpandedBookKey(isExpanded ? null : bKey)}
-                        className="w-full px-3.5 py-3 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-slate-100/60 dark:hover:bg-[#141A36]/70"
+                        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-slate-100/60 dark:hover:bg-[#141A36]/70"
                       >
-                        <div className="min-w-0 flex-1 flex items-center gap-2.5">
-                          <span className="px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-700 dark:text-[#D8B4FE] text-[10px] font-mono-tech font-bold shrink-0">
-                            Book {book.seriesPosition ?? idx + 1}
+                        <div className="min-w-0 flex-1 flex items-center gap-2">
+                          <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-700 dark:text-[#D8B4FE] text-[10px] font-mono-tech font-bold shrink-0">
+                            #{book.seriesPosition ?? idx + 1}
                           </span>
-                          <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                             {book.title}
                           </span>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-400">
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span
+                            className={`text-[10px] font-mono-tech ${
+                              matches.length > 0
+                                ? 'text-emerald-600 dark:text-[#00E676] font-semibold'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
                             {matches.length > 0
-                              ? `${matches.length} source${matches.length === 1 ? '' : 's'}`
+                              ? `${matches.length} active`
                               : snapshot?.status === 'resolving'
                                 ? 'Checking...'
-                                : '0 sources'}
+                                : 'None'}
                           </span>
                           <ChevronDown
-                            className={`w-4 h-4 text-slate-400 transition-transform ${
+                            className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
                               isExpanded ? 'rotate-180' : ''
                             }`}
                           />
@@ -403,7 +414,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                       {isExpanded && (
                         <div className="border-t border-slate-200/70 dark:border-[#22263F] divide-y divide-slate-200/60 dark:divide-[#1B203A] bg-slate-50/60 dark:bg-[#080B19]/70">
                           {matches.length === 0 ? (
-                            <div className="px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400">
+                            <div className="px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400">
                               {snapshot?.status === 'resolving'
                                 ? 'Resolving matching releases...'
                                 : 'No direct or server release matched this book yet.'}
@@ -419,37 +430,28 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                               return (
                                 <div
                                   key={`${m.sourceId}-${mIdx}`}
-                                  className="px-3.5 py-2.5 flex items-center justify-between gap-2"
+                                  className="px-3 py-2 flex items-center justify-between gap-2"
                                 >
                                   <div className="min-w-0 flex-1 space-y-0.5">
-                                    <div className="flex flex-wrap items-center gap-1.5">
+                                    <div className="flex flex-wrap items-center gap-1">
                                       <span className="text-xs font-semibold text-slate-900 dark:text-white">
                                         {m.sourceName}
                                       </span>
                                       <span className="px-1.5 py-0.5 rounded text-[9px] font-mono-tech border border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE]">
-                                        {m.protocolBadge}
-                                      </span>
-                                      {isSmart && (
-                                        <span className="inline-flex items-center gap-0.5 text-[10px] font-mono-tech font-bold text-cyan-600 dark:text-[#00F2FE]">
-                                          <Star className="w-3 h-3 fill-current" />
-                                          <span>Smart Pick</span>
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="flex items-center gap-1.5 text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
-                                      <span className="font-bold text-slate-700 dark:text-slate-300">
                                         {m.format}
                                       </span>
-                                      <span>·</span>
-                                      <span>{m.sizeLabel}</span>
-                                      {m.seeds !== undefined && (
-                                        <>
-                                          <span>·</span>
-                                          <span>{m.seeds} seeds</span>
-                                        </>
+                                      {isSmart && (
+                                        <span className="inline-flex items-center gap-0.5 text-[9px] font-mono-tech font-bold text-cyan-600 dark:text-[#00F2FE]">
+                                          <Star className="w-2.5 h-2.5 fill-current" />
+                                          <span>Best</span>
+                                        </span>
                                       )}
+                                      <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
+                                        · {m.sizeLabel}
+                                        {m.seeds !== undefined ? ` · ${m.seeds}s` : ''}
+                                      </span>
                                       {m.vpnProtected && (
-                                        <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-[#00E676]">
+                                        <span className="inline-flex items-center gap-0.5 text-[9px] font-mono-tech text-emerald-600 dark:text-[#00E676]">
                                           <Shield className="w-2.5 h-2.5" />
                                           VPN
                                         </span>
@@ -457,13 +459,13 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                     </div>
                                   </div>
 
-                                  <div className="flex items-center gap-1.5 shrink-0">
+                                  <div className="flex items-center gap-1 shrink-0">
                                     {saved ? (
-                                      <span className="px-2 py-1 rounded-lg text-[10px] font-mono-tech text-emerald-600 dark:text-[#00E676] bg-emerald-500/10">
+                                      <span className="px-2 py-0.5 rounded text-[10px] font-mono-tech text-emerald-600 dark:text-[#00E676] bg-emerald-500/10">
                                         Saved
                                       </span>
                                     ) : queued ? (
-                                      <span className="px-2 py-1 rounded-lg text-[10px] font-mono-tech text-violet-600 dark:text-[#D8B4FE] bg-violet-500/10">
+                                      <span className="px-2 py-0.5 rounded text-[10px] font-mono-tech text-violet-600 dark:text-[#D8B4FE] bg-violet-500/10">
                                         Queued
                                       </span>
                                     ) : (
@@ -472,12 +474,12 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                           <button
                                             type="button"
                                             onClick={() => onStreamItem(m.discoverItem, m.release)}
-                                            className="min-h-[32px] px-2.5 rounded-lg bg-emerald-500/12 border border-emerald-500/45 text-emerald-700 dark:text-[#00E676] text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                            className="h-7 px-2 rounded-lg bg-emerald-500/12 border border-emerald-500/45 text-emerald-700 dark:text-[#00E676] text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                                           >
                                             {m.format === 'M4B' || m.format === 'MP3' ? (
                                               <>
                                                 <Play className="w-3 h-3 fill-current" />
-                                                <span>Listen</span>
+                                                <span>Play</span>
                                               </>
                                             ) : (
                                               <>
@@ -494,14 +496,14 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                               ? onOpenConnectModal()
                                               : onDownloadItem(m.discoverItem, target, m.release)
                                           }
-                                          className="min-h-[32px] px-2.5 rounded-lg bg-cyan-500/12 border border-cyan-500/45 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                          className="h-7 px-2 rounded-lg bg-cyan-500/12 border border-cyan-500/45 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                                         >
                                           {locked ? (
                                             <Lock className="w-3 h-3" />
                                           ) : (
                                             <Download className="w-3 h-3" />
                                           )}
-                                          <span>{locked ? 'Connect' : 'Download'}</span>
+                                          <span>{locked ? 'Connect' : 'Save'}</span>
                                         </button>
                                       </>
                                     )}
@@ -519,37 +521,44 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
             </section>
           )}
 
-          {/* Available Platforms List (Manga, Web Novels, and Single Books) */}
+          {/* Available Sources List (Manga, Web Novels, Audiobooks, and Single Books) */}
           {!isBookSeries && (
-            <section className="space-y-3">
+            <section className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
-                  Available Platforms ({resolvedSources.length})
+                <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
+                  Sources ({resolvedSources.length} Active
+                  {snapshot && snapshot.unavailableSources.length > 0
+                    ? ` · ${snapshot.unavailableSources.length} Unavailable`
+                    : ''}
+                  )
                 </h3>
               </div>
 
               {resolvedSources.length === 0 ? (
-                <div className="glass-panel rounded-2xl p-6 text-center space-y-2">
+                <div className="glass-panel rounded-xl p-4 text-center space-y-1.5">
                   {snapshot?.status === 'resolving' ? (
                     <>
-                      <Loader2 className="w-5 h-5 animate-spin text-cyan-500 mx-auto" />
+                      <Loader2 className="w-4 h-4 animate-spin text-cyan-500 mx-auto" />
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Checking enabled sources for live chapters & downloads...
+                        Checking enabled sources for live chapters &amp; downloads...
                       </p>
                     </>
                   ) : (
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      No enabled sources returned a match for &ldquo;{item.title}&rdquo;.
+                      No enabled sources actively have chapters or files for &ldquo;{item.title}&rdquo;.
                     </p>
                   )}
                 </div>
               ) : (
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   {resolvedSources.map((src) => {
                     const isSmart = smartPick?.sourceId === src.sourceId;
                     const isSelected = activeSource?.sourceId === src.sourceId;
                     const locked = !isConnected && src.sourceTier === 'server';
                     const target = getTarget(src.sourceTier);
+                    const showMatchedTitle =
+                      src.matchedTitle &&
+                      normalizeKey(src.matchedTitle) !== normalizeKey(item.title);
 
                     return (
                       <div
@@ -563,15 +572,20 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                             setSelectedSourceId(src.sourceId);
                           }
                         }}
-                        className={`rounded-2xl p-3 border transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                        className={`rounded-xl px-3 py-2 border transition-all cursor-pointer space-y-1.5 ${
                           isSelected
-                            ? 'bg-cyan-500/[0.08] dark:bg-[#141D3D]/95 border-cyan-500/65 dark:border-[#00F2FE]/65 shadow-[0_0_18px_rgba(0,242,254,0.12)]'
+                            ? 'bg-cyan-500/[0.08] dark:bg-[#141D3D]/95 border-cyan-500/65 dark:border-[#00F2FE]/65 shadow-[0_0_14px_rgba(0,242,254,0.12)]'
                             : 'bg-white/60 dark:bg-[#0D1124]/80 border-slate-200/80 dark:border-[#22263F] hover:border-slate-300 dark:hover:border-[#343B66]'
                         }`}
                       >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                        {/* Row 1: Source Name + Badges + Compact Actions */}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                            <span
+                              className="w-2 h-2 rounded-full bg-emerald-500 dark:bg-[#00E676] shrink-0"
+                              title="Actively available"
+                            />
+                            <span className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-white truncate">
                               {src.sourceName}
                             </span>
                             <span
@@ -581,91 +595,106 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                   : 'bg-cyan-500/10 border-cyan-500/35 text-cyan-700 dark:text-[#00F2FE]'
                               }`}
                             >
-                              {src.protocolBadge}
+                              {src.bestFormat}
                             </span>
                             {isSmart && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono-tech font-bold bg-cyan-500/15 text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/40 shadow-[0_0_10px_rgba(0,242,254,0.2)]">
-                                <Star className="w-3 h-3 fill-current" />
-                                <span>Smart Pick</span>
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-bold bg-cyan-500/15 text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/40">
+                                <Star className="w-2.5 h-2.5 fill-current" />
+                                <span>Best</span>
                               </span>
                             )}
                           </div>
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono-tech text-slate-600 dark:text-slate-300">
-                            <span className="font-semibold">{src.coverageLabel}</span>
-                            {src.latestChapterLabel && (
-                              <>
-                                <span className="text-slate-400">·</span>
-                                <span className="text-slate-500 dark:text-slate-400">
-                                  Latest: {src.latestChapterLabel}
-                                </span>
-                              </>
-                            )}
-                            <span className="text-slate-400">·</span>
-                            <span>{src.bestFormat}</span>
-                          </div>
-                        </div>
 
-                        <div
-                          className="flex items-center gap-1.5 shrink-0"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {onStreamItem && !locked && src.items[0] && (
+                          <div
+                            className="flex items-center gap-1 shrink-0"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {onStreamItem && !locked && src.items[0] && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onStreamItem(src.items[0].discoverItem, src.items[0].release)
+                                }
+                                className="h-7 px-2.5 rounded-lg grad-cyan text-slate-950 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                              >
+                                {src.bestFormat === 'M4B' || src.bestFormat === 'MP3' ? (
+                                  <>
+                                    <Play className="w-3 h-3 fill-current" />
+                                    <span>Listen</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <BookOpen className="w-3 h-3" />
+                                    <span>Read</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() =>
-                                onStreamItem(src.items[0].discoverItem, src.items[0].release)
-                              }
-                              className="min-h-[34px] px-3 rounded-xl grad-cyan text-slate-950 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                              onClick={() => {
+                                if (locked) {
+                                  onOpenConnectModal();
+                                } else if (src.items.length > 1 && onDownloadSeries) {
+                                  onDownloadSeries(
+                                    src.items.map((ci) => ({
+                                      item: ci.discoverItem,
+                                      release: ci.release,
+                                    })),
+                                    target,
+                                    item.title
+                                  );
+                                } else if (src.items[0]) {
+                                  onDownloadItem(
+                                    src.items[0].discoverItem,
+                                    target,
+                                    src.items[0].release
+                                  );
+                                }
+                              }}
+                              title={locked ? 'Connect Home Server' : src.items.length > 1 ? 'Download All' : 'Download'}
+                              className="h-7 px-2 rounded-lg border border-cyan-500/45 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/20 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                             >
-                              {src.bestFormat === 'M4B' || src.bestFormat === 'MP3' ? (
+                              {locked ? (
                                 <>
-                                  <Play className="w-3.5 h-3.5 fill-current" />
-                                  <span>Listen</span>
+                                  <Lock className="w-3 h-3" />
+                                  <span>Connect</span>
                                 </>
                               ) : (
                                 <>
-                                  <BookOpen className="w-3.5 h-3.5" />
-                                  <span>Read Now</span>
+                                  <Download className="w-3 h-3" />
+                                  <span className="hidden sm:inline">
+                                    {src.items.length > 1 ? 'All' : 'Save'}
+                                  </span>
                                 </>
                               )}
                             </button>
+                          </div>
+                        </div>
+
+                        {/* Row 2: Exact Availability & Coverage Summary */}
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono-tech text-slate-600 dark:text-slate-300 pl-3.5">
+                          <span className="text-emerald-700 dark:text-[#00E676] font-semibold">
+                            Active
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span className="font-semibold">{src.coverageLabel}</span>
+                          {src.latestChapterLabel && (
+                            <>
+                              <span className="text-slate-400">·</span>
+                              <span className="text-slate-500 dark:text-slate-400">
+                                Latest: {src.latestChapterLabel}
+                              </span>
+                            </>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (locked) {
-                                onOpenConnectModal();
-                              } else if (src.items.length > 1 && onDownloadSeries) {
-                                onDownloadSeries(
-                                  src.items.map((ci) => ({
-                                    item: ci.discoverItem,
-                                    release: ci.release,
-                                  })),
-                                  target,
-                                  item.title
-                                );
-                              } else if (src.items[0]) {
-                                onDownloadItem(
-                                  src.items[0].discoverItem,
-                                  target,
-                                  src.items[0].release
-                                );
-                              }
-                            }}
-                            className="min-h-[34px] px-3 rounded-xl border border-cyan-500/50 bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/20 text-xs font-bold flex items-center gap-1 cursor-pointer"
-                          >
-                            {locked ? (
-                              <>
-                                <Lock className="w-3.5 h-3.5" />
-                                <span>Connect</span>
-                              </>
-                            ) : (
-                              <>
-                                <Download className="w-3.5 h-3.5" />
-                                <span>{src.items.length > 1 ? 'Download All' : 'Download'}</span>
-                              </>
-                            )}
-                          </button>
+                          {showMatchedTitle && (
+                            <>
+                              <span className="text-slate-400">·</span>
+                              <span className="text-amber-600 dark:text-amber-300 truncate max-w-[240px]">
+                                Title: &ldquo;{src.matchedTitle}&rdquo;
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     );
@@ -673,17 +702,22 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                 </div>
               )}
 
-              {/* Chapter / Release List for Selected Source */}
+              {/* Chapter / Track / Release List for Selected Source */}
               {activeSource && activeSource.items.length > 0 && (
-                <div className="space-y-2 pt-2">
+                <div className="space-y-1.5 pt-1">
                   <div className="flex items-center justify-between gap-2">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
-                      {activeSource.sourceName} · {isChapterBased ? 'Chapters' : 'Releases'} (
-                      {activeSource.items.length})
+                    <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
+                      {activeSource.sourceName} ·{' '}
+                      {item.kind === 'audiobook'
+                        ? 'Tracks'
+                        : isChapterBased
+                          ? 'Chapters'
+                          : 'Editions'}{' '}
+                      ({activeSource.items.length})
                     </h4>
                   </div>
 
-                  <div className="rounded-2xl border border-slate-200/80 dark:border-[#22263F] bg-slate-50/70 dark:bg-[#080B19]/80 divide-y divide-slate-200/60 dark:divide-[#1B203A] max-h-72 overflow-y-auto">
+                  <div className="rounded-xl border border-slate-200/80 dark:border-[#22263F] bg-slate-50/70 dark:bg-[#080B19]/80 divide-y divide-slate-200/60 dark:divide-[#1B203A] max-h-64 overflow-y-auto">
                     {activeSource.items.map((ci) => {
                       const saved = isInLibrary(ci.discoverItem.title);
                       const queued = isInQueue(ci.discoverItem.title);
@@ -693,45 +727,34 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                       return (
                         <div
                           key={ci.id}
-                          className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                          className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
                         >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              {ci.numberLabel && (
-                                <span className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-[#192040] text-[10px] font-mono-tech font-bold text-slate-700 dark:text-cyan-300 shrink-0">
-                                  {ci.numberLabel}
-                                </span>
-                              )}
-                              <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
-                                {ci.title}
+                          <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                            {ci.numberLabel && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-[#192040] text-[10px] font-mono-tech font-bold text-slate-700 dark:text-cyan-300 shrink-0">
+                                {ci.numberLabel}
                               </span>
-                            </div>
-                            <div className="flex items-center gap-1.5 text-[10px] font-mono-tech text-slate-500 dark:text-slate-400 mt-0.5">
-                              <span className="font-semibold text-slate-700 dark:text-slate-300">
-                                {ci.format}
-                              </span>
-                              {ci.sizeLabel && (
-                                <>
-                                  <span>·</span>
-                                  <span>{ci.sizeLabel}</span>
-                                </>
-                              )}
-                              {ci.durationLabel && (
-                                <>
-                                  <span>·</span>
-                                  <span>{ci.durationLabel}</span>
-                                </>
-                              )}
-                            </div>
+                            )}
+                            <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                              {ci.title}
+                            </span>
+                            <span className="text-[10px] font-mono-tech text-slate-400 shrink-0 hidden sm:inline">
+                              · {ci.format}
+                              {ci.durationLabel
+                                ? ` · ${ci.durationLabel}`
+                                : ci.sizeLabel
+                                  ? ` · ${ci.sizeLabel}`
+                                  : ''}
+                            </span>
                           </div>
 
                           {saved ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-mono-tech font-semibold text-emerald-700 dark:text-[#00E676] bg-emerald-500/10">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono-tech font-semibold text-emerald-700 dark:text-[#00E676] bg-emerald-500/10 shrink-0">
                               <Check className="w-3 h-3" />
                               <span>Saved</span>
                             </span>
                           ) : queued ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-mono-tech font-semibold text-violet-700 dark:text-[#D8B4FE] bg-violet-500/10">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono-tech font-semibold text-violet-700 dark:text-[#D8B4FE] bg-violet-500/10 shrink-0">
                               <Clock className="w-3 h-3" />
                               <span>Queued</span>
                             </span>
@@ -740,12 +763,16 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                               {onStreamItem && !locked && (
                                 <button
                                   type="button"
-                                  title={`Read ${ci.title}`}
+                                  title={`${ci.format === 'MP3' || ci.format === 'M4B' ? 'Listen to' : 'Read'} ${ci.title}`}
                                   onClick={() => onStreamItem(ci.discoverItem, ci.release)}
-                                  className="min-w-[32px] min-h-[30px] px-2.5 rounded-lg border border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-[#00E676] flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
+                                  className="h-7 px-2 rounded-lg border border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-[#00E676] flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
                                 >
-                                  <BookOpen className="w-3.5 h-3.5" />
-                                  <span>Read</span>
+                                  {ci.format === 'MP3' || ci.format === 'M4B' ? (
+                                    <Play className="w-3 h-3 fill-current" />
+                                  ) : (
+                                    <BookOpen className="w-3 h-3" />
+                                  )}
+                                  <span>{ci.format === 'MP3' || ci.format === 'M4B' ? 'Play' : 'Read'}</span>
                                 </button>
                               )}
                               <button
@@ -756,9 +783,9 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                     ? onOpenConnectModal()
                                     : onDownloadItem(ci.discoverItem, target, ci.release)
                                 }
-                                className="min-w-[32px] min-h-[30px] px-2 rounded-lg border border-cyan-500/45 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-[#00F2FE] flex items-center justify-center cursor-pointer"
+                                className="w-7 h-7 rounded-lg border border-cyan-500/45 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-[#00F2FE] flex items-center justify-center cursor-pointer"
                               >
-                                <Download className="w-3.5 h-3.5" />
+                                <Download className="w-3 h-3" />
                               </button>
                             </div>
                           )}
@@ -771,32 +798,44 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
             </section>
           )}
 
-          {/* Subtle Collapsed Unavailable / Blocked Footnote */}
+          {/* Compact Checked Sources Without Active Chapters / Files (Always Visible Summary) */}
           {snapshot && snapshot.unavailableSources.length > 0 && (
-            <div className="pt-1 border-t border-slate-200/70 dark:border-[#22263F]">
+            <div className="rounded-xl border border-slate-200/70 dark:border-[#22263F] bg-slate-50/50 dark:bg-[#090C1A]/70 px-3 py-2 space-y-1.5">
               <button
                 type="button"
                 onClick={() => setShowUnavailable((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 text-[11px] font-mono-tech text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                className="w-full flex items-center justify-between gap-2 text-[11px] font-mono-tech text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
               >
-                <AlertCircle className="w-3.5 h-3.5 text-amber-400" />
-                <span>
-                  Unavailable / Blocked ({snapshot.unavailableSources.length})
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>
+                    No Active {isChapterBased ? 'Chapters' : 'Files'} ({snapshot.unavailableSources.length})
+                  </span>
                 </span>
                 <ChevronDown
                   className={`w-3.5 h-3.5 transition-transform ${
-                    showUnavailable ? 'rotate-180' : ''
+                    !showUnavailable ? 'rotate-180' : ''
                   }`}
                 />
               </button>
-              {showUnavailable && (
-                <div className="mt-2 space-y-1 text-[11px] font-mono-tech text-slate-500 dark:text-slate-400 pl-5">
+              {!showUnavailable && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 pt-0.5">
                   {snapshot.unavailableSources.map((u) => (
-                    <div key={u.sourceId}>
-                      <span className="font-semibold text-slate-700 dark:text-slate-300">
-                        {u.sourceName}:
-                      </span>{' '}
-                      <span>{u.reason}</span>
+                    <div
+                      key={u.sourceId}
+                      className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white/50 dark:bg-[#0F1328]/80 border border-slate-200/60 dark:border-[#1E2340] text-[10px] font-mono-tech"
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-300 shrink-0">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            u.isBlocked ? 'bg-rose-400' : 'bg-slate-400 dark:bg-slate-600'
+                          }`}
+                        />
+                        {u.sourceName}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400 truncate text-right">
+                        {u.reason}
+                      </span>
                     </div>
                   ))}
                 </div>

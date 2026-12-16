@@ -98,7 +98,28 @@ export const tapasNovelsAdapter: SourceAdapter = {
   },
 
   async getChapters(item, signal): Promise<SourceChapter[]> {
-    const seriesId = item.externalId || item.id.replace(/^tapas-/, '');
+    let seriesId =
+      (item.externalId && /^\d+$/.test(item.externalId) ? item.externalId : undefined) ||
+      item.id.match(/tapas-(\d+)/)?.[1] ||
+      item.pageUrl?.match(/\/series\/(\d+)/)?.[1];
+
+    // If opened directly from a /episode/<id> URL, extract data-series-id from the episode page
+    const candidateUrl = item.pageUrl || item.downloadUrl;
+    if (!seriesId && candidateUrl && /\/episode\/\d+/i.test(candidateUrl)) {
+      try {
+        const { text: epHtml } = await fetchTextWithMirrors([TAPAS_BASE], () => candidateUrl, {
+          signal,
+          timeoutMs: DOWNLOAD_TIMEOUT_MS,
+          referer: `${TAPAS_BASE}/`,
+        });
+        seriesId =
+          epHtml.match(/data-series-id=["'](\d+)["']/i)?.[1] ||
+          epHtml.match(/seriesId\s*[:=]\s*["']?(\d+)/i)?.[1];
+      } catch {
+        // Caller will fall back to streaming the direct episode URL
+      }
+    }
+
     if (!seriesId) return [];
 
     const { data } = await fetchJsonWithMirrors<TapasEpisodesResponse>(

@@ -43,6 +43,7 @@ import {
   type SourceSearchOutcome,
 } from './directSearch';
 import { getBuiltinAdapter, getImageRefererForUrl } from './sources/registry';
+import { IMAGE_ACCEPT_HEADER, sourceFetch, SourceHttpError } from './sources/http';
 import { htmlToParagraphs } from './sources/html';
 import type { SourceChapter, SourceSearchResult } from './sources/types';
 import { groupAndMergeSearchResults } from './searchGrouping';
@@ -1648,10 +1649,14 @@ export async function fetchMangaDexChapters(
 
 export async function fetchMangaDexChapterPages(chapterId: string): Promise<string[]> {
   try {
-    const res = await nativeFetchWithTimeout(
+    const res = await sourceFetch(
       `https://api.mangadex.org/at-home/server/${encodeURIComponent(chapterId)}`,
-      { method: 'GET' },
-      12000
+      {
+        method: 'GET',
+        headers: { 'User-Agent': 'Nocturne/1.0' },
+        accept: 'application/json',
+        timeoutMs: 12000,
+      }
     );
     if (!res.ok) return [];
     const data = (await res.json()) as {
@@ -1767,8 +1772,18 @@ export async function fetchKavitaChapterPages(
 }
 
 export async function streamHtmlMangaPages(pageUrl: string): Promise<string[]> {
-  const res = await nativeFetchWithTimeout(pageUrl, { method: 'GET' }, 12000);
-  if (!res.ok) throw new Error(`HTTP ${res.status} loading manga page`);
+  let referer: string | undefined;
+  try {
+    referer = getImageRefererForUrl(pageUrl) ?? `${new URL(pageUrl).origin}/`;
+  } catch {
+    referer = undefined;
+  }
+  const res = await sourceFetch(pageUrl, {
+    method: 'GET',
+    referer,
+    timeoutMs: 12000,
+  });
+  if (!res.ok) throw new SourceHttpError(pageUrl, res.status, res.statusText);
   const html = await res.text();
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const imgs = Array.from(doc.querySelectorAll('img'));
@@ -1806,8 +1821,18 @@ export interface StreamedHtmlChapter {
 }
 
 export async function streamHtmlChapter(chapterUrl: string): Promise<StreamedHtmlChapter> {
-  const res = await nativeFetchWithTimeout(chapterUrl, { method: 'GET' }, 12000);
-  if (!res.ok) throw new Error(`HTTP ${res.status} loading web chapter`);
+  let referer: string | undefined;
+  try {
+    referer = `${new URL(chapterUrl).origin}/`;
+  } catch {
+    referer = undefined;
+  }
+  const res = await sourceFetch(chapterUrl, {
+    method: 'GET',
+    referer,
+    timeoutMs: 12000,
+  });
+  if (!res.ok) throw new SourceHttpError(chapterUrl, res.status, res.statusText);
   const html = await res.text();
   const doc = new DOMParser().parseFromString(html, 'text/html');
   doc.querySelectorAll('script, style, nav, header, footer, aside, noscript, iframe, form').forEach((n) => n.remove());
@@ -2006,20 +2031,34 @@ export async function fetchRemoteEpubArrayBuffer(book: LibraryBook): Promise<{
   }
   if (!targetUrl) return null;
 
-  let res = await nativeFetchWithTimeout(
-    targetUrl,
-    { method: 'GET', headers: customHeaders },
-    25000
-  );
+  let referer: string | undefined;
+  try {
+    referer = `${new URL(targetUrl).origin}/`;
+  } catch {
+    referer = undefined;
+  }
+
+  let res = await sourceFetch(targetUrl, {
+    method: 'GET',
+    headers: customHeaders,
+    referer,
+    accept: 'application/epub+zip,application/octet-stream,*/*;q=0.8',
+    timeoutMs: 25000,
+  });
   if (!res.ok && book.archiveIdentifier) {
     const resolved = await resolveArchiveDownloadUrl(book.archiveIdentifier, 'EPUB');
     if (resolved && resolved !== targetUrl) {
       targetUrl = resolved;
-      res = await nativeFetchWithTimeout(targetUrl, { method: 'GET', headers: customHeaders }, 25000);
+      res = await sourceFetch(targetUrl, {
+        method: 'GET',
+        headers: customHeaders,
+        accept: 'application/epub+zip,application/octet-stream,*/*;q=0.8',
+        timeoutMs: 25000,
+      });
     }
   }
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status} while streaming EPUB.`);
+    throw new SourceHttpError(targetUrl, res.status, res.statusText);
   }
   const contentType = res.headers.get('content-type') || 'application/epub+zip';
   const buffer = await res.arrayBuffer();
@@ -2579,7 +2618,12 @@ export async function resolveLibriVoxTracks(
   tracks: Array<{ id: string; title: string; start: number; end: number; streamUrl: string }>;
 } | null> {
   try {
-    const res = await nativeFetchWithTimeout(rssUrl, { method: 'GET', signal }, 10000);
+    const res = await sourceFetch(rssUrl, {
+      method: 'GET',
+      accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+      timeoutMs: 10000,
+      signal,
+    });
     if (!res.ok) return null;
     const xml = await res.text();
     const doc = new DOMParser().parseFromString(xml, 'application/xml');
@@ -2736,15 +2780,20 @@ export async function executeDirectDownload(
     const zip = new JSZip();
     const started = performance.now();
     let totalBytes = 0;
+    let downloadedPageCount = 0;
     for (let i = 0; i < pageUrls.length; i += 1) {
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const ref = imgHeaders?.Referer || getImageRefererForUrl(pageUrls[i], activeSourceId);
-      const pageRes = await nativeFetch(pageUrls[i], {
+      const pageRes = await sourceFetch(pageUrls[i], {
         signal: options.signal,
-        headers: ref ? { Referer: ref } : undefined,
+        referer: ref,
+        accept: IMAGE_ACCEPT_HEADER,
+        timeoutMs: 20000,
       });
       if (!pageRes.ok) continue;
       const buf = await pageRes.arrayBuffer();
+      if (buf.byteLength === 0) continue;
+      downloadedPageCount += 1;
       totalBytes += buf.byteLength;
       const ext = pageUrls[i].split('.').pop()?.split('?')[0] || 'jpg';
       zip.file(`page_${String(i + 1).padStart(4, '0')}.${ext}`, buf);
@@ -2752,6 +2801,9 @@ export async function executeDirectDownload(
       const elapsedSec = Math.max(0.2, (performance.now() - started) / 1000);
       const mbps = +((totalBytes / (1024 * 1024)) / elapsedSec).toFixed(2);
       options.onProgress(pct, mbps, `Page ${i + 1}/${pageUrls.length}`);
+    }
+    if (downloadedPageCount === 0) {
+      throw new Error(`Failed to download any manga page images for "${item.title}".`);
     }
     blob = await zip.generateAsync({ type: 'blob' });
     format = 'CBZ';
@@ -2893,7 +2945,19 @@ export async function executeDirectDownload(
           continue;
         }
 
-        let res = await nativeFetch(url, { signal: options.signal, headers: downloadHeaders });
+        let urlReferer: string | undefined;
+        try {
+          urlReferer = `${new URL(url).origin}/`;
+        } catch {
+          urlReferer = undefined;
+        }
+        let res = await sourceFetch(url, {
+          signal: options.signal,
+          headers: downloadHeaders,
+          referer: urlReferer,
+          accept: '*/*',
+          timeoutMs: 60000,
+        });
 
         // If guessed Internet Archive filename returned 404, query IA metadata for the real filename
         if (!res.ok && candidate.archiveIdentifier) {
@@ -2905,7 +2969,11 @@ export async function executeDirectDownload(
           if (resolved && resolved !== url) {
             url = resolved;
             if (item.kind === 'audiobook') resolvedStreamUrl = resolved;
-            res = await nativeFetch(url, { signal: options.signal });
+            res = await sourceFetch(url, {
+              signal: options.signal,
+              accept: '*/*',
+              timeoutMs: 60000,
+            });
           }
         }
 

@@ -4,6 +4,7 @@ import {
   AppSettings,
   AudioPlayerState,
   BookmarkItem,
+  ChapterProgressEntry,
   ClaimStatusResult,
   ConnectionMode,
   DiscoverFilter,
@@ -1906,11 +1907,51 @@ export default function App() {
     setActiveReaderBookId(book.id);
   };
 
+  const handleOpenBookAtChapter = (
+    book: LibraryBook,
+    chapter: { id: string; title: string; url?: string; chapterIndex?: number; mangadexChapterId?: string }
+  ) => {
+    setLibrary((prev) =>
+      prev.map((b) =>
+        b.id === book.id
+          ? {
+              ...b,
+              streamUrl: chapter.url ?? b.streamUrl,
+              mangadexChapterId: chapter.mangadexChapterId ?? b.mangadexChapterId,
+              currentChapter:
+                chapter.chapterIndex !== undefined ? chapter.chapterIndex + 1 : b.currentChapter,
+              lastReadChapterId: chapter.id,
+              lastReadChapterTitle: chapter.title,
+              lastReadChapterUrl: chapter.url ?? b.lastReadChapterUrl,
+              lastOpenedAt: Date.now(),
+            }
+          : b
+      )
+    );
+    setActiveReaderBookId(book.id);
+  };
+
   const handleUpdateBookProgress = useCallback(
-    (bookId: string, progress: number) => {
+    (
+      bookId: string,
+      progress: number,
+      chapterUpdate?: ChapterProgressEntry & { chapterIndex?: number; totalChapters?: number }
+    ) => {
       setLibrary((prev) =>
         prev.map((b) => {
-          if (b.id !== bookId || b.progress === progress) return b;
+          if (b.id !== bookId) return b;
+          const prevCh = chapterUpdate
+            ? b.chapterProgress?.[chapterUpdate.chapterId]
+            : undefined;
+          const progressChanged = b.progress !== progress;
+          const chapterChanged =
+            Boolean(chapterUpdate) &&
+            (!prevCh ||
+              prevCh.progress !== chapterUpdate!.progress ||
+              prevCh.completed !== chapterUpdate!.completed ||
+              b.lastReadChapterId !== chapterUpdate!.chapterId);
+          if (!progressChanged && !chapterChanged) return b;
+
           const label =
             progress >= 100
               ? '100% DONE'
@@ -1919,8 +1960,46 @@ export default function App() {
               : b.kind === 'audiobook'
               ? `${progress}% LISTENED`
               : `${progress}% READ`;
-          scheduleProgressCloudSync(b, progress);
-          return { ...b, progress, statusLabel: label, lastOpenedAt: Date.now() };
+
+          if (progressChanged) {
+            scheduleProgressCloudSync(b, progress);
+          }
+
+          const nextChapterProgress = chapterUpdate
+            ? {
+                ...(b.chapterProgress ?? {}),
+                [chapterUpdate.chapterId]: {
+                  chapterId: chapterUpdate.chapterId,
+                  chapterTitle: chapterUpdate.chapterTitle,
+                  chapterUrl: chapterUpdate.chapterUrl,
+                  progress: Math.max(prevCh?.progress ?? 0, chapterUpdate.progress),
+                  completed: Boolean(prevCh?.completed || chapterUpdate.completed),
+                  currentPage: chapterUpdate.currentPage,
+                  totalPages: chapterUpdate.totalPages,
+                  updatedAt: chapterUpdate.updatedAt,
+                },
+              }
+            : b.chapterProgress;
+
+          return {
+            ...b,
+            progress,
+            statusLabel: label,
+            lastOpenedAt: Date.now(),
+            ...(chapterUpdate
+              ? {
+                  chapterProgress: nextChapterProgress,
+                  lastReadChapterId: chapterUpdate.chapterId,
+                  lastReadChapterTitle: chapterUpdate.chapterTitle,
+                  lastReadChapterUrl: chapterUpdate.chapterUrl ?? b.lastReadChapterUrl,
+                  currentChapter:
+                    chapterUpdate.chapterIndex !== undefined
+                      ? chapterUpdate.chapterIndex + 1
+                      : b.currentChapter,
+                  totalChapters: chapterUpdate.totalChapters ?? b.totalChapters,
+                }
+              : {}),
+          };
         })
       );
     },
@@ -2182,6 +2261,7 @@ export default function App() {
             books={readableBooks}
             series={series}
             onOpenBook={handleOpenBook}
+            onOpenBookAtChapter={handleOpenBookAtChapter}
             onPlayAudio={(book) => {
               setAudioPlayer((p) => ({ ...p, activeBookId: book.id, isPlaying: true }));
               setActiveTab('audio');
@@ -2254,6 +2334,27 @@ export default function App() {
                 ...p,
                 activeBookId: bookId,
                 isPlaying: autoPlay ? true : p.isPlaying,
+              }));
+            }}
+            onSelectAudioChapter={(bookId, chapterIdx, streamUrl, startSeconds) => {
+              setLibrary((prev) =>
+                prev.map((b) =>
+                  b.id === bookId
+                    ? {
+                        ...b,
+                        currentChapter: chapterIdx + 1,
+                        ...(streamUrl ? { streamUrl } : {}),
+                        ...(startSeconds !== undefined ? { currentSeconds: startSeconds } : {}),
+                        lastOpenedAt: Date.now(),
+                      }
+                    : b
+                )
+              );
+              loadedAudioIdRef.current = null;
+              setAudioPlayer((p) => ({
+                ...p,
+                activeBookId: bookId,
+                isPlaying: true,
               }));
             }}
             onTogglePlay={() =>

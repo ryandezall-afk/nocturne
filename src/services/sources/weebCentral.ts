@@ -32,7 +32,10 @@ function parseWeebCentralSearch(html: string, domain: string): SourceSearchResul
       card.match(/<h[2-4][^>]*>([\s\S]*?)<\/h[2-4]>/i);
     const imgMatch = card.match(/<(?:img|source)\b[^>]*>/i);
     const imgAlt = imgMatch ? getAttr(imgMatch[0], 'alt') : undefined;
-    const title = stripHtml(titleMatch?.[1] || imgAlt || '').replace(/\s+cover$/i, '').trim();
+    const title = stripHtml(titleMatch?.[1] || imgAlt || '')
+      .replace(/^Official\s+/i, '')
+      .replace(/\s+cover$/i, '')
+      .trim();
     if (!title || title.length < 2) continue;
 
     const rawCover = imgMatch
@@ -133,16 +136,39 @@ export const weebCentralAdapter: SourceAdapter = {
   },
 
   async getChapters(item, signal): Promise<SourceChapter[]> {
-    const seriesId = item.externalId || item.pageUrl?.match(/\/series\/([A-Za-z0-9]+)/)?.[1];
+    let seriesId =
+      item.pageUrl?.match(/\/series\/([A-Za-z0-9]+)/)?.[1] ||
+      (item.externalId && /^[A-Za-z0-9]{20,32}$/.test(item.externalId) ? item.externalId : undefined);
+
+    // If opened directly from a chapter URL, resolve the parent series ID from the chapter page
+    const candidateUrl = item.pageUrl || item.downloadUrl;
+    if (!seriesId && candidateUrl && /\/chapters\/[A-Za-z0-9]+/.test(candidateUrl)) {
+      try {
+        const { text: chPageHtml } = await fetchTextWithMirrors(
+          [WEEBCENTRAL_BASE],
+          () => candidateUrl,
+          {
+            signal,
+            timeoutMs: DOWNLOAD_TIMEOUT_MS,
+            referer: `${WEEBCENTRAL_BASE}/`,
+          }
+        );
+        seriesId = chPageHtml.match(/\/series\/([A-Za-z0-9]{16,32})\//)?.[1];
+      } catch {
+        // Caller will fall back to streaming the direct chapter URL
+      }
+    }
+
     if (!seriesId) return [];
 
     const { text, domain } = await fetchTextWithMirrors(
       [WEEBCENTRAL_BASE],
-      (d) => `${d}/series/${encodeURIComponent(seriesId)}/full-chapter-list`,
+      (d) => `${d}/series/${encodeURIComponent(seriesId!)}/full-chapter-list`,
       {
         signal,
         timeoutMs: DOWNLOAD_TIMEOUT_MS,
         headers: { 'HX-Request': 'true' },
+        referer: `${WEEBCENTRAL_BASE}/`,
       }
     );
 
@@ -174,7 +200,9 @@ export const weebCentralAdapter: SourceAdapter = {
   },
 
   async getStreamPages(chapter, signal): Promise<string[]> {
-    const chId = chapter.id || chapter.url.match(/\/chapters\/([A-Za-z0-9]+)/)?.[1];
+    const chId =
+      chapter.url.match(/\/chapters\/([A-Za-z0-9]+)/)?.[1] ||
+      (/^[A-Za-z0-9]{16,32}$/.test(chapter.id) ? chapter.id : undefined);
     if (!chId) return [];
 
     const { text, domain } = await fetchTextWithMirrors(
@@ -185,7 +213,7 @@ export const weebCentralAdapter: SourceAdapter = {
         signal,
         timeoutMs: DOWNLOAD_TIMEOUT_MS,
         headers: { 'HX-Request': 'true' },
-        referer: chapter.url,
+        referer: `${WEEBCENTRAL_BASE}/`,
       }
     );
 
@@ -197,7 +225,7 @@ export const weebCentralAdapter: SourceAdapter = {
       const src = getAttr(im[0], 'src') || getAttr(im[0], 'data-src');
       const abs = resolveUrl(src, domain);
       if (!abs || seen.has(abs)) continue;
-      if (/logo|avatar|icon|brand/i.test(abs)) continue;
+      if (/logo|avatar|icon|brand|favicon|spinner|loading/i.test(abs)) continue;
       seen.add(abs);
       urls.push(abs);
     }

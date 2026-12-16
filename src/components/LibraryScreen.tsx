@@ -1,16 +1,20 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
   ChevronRight,
+  Clock,
   Cloud,
   CloudDownload,
   FileUp,
   HardDrive,
   Headphones,
   Layers,
+  List,
+  Loader2,
   Pin,
   PinOff,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -25,7 +29,24 @@ import {
   LibraryBook,
   SeriesCollection,
 } from '../types/nocturne';
+import {
+  fetchAdapterChapters,
+  fetchKavitaSeriesChapters,
+  fetchKomgaSeriesChapters,
+  fetchMangaDexChapters,
+} from '../services/api';
+import { getVaultBlob } from '../services/localVault';
+import { parseEpubBlob } from '../services/archiveParser';
+import { getBuiltinAdapter } from '../services/sources/registry';
 import { BookCover } from './BookCover';
+
+interface LibraryChapterRow {
+  id: string;
+  title: string;
+  chapterNumber?: string;
+  url?: string;
+  mangadexChapterId?: string;
+}
 
 interface LibraryScreenProps {
   connectionMode: ConnectionMode;
@@ -33,6 +54,10 @@ interface LibraryScreenProps {
   books: LibraryBook[];
   series: SeriesCollection[];
   onOpenBook: (book: LibraryBook) => void;
+  onOpenBookAtChapter?: (
+    book: LibraryBook,
+    chapter: { id: string; title: string; url?: string; chapterIndex?: number; mangadexChapterId?: string }
+  ) => void;
   onPlayAudio: (book: LibraryBook) => void;
   onImportFile: (input: {
     title: string;
@@ -59,6 +84,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   books,
   series,
   onOpenBook,
+  onOpenBookAtChapter,
   onPlayAudio,
   onImportFile,
   onTogglePinOffline,
@@ -79,6 +105,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   );
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [chaptersCache, setChaptersCache] = useState<
+    Record<string, { loading: boolean; chapters: LibraryChapterRow[] }>
+  >({});
 
   // Import File form state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -137,6 +166,103 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       modeVisibleBooks[0],
     [modeVisibleBooks, selectedBookId, filteredBooks]
   );
+
+  // Hydrate chapter list for the currently selected library book (Manga, Light Novels, or EPUB TOC)
+  useEffect(() => {
+    if (!selectedBook) return;
+    const book = selectedBook;
+    if (chaptersCache[book.id]) return;
+
+    if (book.chapters && book.chapters.length > 0) {
+      setChaptersCache((prev) => ({
+        ...prev,
+        [book.id]: {
+          loading: false,
+          chapters: book.chapters!.map((c, idx) => ({
+            id: c.id,
+            title: c.title || `Chapter ${idx + 1}`,
+            chapterNumber: String(idx + 1),
+          })),
+        },
+      }));
+      return;
+    }
+
+    const adapter = book.sourceId ? getBuiltinAdapter(book.sourceId) : undefined;
+    const canFetchRemoteChapters =
+      Boolean(book.mangadexMangaId) ||
+      Boolean(book.komgaSeriesId) ||
+      Boolean(book.kavitaSeriesId) ||
+      Boolean(adapter?.getChapters);
+    const canInspectLocalEpub = book.cachedLocally && book.format === 'EPUB';
+
+    if (!canFetchRemoteChapters && !canInspectLocalEpub) {
+      setChaptersCache((prev) => ({ ...prev, [book.id]: { loading: false, chapters: [] } }));
+      return;
+    }
+
+    let cancelled = false;
+    setChaptersCache((prev) => ({ ...prev, [book.id]: { loading: true, chapters: [] } }));
+
+    void (async () => {
+      try {
+        let rows: LibraryChapterRow[] = [];
+        if (book.mangadexMangaId) {
+          const chs = await fetchMangaDexChapters(book.mangadexMangaId);
+          rows = chs.map((c) => ({
+            id: c.id,
+            title: c.title,
+            chapterNumber: c.chapter,
+            mangadexChapterId: c.id,
+          }));
+        } else if (book.komgaSeriesId) {
+          const chs = await fetchKomgaSeriesChapters(book.komgaSeriesId);
+          rows = chs.map((c, idx) => ({
+            id: c.id,
+            title: c.title,
+            chapterNumber: String(idx + 1),
+          }));
+        } else if (book.kavitaSeriesId) {
+          const chs = await fetchKavitaSeriesChapters(book.kavitaSeriesId);
+          rows = chs.map((c, idx) => ({
+            id: c.id,
+            title: c.title,
+            chapterNumber: String(idx + 1),
+          }));
+        } else if (adapter?.getChapters) {
+          const chs = await fetchAdapterChapters(book);
+          rows = chs.map((c, idx) => ({
+            id: c.id,
+            title: c.title,
+            chapterNumber: c.chapterNumber || String(idx + 1),
+            url: c.url,
+          }));
+        } else if (canInspectLocalEpub) {
+          const blob = await getVaultBlob(book.id);
+          if (blob) {
+            const parsed = await parseEpubBlob(blob, book.title);
+            parsed.blobUrls.forEach((u) => URL.revokeObjectURL(u));
+            rows = parsed.chapters.map((c, idx) => ({
+              id: c.id,
+              title: c.title || `Chapter ${idx + 1}`,
+              chapterNumber: String(idx + 1),
+            }));
+          }
+        }
+        if (!cancelled) {
+          setChaptersCache((prev) => ({ ...prev, [book.id]: { loading: false, chapters: rows } }));
+        }
+      } catch {
+        if (!cancelled) {
+          setChaptersCache((prev) => ({ ...prev, [book.id]: { loading: false, chapters: [] } }));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBook?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleRefresh = () => {
     setIsRefreshing(true);
@@ -215,11 +341,49 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     const isManga = book.kind === 'manga';
     const isAudio = book.kind === 'audiobook';
     const isServerItem = book.location === 'server' || book.location === 'both';
+    const chState = chaptersCache[book.id];
+    const chapterRows = chState?.chapters ?? [];
+    const chProgressMap = book.chapterProgress ?? {};
+
+    const getChapterEntry = (row: LibraryChapterRow, idx: number) => {
+      const direct =
+        chProgressMap[row.id] ||
+        (row.url ? Object.values(chProgressMap).find((e) => e.chapterUrl === row.url) : undefined);
+      if (direct) return direct;
+      // Fallback inference from overall book progress / currentChapter
+      const total = chapterRows.length || book.totalChapters || 0;
+      const curIdx = (book.currentChapter ?? 1) - 1;
+      if (book.progress >= 100) {
+        return { chapterId: row.id, progress: 100, completed: true, updatedAt: book.lastOpenedAt };
+      }
+      if (total > 1 && book.progress > 0 && idx < curIdx) {
+        return { chapterId: row.id, progress: 100, completed: true, updatedAt: book.lastOpenedAt };
+      }
+      return undefined;
+    };
+
+    const readCount = chapterRows.filter((r, i) => getChapterEntry(r, i)?.completed).length;
+    const inProgressCount = chapterRows.filter((r, i) => {
+      const e = getChapterEntry(r, i);
+      return e && !e.completed && e.progress > 0;
+    }).length;
+    const lastChEntry = book.lastReadChapterId ? chProgressMap[book.lastReadChapterId] : undefined;
+    const totalChaptersDisplay = chapterRows.length || book.totalChapters || 0;
+    const estRemainingMin =
+      !isManga && !isAudio && book.progress < 100
+        ? Math.max(5, Math.round((book.sizeMb || 1.5) * 90 * ((100 - book.progress) / 100)))
+        : 0;
+    const estRemainingLabel =
+      estRemainingMin >= 60
+        ? `~${Math.floor(estRemainingMin / 60)}h ${estRemainingMin % 60}m left`
+        : estRemainingMin > 0
+          ? `~${estRemainingMin}m left`
+          : undefined;
 
     return (
-      <div className="space-y-5">
-        <div className="flex gap-4">
-          <div className="relative w-28 h-40 shrink-0">
+      <div className="space-y-4">
+        <div className="flex gap-3.5">
+          <div className="relative w-24 h-34 shrink-0">
             <BookCover
               theme={book.coverTheme}
               title={book.title}
@@ -229,19 +393,27 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             />
             <div className="absolute top-1.5 right-1.5">{renderLocationBadge(book)}</div>
           </div>
-          <div className="min-w-0 flex-1 space-y-2">
+          <div className="min-w-0 flex-1 space-y-1.5">
             <p className="text-[11px] font-mono-tech text-cyan-600 dark:text-[#00F2FE]">
-              {book.format} · {book.durationLabel ? book.durationLabel : book.sizeLabel} ·{' '}
-              {book.year}
+              {book.format} · {book.durationLabel ? book.durationLabel : book.sizeLabel}
+              {book.year > 0 ? ` · ${book.year}` : ''}
             </p>
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white leading-tight">
+            <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-tight line-clamp-2">
               {book.title}
             </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300">{book.author}</p>
-            <div className="pt-1 space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] font-mono-tech">
-                <span className="text-slate-500 dark:text-slate-400">Progress</span>
-                <span className="text-cyan-600 dark:text-[#00F2FE] font-semibold">
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 truncate">
+              {book.author}
+            </p>
+            <div className="pt-1 space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tech">
+                <span className="text-slate-500 dark:text-slate-400 truncate">
+                  {book.lastReadChapterTitle
+                    ? `${book.lastReadChapterTitle}${lastChEntry ? ` (${lastChEntry.progress}%)` : ''}`
+                    : totalChaptersDisplay > 0
+                      ? `Ch. ${book.currentChapter ?? 1} / ${totalChaptersDisplay}`
+                      : estRemainingLabel || 'Progress'}
+                </span>
+                <span className="text-cyan-600 dark:text-[#00F2FE] font-semibold shrink-0">
                   {book.statusLabel}
                 </span>
               </div>
@@ -257,16 +429,22 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   style={{ width: `${Math.max(book.progress, 4)}%` }}
                 />
               </div>
+              {estRemainingLabel && !isManga && (
+                <p className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
+                  {estRemainingLabel}
+                  {totalChaptersDisplay > 0 ? ` · ${readCount}/${totalChaptersDisplay} chapters read` : ''}
+                </p>
+              )}
             </div>
           </div>
         </div>
 
-        <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-3">
           {book.synopsis}
         </p>
 
-        {/* Primary Launch Action */}
-        <div className="grid grid-cols-1 gap-2.5">
+        {/* Primary Continue / Launch Action */}
+        <div className="grid grid-cols-1 gap-2">
           {isAudio ? (
             <button
               type="button"
@@ -274,7 +452,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 setMobileDetailOpen(false);
                 onPlayAudio(book);
               }}
-              className="w-full min-h-[48px] px-4 py-3 rounded-xl grad-emerald text-slate-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition-transform shadow-[0_6px_22px_rgba(0,230,118,0.28)]"
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl grad-emerald text-slate-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition-transform shadow-[0_6px_22px_rgba(0,230,118,0.28)]"
             >
               <Headphones className="w-4 h-4" />
               <span>{book.progress > 0 ? 'Resume Audiobook' : 'Start Listening'}</span>
@@ -286,23 +464,150 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 setMobileDetailOpen(false);
                 onOpenBook(book);
               }}
-              className={`w-full min-h-[48px] px-4 py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition-transform ${
+              className={`w-full min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition-transform ${
                 isManga
                   ? 'grad-violet text-white shadow-[0_6px_22px_rgba(127,0,255,0.34)]'
                   : 'grad-cyan text-slate-950 shadow-[0_6px_22px_rgba(0,242,254,0.28)]'
               }`}
             >
-              <BookOpen className="w-4 h-4" />
-              <span>
-                {isManga
-                  ? 'Launch Manga Engine (RTL / Spreads)'
-                  : book.progress > 0
-                  ? 'Continue Reading (EPUB Engine)'
-                  : 'Read Now (EPUB Engine)'}
+              <BookOpen className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                {book.progress > 0 && book.progress < 100 && book.lastReadChapterTitle
+                  ? `Continue · ${book.lastReadChapterTitle}${lastChEntry ? ` (${lastChEntry.progress}%)` : ''}`
+                  : book.progress > 0 && book.progress < 100
+                    ? `Continue Reading (${book.progress}%)`
+                    : isManga
+                      ? 'Start Reading Manga'
+                      : `Start Reading (${book.format})`}
               </span>
             </button>
           )}
         </div>
+
+        {/* Chapters / Sections Selector with Per-Chapter Read Status & Progress */}
+        {(chState?.loading || chapterRows.length > 0) && (
+          <div className="rounded-xl border border-slate-200/80 dark:border-[#22263F] bg-slate-50/60 dark:bg-[#080B19]/75 overflow-hidden">
+            <div className="px-3 py-2 border-b border-slate-200/70 dark:border-[#1E2440] flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider font-mono-tech text-slate-600 dark:text-slate-300">
+                <List className="w-3.5 h-3.5 text-cyan-500 dark:text-[#00F2FE]" />
+                <span>
+                  {isManga ? 'Chapters' : 'Table of Contents'} ({chapterRows.length})
+                </span>
+              </span>
+              {chapterRows.length > 0 && (
+                <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
+                  <span className="text-emerald-600 dark:text-[#00E676] font-semibold">
+                    {readCount} read
+                  </span>
+                  {inProgressCount > 0 && (
+                    <>
+                      {' · '}
+                      <span className="text-cyan-600 dark:text-[#00F2FE] font-semibold">
+                        {inProgressCount} in progress
+                      </span>
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
+
+            {chState?.loading ? (
+              <div className="px-3 py-4 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-500" />
+                <span>Loading chapters...</span>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200/60 dark:divide-[#1B203A] max-h-56 overflow-y-auto">
+                {chapterRows.map((ch, idx) => {
+                  const entry = getChapterEntry(ch, idx);
+                  const isRead = Boolean(entry?.completed);
+                  const isInProgress = Boolean(entry && !entry.completed && entry.progress > 0);
+                  const isCurrent =
+                    book.lastReadChapterId === ch.id ||
+                    (book.lastReadChapterUrl && ch.url && book.lastReadChapterUrl === ch.url);
+
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => {
+                        setMobileDetailOpen(false);
+                        if (onOpenBookAtChapter) {
+                          onOpenBookAtChapter(book, {
+                            id: ch.id,
+                            title: ch.title,
+                            url: ch.url,
+                            chapterIndex: idx,
+                            mangadexChapterId: ch.mangadexChapterId,
+                          });
+                        } else {
+                          onOpenBook(book);
+                        }
+                      }}
+                      className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                        isCurrent
+                          ? 'bg-cyan-500/10 dark:bg-[#131C3A]'
+                          : 'hover:bg-slate-100/80 dark:hover:bg-[#111730]'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {isRead ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-[#00E676] shrink-0" />
+                          ) : isInProgress ? (
+                            <Clock className="w-3.5 h-3.5 text-cyan-500 dark:text-[#00F2FE] shrink-0" />
+                          ) : (
+                            <span className="w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 mx-[3px] shrink-0" />
+                          )}
+                          <span
+                            className={`text-xs truncate ${
+                              isRead
+                                ? 'text-slate-500 dark:text-slate-400'
+                                : 'font-semibold text-slate-800 dark:text-slate-100'
+                            }`}
+                          >
+                            {ch.title}
+                          </span>
+                        </div>
+                        {isInProgress && entry && (
+                          <div className="pl-5 flex items-center gap-2">
+                            <div className="w-20 h-1 rounded-full bg-slate-200 dark:bg-[#1E2447] overflow-hidden">
+                              <div
+                                className="h-full grad-cyan"
+                                style={{ width: `${entry.progress}%` }}
+                              />
+                            </div>
+                            <span className="text-[10px] font-mono-tech text-cyan-600 dark:text-[#00F2FE]">
+                              {entry.progress}%
+                              {entry.currentPage && entry.totalPages
+                                ? ` · Pg ${entry.currentPage}/${entry.totalPages}`
+                                : ''}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold ${
+                            isRead
+                              ? 'bg-emerald-500/12 text-emerald-700 dark:text-[#00E676]'
+                              : isInProgress
+                                ? 'bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE]'
+                                : 'bg-slate-200/70 dark:bg-[#192040] text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {isRead ? 'Read' : isInProgress ? `${entry?.progress}%` : 'Unread'}
+                        </span>
+                        <Play className="w-3 h-3 text-slate-400" />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Secondary Controls: Download for Offline (Online) / Remove Download Keep in Library (Offline) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

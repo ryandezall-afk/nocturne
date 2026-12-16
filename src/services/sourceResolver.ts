@@ -124,12 +124,22 @@ function titlesMatch(candidateTitle: string, item: DiscoverItem): boolean {
   return false;
 }
 
-function scoreTitleMatch(candidateTitle: string, targetTitle: string, aliases: string[] = []): number {
+const NOVEL_OR_ANTHOLOGY_RE = /\b(light\s+novel|web\s+novel|novel|anthology)\b/i;
+
+function scoreTitleMatch(
+  candidateTitle: string,
+  targetTitle: string,
+  aliases: string[] = [],
+  options: { preferManga?: boolean } = {}
+): number {
   const nc = normalizeKey(candidateTitle);
   const allTargets = [targetTitle, ...aliases].map((t) => normalizeKey(t)).filter(Boolean);
   let best = 0;
   for (const nt of allTargets) {
-    if (nc === nt) return 100;
+    if (nc === nt) {
+      best = 100;
+      break;
+    }
     if (nc.startsWith(nt) || nt.startsWith(nc)) best = Math.max(best, 80);
     else if (nc.includes(nt) || nt.includes(nc)) best = Math.max(best, 65);
     else {
@@ -140,6 +150,16 @@ function scoreTitleMatch(candidateTitle: string, targetTitle: string, aliases: s
       }
     }
   }
+
+  // Penalize "Novel" / "Light Novel" / "Anthology" entries when the user selected a Manga/Manhwa
+  if (
+    options.preferManga &&
+    NOVEL_OR_ANTHOLOGY_RE.test(candidateTitle) &&
+    ![targetTitle, ...aliases].some((t) => NOVEL_OR_ANTHOLOGY_RE.test(t))
+  ) {
+    best = Math.max(1, best - 50);
+  }
+
   return best;
 }
 
@@ -244,15 +264,21 @@ export function pickSmartSource(
       score += 80;
     }
 
-    // 2. Format preference
+    // 2. Format & quality preference (EPUB > PDF, M4B > MP3, CBZ for manga)
     if (itemKind === 'audiobook') {
       if (entry.bestFormat === rules.preferredAudioFormat) score += 110;
+      if (entry.bestFormat === 'M4B') score += 20;
     } else if (itemKind === 'book' || itemKind === 'series') {
       if (rules.preferredBookFormat !== 'ANY' && entry.bestFormat === rules.preferredBookFormat) {
         score += 110;
       }
+      if (entry.bestFormat === 'EPUB') score += 20;
     } else if (itemKind === 'manga') {
       if (entry.bestFormat === 'CBZ') score += 50;
+      // Never let a "Novel" / "Anthology" entry beat the actual manga/manhwa just for having more chapters
+      if (entry.matchedTitle && NOVEL_OR_ANTHOLOGY_RE.test(entry.matchedTitle)) {
+        score -= 250;
+      }
     }
 
     // 3. Connected vs Standalone preference
@@ -319,6 +345,13 @@ function attachBookMatches(
   }
 }
 
+class SourceNoContentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SourceNoContentError';
+  }
+}
+
 async function resolveDirectAdapterSource(
   source: SearchSource,
   item: DiscoverItem,
@@ -342,15 +375,18 @@ async function resolveDirectAdapterSource(
     }
   }
 
+  const preferManga = item.kind === 'manga' && !item.isLightNovel;
   const matched = rawResults
     .filter((r) => titlesMatch(r.title, item))
     .sort(
       (a, b) =>
-        scoreTitleMatch(b.title, item.title, item.aliases) -
-        scoreTitleMatch(a.title, item.title, item.aliases)
+        scoreTitleMatch(b.title, item.title, item.aliases, { preferManga }) -
+        scoreTitleMatch(a.title, item.title, item.aliases, { preferManga })
     );
 
-  if (matched.length === 0) return null;
+  if (matched.length === 0) {
+    throw new SourceNoContentError('Not in catalog');
+  }
 
   const latencyMs = Math.max(1, Math.round(performance.now() - started));
   const isChapterBased =
@@ -358,12 +394,14 @@ async function resolveDirectAdapterSource(
     Boolean(item.isLightNovel) ||
     source.mediaTypes.includes('manga') ||
     source.mediaTypes.includes('light-novels');
+  const isAudioSource =
+    item.kind === 'audiobook' || source.mediaTypes.includes('audiobooks');
 
   // For Manga / Web Novels: fetch live chapter list from the top-matched series entry
   if (isChapterBased) {
     const top = matched[0];
     let chapters: SourceChapter[] = [];
-    let totalChapters = top.chapterCount ?? 0;
+    let totalChapters = 0;
 
     if (source.id === 'mangadex' && (top.externalId || item.mangadexMangaId)) {
       const mdId = top.externalId || item.mangadexMangaId!;
@@ -379,36 +417,24 @@ async function resolveDirectAdapterSource(
       }));
     } else if (adapter.getChapters) {
       chapters = await adapter.getChapters(top, signal);
-      totalChapters = Math.max(totalChapters, chapters.length);
+      totalChapters = chapters.length;
+    }
+
+    if (chapters.length === 0) {
+      throw new SourceNoContentError(
+        `Matched "${top.title}" · 0 active chapters available`
+      );
     }
 
     const mappedTop = mapSourceResultToDiscoverItem(top, source);
-    const covItems =
-      chapters.length > 0
-        ? buildChapterCoverageItems(mappedTop, source, chapters, top)
-        : [
-            {
-              id: mappedTop.id,
-              title: mappedTop.title,
-              number: 1,
-              numberLabel: top.chapterCount ? `${top.chapterCount} Ch.` : undefined,
-              format: mappedTop.format,
-              sizeLabel: mappedTop.sizeLabel,
-              sizeMb: mappedTop.sizeMb,
-              release: mappedTop.releases[0],
-              discoverItem: mappedTop,
-            },
-          ];
+    const covItems = buildChapterCoverageItems(mappedTop, source, chapters, top);
 
     const nums = covItems
       .map((c) => c.number)
       .filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
     const rangeSummary = formatNumberRanges(nums, 'chapters');
     const count = Math.max(totalChapters, covItems.length);
-    const coverageLabel =
-      count > 0
-        ? `${count} ${count === 1 ? 'Chapter' : 'Chapters'}${rangeSummary ? ` · ${rangeSummary}` : ''}`
-        : 'Live Chapters';
+    const coverageLabel = `${count} ${count === 1 ? 'Ch.' : 'Ch.'}${rangeSummary ? ` · ${rangeSummary}` : ''}`;
     const latestCh = covItems.length > 0 ? covItems[covItems.length - 1] : undefined;
 
     return {
@@ -416,7 +442,9 @@ async function resolveDirectAdapterSource(
       sourceName: source.name,
       sourceTier: 'direct',
       protocolBadge: source.protocol === 'OPDS' ? 'OPDS' : 'Direct',
-      itemCount: count || 1,
+      matchedTitle: top.title,
+      hasActiveContent: true,
+      itemCount: count,
       unit: 'chapters',
       rangeSummary,
       coverageLabel,
@@ -425,12 +453,90 @@ async function resolveDirectAdapterSource(
       items: covItems,
       bestRelease: covItems[0]?.release ?? mappedTop.releases[0],
       mangadexMangaId: source.id === 'mangadex' ? top.externalId : undefined,
-      chaptersLoaded: chapters.length > 0,
+      chaptersLoaded: true,
       latencyMs,
     };
   }
 
-  // For Books & Audiobooks: map each matched book/edition
+  // For Audiobooks: fetch live track list when available so users see exact track count & duration
+  if (isAudioSource && adapter.getChapters) {
+    const top = matched[0];
+    const tracks = await adapter.getChapters(top, signal).catch(() => [] as SourceChapter[]);
+    const mappedTop = mapSourceResultToDiscoverItem(top, source);
+    if (tracks.length === 0 && !top.audioRssUrl && !mappedTop.downloadUrl) {
+      throw new SourceNoContentError(`Matched "${top.title}" · 0 audio tracks`);
+    }
+    const covItems =
+      tracks.length > 0
+        ? tracks.map((tr, idx) => {
+            const rel: SourceReleaseOption = {
+              id: `rel-${source.id}-${tr.id}`,
+              sourceId: source.id,
+              sourceName: source.name,
+              sourceTier: source.tier,
+              format: mappedTop.format,
+              sizeLabel: mappedTop.sizeLabel,
+              sizeMb: mappedTop.sizeMb,
+              durationLabel: tr.durationLabel || mappedTop.durationLabel,
+              isDirect: true,
+              qualityNote: `${source.name} · Track ${idx + 1}`,
+              downloadUrl: tr.audioUrl || tr.url,
+              audioRssUrl: top.audioRssUrl,
+            };
+            return {
+              id: `${source.id}-tr-${tr.id}`,
+              title: tr.title || `Track ${idx + 1}`,
+              number: idx + 1,
+              numberLabel: `Tr. ${idx + 1}`,
+              format: mappedTop.format,
+              sizeLabel: mappedTop.sizeLabel,
+              sizeMb: mappedTop.sizeMb,
+              durationLabel: tr.durationLabel,
+              release: rel,
+              discoverItem: {
+                ...mappedTop,
+                id: `${source.id}-${top.id}-tr-${tr.id}`,
+                title: `${top.title} — ${tr.title || `Track ${idx + 1}`}`,
+                downloadUrl: tr.audioUrl || tr.url,
+                releases: [rel],
+              },
+            };
+          })
+        : [
+            {
+              id: mappedTop.id,
+              title: mappedTop.title,
+              number: 1,
+              format: mappedTop.format,
+              sizeLabel: mappedTop.sizeLabel,
+              sizeMb: mappedTop.sizeMb,
+              durationLabel: mappedTop.durationLabel,
+              release: mappedTop.releases[0],
+              discoverItem: mappedTop,
+            },
+          ];
+
+    const trackCount = covItems.length;
+    const durSuffix = mappedTop.durationLabel ? ` · ${mappedTop.durationLabel}` : '';
+    return {
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceTier: 'direct',
+      protocolBadge: source.protocol === 'OPDS' ? 'OPDS' : 'Direct',
+      matchedTitle: top.title,
+      hasActiveContent: true,
+      itemCount: trackCount,
+      unit: 'chapters',
+      coverageLabel: `${trackCount} ${trackCount === 1 ? 'Track' : 'Tracks'}${durSuffix}`,
+      bestFormat: mappedTop.format,
+      items: covItems,
+      bestRelease: covItems[0].release,
+      chaptersLoaded: tracks.length > 0,
+      latencyMs,
+    };
+  }
+
+  // For Books & eBooks: map each matched book/edition
   const covItems: SourceCoverageItem[] = matched.map((r) => {
     const di = mapSourceResultToDiscoverItem(r, source);
     const parsed = parseSeriesTitle(r.title);
@@ -453,16 +559,19 @@ async function resolveDirectAdapterSource(
     .map((c) => c.number)
     .filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
   const rangeSummary = formatNumberRanges(nums, 'books');
+  const uniqueFormats = Array.from(new Set(covItems.map((c) => c.format))).join('/');
 
   return {
     sourceId: source.id,
     sourceName: source.name,
     sourceTier: 'direct',
     protocolBadge: source.protocol === 'OPDS' ? 'OPDS' : 'Direct',
+    matchedTitle: matched[0]?.title,
+    hasActiveContent: true,
     itemCount: count,
     unit: 'books',
     rangeSummary,
-    coverageLabel: `${count} ${count === 1 ? (item.kind === 'audiobook' ? 'Audiobook' : 'Book') : 'Books'}${rangeSummary ? ` · ${rangeSummary}` : ''}`,
+    coverageLabel: `${count} ${count === 1 ? 'Edition' : 'Editions'} (${uniqueFormats})${rangeSummary ? ` · ${rangeSummary}` : ''}`,
     bestFormat: covItems[0].format,
     items: covItems,
     bestRelease: covItems[0].release,
@@ -817,15 +926,23 @@ export async function resolveSourcesForItem(
         if (entry) {
           resolvedList.push(entry);
           attachBookMatches(bookMatchesByTitle, item, entry);
+        } else {
+          unavailableList.push({
+            sourceId: job.sourceId,
+            sourceName: job.sourceName,
+            reason: 'Not in catalog',
+          });
         }
       } catch (err) {
         if (signal?.aborted) return;
         const isBlocked = err instanceof CloudflareBlockedError;
         const reason = isBlocked
           ? `Cloudflare blocked (${err.status})`
-          : err instanceof Error
+          : err instanceof SourceNoContentError
             ? err.message
-            : 'Unavailable';
+            : err instanceof Error
+              ? err.message
+              : 'Unavailable';
         unavailableList.push({
           sourceId: job.sourceId,
           sourceName: job.sourceName,

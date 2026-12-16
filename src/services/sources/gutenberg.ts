@@ -49,6 +49,16 @@ function parseGutenbergOpds(xml: string, baseUrl: string): SourceSearchResult[] 
     const linkTags = extractSelfClosingOrOpenTags(entry, 'link');
     let coverUrl: string | undefined;
     let epubUrl: string | undefined;
+    let epubRank = -1;
+
+    const rankGutenbergEpub = (u: string): number => {
+      const lower = u.toLowerCase();
+      if (lower.includes('epub3.images')) return 4;
+      if (lower.includes('epub.images')) return 3;
+      if (lower.includes('noimages')) return 0;
+      if (lower.includes('epub3')) return 2;
+      return 1;
+    };
 
     for (const tag of linkTags) {
       const rel = (getAttr(tag, 'rel') || '').toLowerCase();
@@ -60,7 +70,11 @@ function parseGutenbergOpds(xml: string, baseUrl: string): SourceSearchResult[] 
       if (!coverUrl && (rel.includes('image') || type.startsWith('image/'))) {
         coverUrl = abs;
       } else if (type.includes('epub') || abs.includes('.epub')) {
-        epubUrl = abs;
+        const rank = rankGutenbergEpub(abs);
+        if (rank > epubRank) {
+          epubRank = rank;
+          epubUrl = abs;
+        }
       }
     }
 

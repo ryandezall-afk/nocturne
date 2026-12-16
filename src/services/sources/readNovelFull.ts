@@ -93,15 +93,32 @@ export const readNovelFullAdapter: SourceAdapter = {
   },
 
   async getChapters(item, signal): Promise<SourceChapter[]> {
-    const pageUrl = item.pageUrl;
+    let pageUrl = item.pageUrl || item.downloadUrl;
     if (!pageUrl) return [];
 
-    const { text: novelHtml } = await fetchTextWithMirrors([RNF_BASE], () => pageUrl, {
+    const { text: initialHtml, domain } = await fetchTextWithMirrors([RNF_BASE], () => pageUrl!, {
       signal,
       timeoutMs: DOWNLOAD_TIMEOUT_MS,
+      referer: `${RNF_BASE}/`,
     });
 
-    const novelId = novelHtml.match(/data-novel-id=["'](\d+)["']/i)?.[1];
+    let novelId = initialHtml.match(/data-novel-id=["'](\d+)["']/i)?.[1];
+    // If opened directly from a chapter URL, follow the novel breadcrumb/title link to get data-novel-id
+    if (!novelId) {
+      const novelLink = initialHtml.match(
+        /<a\b[^>]*class=["'][^"']*novel-title[^"']*["'][^>]*href=["']([^"']+)["']/i
+      )?.[1];
+      const resolvedNovelUrl = resolveUrl(novelLink, domain);
+      if (resolvedNovelUrl && resolvedNovelUrl !== pageUrl) {
+        pageUrl = resolvedNovelUrl;
+        const { text: novelHtml } = await fetchTextWithMirrors([RNF_BASE], () => pageUrl!, {
+          signal,
+          timeoutMs: DOWNLOAD_TIMEOUT_MS,
+          referer: `${RNF_BASE}/`,
+        });
+        novelId = novelHtml.match(/data-novel-id=["'](\d+)["']/i)?.[1];
+      }
+    }
     if (!novelId) return [];
 
     const { text: ajaxHtml } = await fetchTextWithMirrors(

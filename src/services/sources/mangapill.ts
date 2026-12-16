@@ -8,28 +8,67 @@ import {
 import type { SourceAdapter, SourceChapter, SourceSearchResult } from './types';
 
 const MANGAPILL_BASE = 'https://mangapill.com';
+const NOVEL_OR_ANTHOLOGY_RE = /\b(light\s+novel|web\s+novel|novel|anthology)\b/i;
 
-function parseMangaPillSearch(html: string, domain: string): SourceSearchResult[] {
+/**
+ * MangaPill's cover <img alt="..."> often concatenates the title twice
+ * (e.g. "Solo Leveling Novel Solo Leveling Novel"). Deduplicate repeated halves.
+ */
+export function dedupeRepeatedTitle(raw: string): string {
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  const words = cleaned.split(' ');
+  if (words.length >= 2 && words.length % 2 === 0) {
+    const half = words.length / 2;
+    const first = words.slice(0, half).join(' ');
+    const second = words.slice(half).join(' ');
+    if (first.toLowerCase() === second.toLowerCase()) {
+      return first;
+    }
+  }
+  return cleaned;
+}
+
+function parseMangaPillSearch(
+  html: string,
+  domain: string,
+  query = ''
+): SourceSearchResult[] {
   const results: SourceSearchResult[] = [];
   const seen = new Set<string>();
 
-  const cardRe =
-    /<a\b[^>]*href=["'](\/manga\/(\d+)\/[^"']+)["'][^>]*class=["'][^"']*relative\s+block[^"']*["'][^>]*>([\s\S]*?)<\/a>([\s\S]*?)(?=<a\b[^>]*href=["']\/manga\/\d+\/|<!--|<\/div>\s*<\/div>\s*<\/div>)/gi;
-  let m: RegExpExecArray | null;
+  // Split by each result card's cover anchor (<a href="/manga/<id>/<slug>" class="relative block">)
+  // so the inner title <a href="/manga/<id>/<slug>" class="mb-2"> stays inside the card slice.
+  const cardStartRe =
+    /<a\b[^>]*href=["'](\/manga\/(\d+)\/[^"']+)["'][^>]*class=["'][^"']*relative\s+block[^"']*["'][^>]*>/gi;
+  const starts: Array<{ index: number; relPath: string; id: string }> = [];
+  let sm: RegExpExecArray | null;
+  while ((sm = cardStartRe.exec(html)) !== null) {
+    starts.push({ index: sm.index, relPath: sm[1], id: sm[2] });
+  }
 
-  while ((m = cardRe.exec(html)) !== null) {
-    const relPath = m[1];
-    const id = m[2];
+  for (let i = 0; i < starts.length; i += 1) {
+    const { index, relPath, id } = starts[i];
     if (seen.has(id)) continue;
 
-    const imgMatch = m[3].match(/<img\b[^>]*>/i);
+    const nextIndex = i + 1 < starts.length ? starts[i + 1].index : Math.min(html.length, index + 2500);
+    const cardHtml = html.slice(index, Math.min(nextIndex, index + 2500));
+
+    const imgMatch = cardHtml.match(/<img\b[^>]*>/i);
     const rawCover = imgMatch
       ? getAttr(imgMatch[0], 'data-src') || getAttr(imgMatch[0], 'src')
       : undefined;
     const coverUrl = resolveUrl(rawCover, domain);
 
-    const titleDiv = m[4].match(/<div\b[^>]*class=["'][^"']*font-black[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
-    const title = stripHtml(titleDiv?.[1] || (imgMatch ? getAttr(imgMatch[0], 'alt') || '' : ''));
+    const titleDiv = cardHtml.match(
+      /<div\b[^>]*class=["'][^"']*font-black[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
+    );
+    const rawTitle = titleDiv?.[1]
+      ? stripHtml(titleDiv[1])
+      : imgMatch
+        ? stripHtml(getAttr(imgMatch[0], 'alt') || '')
+        : '';
+    const title = dedupeRepeatedTitle(rawTitle);
     if (!title || title.length < 2) continue;
 
     seen.add(id);
@@ -52,10 +91,21 @@ function parseMangaPillSearch(html: string, domain: string): SourceSearchResult[
       externalId: id,
     });
 
-    if (results.length >= 16) break;
+    if (results.length >= 20) break;
   }
 
-  return results;
+  // When searching for a manga/manhwa (query doesn't ask for Novel/Anthology),
+  // deprioritize Novel / Anthology entries below regular manga/manhwa entries.
+  const queryWantsNovel = NOVEL_OR_ANTHOLOGY_RE.test(query);
+  if (!queryWantsNovel && results.length > 1) {
+    results.sort((a, b) => {
+      const aPen = NOVEL_OR_ANTHOLOGY_RE.test(a.title) ? 1 : 0;
+      const bPen = NOVEL_OR_ANTHOLOGY_RE.test(b.title) ? 1 : 0;
+      return aPen - bPen;
+    });
+  }
+
+  return results.slice(0, 16);
 }
 
 export const mangapillAdapter: SourceAdapter = {
@@ -75,14 +125,35 @@ export const mangapillAdapter: SourceAdapter = {
       (d) => `${d}/search?q=${encodeURIComponent(trimmed)}`,
       { signal, timeoutMs: SEARCH_TIMEOUT_MS }
     );
-    return parseMangaPillSearch(text, domain);
+    return parseMangaPillSearch(text, domain, trimmed);
   },
 
   async getChapters(item, signal): Promise<SourceChapter[]> {
-    const pageUrl = item.pageUrl;
-    if (!pageUrl) return [];
+    let seriesUrl = item.pageUrl;
+    if (!seriesUrl) return [];
 
-    const { text, domain } = await fetchTextWithMirrors([MANGAPILL_BASE], () => pageUrl, {
+    // If opened directly from a chapter URL, resolve the parent /manga/<id>/... series page
+    if (/\/chapters\//i.test(seriesUrl)) {
+      try {
+        const { text: chHtml, domain: chDomain } = await fetchTextWithMirrors(
+          [MANGAPILL_BASE],
+          () => seriesUrl!,
+          {
+            signal,
+            timeoutMs: DOWNLOAD_TIMEOUT_MS,
+            referer: `${MANGAPILL_BASE}/`,
+          }
+        );
+        const seriesLink = chHtml.match(/<a\b[^>]*href=["'](\/manga\/\d+(?:\/[^"']*)?)["']/i)?.[1];
+        if (!seriesLink) return [];
+        seriesUrl = resolveUrl(seriesLink, chDomain) ?? '';
+        if (!seriesUrl) return [];
+      } catch {
+        return [];
+      }
+    }
+
+    const { text, domain } = await fetchTextWithMirrors([MANGAPILL_BASE], () => seriesUrl!, {
       signal,
       timeoutMs: DOWNLOAD_TIMEOUT_MS,
       referer: `${MANGAPILL_BASE}/`,
@@ -90,7 +161,8 @@ export const mangapillAdapter: SourceAdapter = {
 
     const chapters: SourceChapter[] = [];
     const seen = new Set<string>();
-    const chRe = /<a\b[^>]*href=["'](\/chapters\/([^"']+))["'][^>]*>([\s\S]*?)<\/a>/gi;
+    // Match only real chapter paths (/chapters/<mangaId>-<chapterId>/...) and ignore nav links
+    const chRe = /<a\b[^>]*href=["'](\/chapters\/(\d+-[^"']+))["'][^>]*>([\s\S]*?)<\/a>/gi;
     let m: RegExpExecArray | null;
 
     while ((m = chRe.exec(text)) !== null) {
@@ -99,7 +171,8 @@ export const mangapillAdapter: SourceAdapter = {
       if (!chUrl || seen.has(chKey)) continue;
       seen.add(chKey);
       const label = stripHtml(m[3]) || `Chapter ${chapters.length + 1}`;
-      const numMatch = label.match(/chapter\s*(\d+(?:\.\d+)?)/i) || chKey.match(/chapter-(\d+(?:\.\d+)?)/i);
+      const numMatch =
+        label.match(/chapter\s*(\d+(?:\.\d+)?)/i) || chKey.match(/chapter-(\d+(?:\.\d+)?)/i);
       chapters.push({
         id: chKey,
         sourceId: 'mangapill',
@@ -120,22 +193,37 @@ export const mangapillAdapter: SourceAdapter = {
       referer: `${MANGAPILL_BASE}/`,
     });
 
-    const urls: string[] = [];
-    const seen = new Set<string>();
-    const imgRe = /<img\b[^>]*>/gi;
-    let im: RegExpExecArray | null;
-    while ((im = imgRe.exec(text)) !== null) {
-      const raw = getAttr(im[0], 'data-src') || getAttr(im[0], 'src');
-      const abs = resolveUrl(raw, chapter.url);
-      if (!abs || seen.has(abs)) continue;
-      if (/logo|avatar|icon|favicon/i.test(abs)) continue;
-      if (/\.(png|jpe?g|webp|avif)(?:\?|$)/i.test(abs)) {
+    const extractFromTags = (tags: string[], strictExt: boolean): string[] => {
+      const urls: string[] = [];
+      const seen = new Set<string>();
+      for (const tag of tags) {
+        // MangaPill lazy-loads chapter pages inside `data-src` (<img class="js-page" data-src="...">)
+        const raw =
+          getAttr(tag, 'data-src') ||
+          getAttr(tag, 'data-original') ||
+          getAttr(tag, 'data-lazy-src') ||
+          getAttr(tag, 'src');
+        const abs = resolveUrl(raw, chapter.url);
+        if (!abs || seen.has(abs)) continue;
+        if (/logo|avatar|icon|favicon|banner|ads|spinner|loading/i.test(abs)) continue;
+        if (strictExt && !/\.(png|jpe?g|webp|avif)(?:\?|$)/i.test(abs)) continue;
         seen.add(abs);
         urls.push(abs);
       }
+      return urls;
+    };
+
+    const allImgTags = text.match(/<img\b[^>]*>/gi) ?? [];
+    const jsPageTags = allImgTags.filter((tag) =>
+      /\bclass=["'][^"']*\bjs-page\b[^"']*["']/i.test(tag)
+    );
+
+    if (jsPageTags.length > 0) {
+      const pageUrls = extractFromTags(jsPageTags, false);
+      if (pageUrls.length > 0) return pageUrls;
     }
 
-    return urls;
+    return extractFromTags(allImgTags, true);
   },
 
   async healthCheck(signal) {

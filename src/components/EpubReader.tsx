@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { BookmarkItem, HighlightItem, LibraryBook } from '../types/nocturne';
+import { BookmarkItem, ChapterProgressEntry, HighlightItem, LibraryBook } from '../types/nocturne';
 import { OFFLINE_DICTIONARY } from '../data/mockData';
 import { getVaultBlob } from '../services/localVault';
 import { parseEpubBlob } from '../services/archiveParser';
@@ -31,7 +31,11 @@ interface EpubReaderProps {
   highlights: HighlightItem[];
   bookmarks: BookmarkItem[];
   onClose: () => void;
-  onUpdateProgress: (bookId: string, progress: number) => void;
+  onUpdateProgress: (
+    bookId: string,
+    progress: number,
+    chapterUpdate?: ChapterProgressEntry & { chapterIndex?: number; totalChapters?: number }
+  ) => void;
   onAddHighlight: (item: HighlightItem) => void;
   onRemoveHighlight: (id: string) => void;
   onToggleBookmark: (item: BookmarkItem) => void;
@@ -109,6 +113,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
   onToggleBookmark,
 }) => {
   const [loadedChapters, setLoadedChapters] = useState(book.chapters ?? []);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const [resolvedAuthor, setResolvedAuthor] = useState(book.author);
   const [isImageHeavyBook, setIsImageHeavyBook] = useState(false);
   const [loadingEpub, setLoadingEpub] = useState(false);
@@ -144,11 +149,33 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
 
     setLoadingEpub(true);
     setEpubError(null);
+    setPdfBlobUrl(null);
     void (async () => {
       try {
         // 1. Prefer locally downloaded vault file if present
         const blob = await getVaultBlob(book.id);
         if (blob) {
+          const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+          const isPdf =
+            book.format === 'PDF' ||
+            (head.length >= 4 &&
+              head[0] === 0x25 &&
+              head[1] === 0x50 &&
+              head[2] === 0x44 &&
+              head[3] === 0x46);
+          if (isPdf) {
+            const pdfUrl = URL.createObjectURL(
+              blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' })
+            );
+            if (!cancelled) {
+              revokePreviousBlobs();
+              blobUrlsRef.current = [pdfUrl];
+              setPdfBlobUrl(pdfUrl);
+            } else {
+              URL.revokeObjectURL(pdfUrl);
+            }
+            return;
+          }
           const parsed = await parseEpubBlob(blob, book.title);
           if (!cancelled) {
             revokePreviousBlobs();
@@ -169,15 +196,21 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
         if (
           novelAdapter &&
           novelAdapter.category === 'novels' &&
-          novelAdapter.getChapters &&
           novelAdapter.getChapterHtml
         ) {
-          const chs = await fetchAdapterChapters(book);
+          const requestedUrl = (activeStreamUrl || '').trim();
+          const chs = novelAdapter.getChapters
+            ? await fetchAdapterChapters(book).catch(() => [])
+            : [];
           if (chs.length > 0) {
-            const activeChIdx = Math.max(
-              0,
-              chs.findIndex((c) => c.url === activeStreamUrl)
-            );
+            const matchedIdx = requestedUrl
+              ? chs.findIndex(
+                  (c) =>
+                    c.url === requestedUrl ||
+                    c.url.replace(/\/+$/, '') === requestedUrl.replace(/\/+$/, '')
+                )
+              : -1;
+            const activeChIdx = matchedIdx >= 0 ? matchedIdx : 0;
             const activeCh = chs[activeChIdx] ?? chs[0];
             const loaded = await fetchAdapterChapterHtml(novelAdapter.id, activeCh);
             if (!cancelled) {
@@ -200,21 +233,67 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
             }
             return;
           }
+
+          // Fallback when opened directly from a chapter URL without a parent series list
+          if (requestedUrl && /^https?:\/\//i.test(requestedUrl)) {
+            const loaded = await fetchAdapterChapterHtml(novelAdapter.id, {
+              id: book.id,
+              sourceId: novelAdapter.id,
+              title: book.title,
+              url: requestedUrl,
+            });
+            if (!cancelled) {
+              setLoadedChapters([
+                {
+                  id: `novel-${Date.now()}`,
+                  title: loaded.title,
+                  paragraphs: loaded.paragraphs,
+                  html: loaded.html,
+                },
+              ]);
+              setLiveHtmlNav(null);
+            }
+            return;
+          }
         }
 
-        // 3. Zero-storage streaming: in-memory EPUB (ArrayBuffer -> JSZip) OR Live HTML Web Novel Chapter
+        // 3. Zero-storage streaming: in-memory EPUB / PDF (ArrayBuffer) OR Live HTML Web Novel Chapter
         const remoteUrl = activeStreamUrl;
-        const canStreamEpub =
+        const canStreamBinaryBook =
           Boolean(remoteUrl || book.archiveIdentifier) &&
-          (book.format === 'EPUB' || (remoteUrl ?? '').toLowerCase().includes('.epub'));
+          (book.format === 'EPUB' ||
+            book.format === 'PDF' ||
+            (remoteUrl ?? '').toLowerCase().includes('.epub') ||
+            (remoteUrl ?? '').toLowerCase().includes('.pdf'));
 
-        if (canStreamEpub) {
+        if (canStreamBinaryBook) {
           const streamed = await fetchRemoteEpubArrayBuffer({
             ...book,
             streamUrl: remoteUrl,
           });
           if (streamed) {
             const bytes = new Uint8Array(streamed.buffer.slice(0, 4));
+            const isPdf =
+              (bytes.length >= 4 &&
+                bytes[0] === 0x25 &&
+                bytes[1] === 0x50 &&
+                bytes[2] === 0x44 &&
+                bytes[3] === 0x46) ||
+              streamed.contentType.toLowerCase().includes('application/pdf');
+            if (isPdf) {
+              const pdfUrl = URL.createObjectURL(
+                new Blob([streamed.buffer], { type: 'application/pdf' })
+              );
+              if (!cancelled) {
+                revokePreviousBlobs();
+                blobUrlsRef.current = [pdfUrl];
+                setPdfBlobUrl(pdfUrl);
+                setLiveHtmlNav(null);
+              } else {
+                URL.revokeObjectURL(pdfUrl);
+              }
+              return;
+            }
             const isZip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
             if (isZip) {
               const tempBlob = new Blob([streamed.buffer], { type: 'application/epub+zip' });
@@ -402,12 +481,45 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     return ticks;
   }, [pages]);
 
-  // Sync progress to parent library
+  // Jump to requested chapter when opened at a specific chapter from Library
+  const didJumpToInitialChapterRef = useRef(false);
   useEffect(() => {
+    didJumpToInitialChapterRef.current = false;
+  }, [book.id, book.currentChapter]);
+
+  useEffect(() => {
+    if (didJumpToInitialChapterRef.current || pages.length === 0 || loadedChapters.length <= 1) return;
+    const targetChIdx = Math.max(0, (book.currentChapter ?? 1) - 1);
+    const startPage = pages.find((p) => p.chapterIndex === targetChIdx && p.isChapterStart);
+    if (startPage && startPage.pageIndex > 0) {
+      setCurrentPageIdx(startPage.pageIndex);
+    }
+    didJumpToInitialChapterRef.current = true;
+  }, [pages, loadedChapters.length, book.currentChapter]);
+
+  // Sync progress (overall + per-chapter) to parent library
+  useEffect(() => {
+    if (pages.length === 0 || !activePage) return;
     const pct =
       pages.length <= 1 ? 100 : Math.round(((safePageIdx + 1) / pages.length) * 100);
-    onUpdateProgress(book.id, pct);
-  }, [safePageIdx, pages.length, book.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    const chPages = pages.filter((p) => p.chapterIndex === activePage.chapterIndex);
+    const posInCh = Math.max(0, chPages.findIndex((p) => p.pageIndex === activePage.pageIndex));
+    const chPct =
+      chPages.length <= 1 ? 100 : Math.round(((posInCh + 1) / chPages.length) * 100);
+    const chObj = loadedChapters[activePage.chapterIndex];
+    onUpdateProgress(book.id, pct, {
+      chapterId: chObj?.id || `${book.id}-ch-${activePage.chapterIndex + 1}`,
+      chapterTitle: activePage.chapterTitle,
+      chapterUrl: activeStreamUrl,
+      progress: chPct,
+      completed: posInCh >= chPages.length - 1 || chPct >= 95,
+      currentPage: posInCh + 1,
+      totalPages: chPages.length,
+      updatedAt: Date.now(),
+      chapterIndex: activePage.chapterIndex,
+      totalChapters: loadedChapters.length || undefined,
+    });
+  }, [safePageIdx, pages.length, book.id, activePage?.chapterIndex]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Keyboard navigation
   useEffect(() => {
@@ -545,6 +657,52 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
       </p>
     );
   };
+
+  if (pdfBlobUrl) {
+    return (
+      <div
+        className={`fixed inset-0 z-50 flex flex-col ${themeCfg.bg} ${themeCfg.text}`}
+      >
+        <header
+          className={`sticky top-0 z-30 pt-safe border-b ${themeCfg.border} ${themeCfg.surface} backdrop-blur-md`}
+        >
+          <div className="max-w-5xl mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Exit PDF reader"
+                className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center hover:bg-slate-500/15 cursor-pointer shrink-0"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <div className="min-w-0">
+                <p className="text-sm font-bold truncate">{book.title}</p>
+                <p className={`text-[11px] font-mono-tech truncate ${themeCfg.muted}`}>
+                  PDF Document · {resolvedAuthor}
+                </p>
+              </div>
+            </div>
+            <a
+              href={pdfBlobUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="px-2.5 py-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-xs font-semibold shrink-0"
+            >
+              Open Full PDF
+            </a>
+          </div>
+        </header>
+        <main className="flex-1 overflow-hidden bg-slate-900">
+          <iframe
+            src={pdfBlobUrl}
+            title={book.title}
+            className="w-full h-full border-0 bg-white"
+          />
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div

@@ -210,6 +210,10 @@ export interface ResolvedSourceEntry {
   sourceName: string;
   sourceTier: SourceTier;
   protocolBadge: 'Direct' | 'OPDS' | 'VPN Torrent' | 'Home Server' | 'API';
+  /** Exact title matched on this source (shown when it differs from canonical title) */
+  matchedTitle?: string;
+  /** True when live chapters, audio tracks, or downloadable editions are actively available */
+  hasActiveContent?: boolean;
   itemCount: number;
   unit: CoverageUnit;
   rangeSummary?: string;
@@ -310,6 +314,17 @@ export interface MangaPageSpec {
   bubbles: { text: string; x: number; y: number; align?: 'left' | 'right' }[];
 }
 
+export interface ChapterProgressEntry {
+  chapterId: string;
+  chapterTitle?: string;
+  chapterUrl?: string;
+  progress: number; // 0 to 100
+  completed: boolean;
+  currentPage?: number;
+  totalPages?: number;
+  updatedAt: number;
+}
+
 export interface LibraryBook {
   id: string;
   title: string;
@@ -356,6 +371,10 @@ export interface LibraryBook {
   kavitaChapterId?: string;
   audiobookshelfItemId?: string;
   audioChapters?: { id: string; title: string; start: number; end: number; streamUrl?: string }[];
+  chapterProgress?: Record<string, ChapterProgressEntry>;
+  lastReadChapterId?: string;
+  lastReadChapterTitle?: string;
+  lastReadChapterUrl?: string;
 }
 
 export interface SeriesCollection {

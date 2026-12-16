@@ -1,5 +1,6 @@
 import { nativeFetchWithTimeout } from '../lib/nativeFetch';
 import { MediaKind } from '../types/nocturne';
+import { IMAGE_ACCEPT_HEADER, sourceFetch } from './sources/http';
 import { getImageRefererForUrl } from './sources/registry';
 
 const MAX_BLOB_CACHE = 200;
@@ -54,17 +55,12 @@ export async function fetchCoverAsBlobUrl(
 
   const task = (async (): Promise<string | null> => {
     try {
-      const res = await nativeFetchWithTimeout(
-        cleanUrl,
-        {
-          method: 'GET',
-          headers: {
-            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-            ...(referer ? { Referer: referer } : {}),
-          },
-        },
-        6000
-      );
+      const res = await sourceFetch(cleanUrl, {
+        method: 'GET',
+        referer,
+        accept: IMAGE_ACCEPT_HEADER,
+        timeoutMs: 8000,
+      });
       if (!res.ok) {
         setBlobCache(cleanUrl, null);
         return null;
