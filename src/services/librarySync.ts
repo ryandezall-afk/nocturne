@@ -1,4 +1,5 @@
 import type {
+  ChapterProgressEntry,
   CoverTheme,
   DiscoverItem,
   FileFormat,
@@ -181,6 +182,10 @@ export function libraryBookToCloudInput(book: LibraryBook): UpsertNocturneLibrar
       progress: book.progress,
       currentSeconds: book.currentSeconds,
       currentChapter: book.currentChapter,
+      chapterProgress: book.chapterProgress,
+      lastReadChapterId: book.lastReadChapterId,
+      lastReadChapterTitle: book.lastReadChapterTitle,
+      lastReadChapterUrl: book.lastReadChapterUrl,
     },
     added_at: book.addedAt ? new Date(book.addedAt).toISOString() : undefined,
   };
@@ -271,6 +276,15 @@ export function cloudRowToLibraryBook(row: NocturneLibraryItem): LibraryBook {
     kavitaSeriesId: typeof meta.kavitaSeriesId === 'string' ? meta.kavitaSeriesId : undefined,
     audiobookshelfItemId:
       typeof meta.audiobookshelfItemId === 'string' ? meta.audiobookshelfItemId : undefined,
+    chapterProgress:
+      meta.chapterProgress && typeof meta.chapterProgress === 'object'
+        ? (meta.chapterProgress as Record<string, ChapterProgressEntry>)
+        : undefined,
+    lastReadChapterId: typeof meta.lastReadChapterId === 'string' ? meta.lastReadChapterId : undefined,
+    lastReadChapterTitle:
+      typeof meta.lastReadChapterTitle === 'string' ? meta.lastReadChapterTitle : undefined,
+    lastReadChapterUrl:
+      typeof meta.lastReadChapterUrl === 'string' ? meta.lastReadChapterUrl : undefined,
   };
 }
 
@@ -325,6 +339,13 @@ export function mergeLibraryWithCloud(
       progress: bestProgress,
       currentSeconds: bestSeconds,
       statusLabel,
+      chapterProgress:
+        existing.chapterProgress || cloudBook.chapterProgress
+          ? { ...(cloudBook.chapterProgress ?? {}), ...(existing.chapterProgress ?? {}) }
+          : undefined,
+      lastReadChapterId: existing.lastReadChapterId || cloudBook.lastReadChapterId,
+      lastReadChapterTitle: existing.lastReadChapterTitle || cloudBook.lastReadChapterTitle,
+      lastReadChapterUrl: existing.lastReadChapterUrl || cloudBook.lastReadChapterUrl,
       cachedLocally: existing.cachedLocally,
       storageMode: existing.cachedLocally ? 'offline' : existing.storageMode ?? 'stream',
       location: existing.location,
@@ -334,4 +355,70 @@ export function mergeLibraryWithCloud(
   return Array.from(byId.values()).sort(
     (a, b) => (b.lastOpenedAt || b.updatedAt || 0) - (a.lastOpenedAt || a.updatedAt || 0)
   );
+}
+
+/**
+ * Removes an item from the in-memory library array and returns the updated list
+ * alongside the removed book (or null if not found).
+ */
+export function removeBookFromLibraryState(
+  library: LibraryBook[],
+  bookId: string
+): { updatedLibrary: LibraryBook[]; removedBook: LibraryBook | null } {
+  const removedBook = library.find((b) => b.id === bookId) ?? null;
+  if (!removedBook) {
+    return { updatedLibrary: library, removedBook: null };
+  }
+  return {
+    updatedLibrary: library.filter((b) => b.id !== bookId),
+    removedBook,
+  };
+}
+
+export interface DeleteLibraryItemDeps {
+  deleteLocalVault: (id: string) => Promise<void>;
+  deleteCloudItem?: (id: string) => Promise<void>;
+  isSignedIn: boolean;
+}
+
+/**
+ * Fully deletes a book or audiobook from Library state, local IndexedDB vault
+ * (blobs + covers + book record), and Supabase `nocturne_library` when signed in.
+ */
+export async function deleteLibraryItemCompletely(
+  library: LibraryBook[],
+  bookId: string,
+  deps: DeleteLibraryItemDeps
+): Promise<{
+  updatedLibrary: LibraryBook[];
+  removedBook: LibraryBook | null;
+  vaultDeleted: boolean;
+  cloudDeleted: boolean;
+}> {
+  const { updatedLibrary, removedBook } = removeBookFromLibraryState(library, bookId);
+  let vaultDeleted = false;
+  let cloudDeleted = false;
+
+  try {
+    await deps.deleteLocalVault(bookId);
+    vaultDeleted = true;
+  } catch {
+    // Best-effort local vault cleanup
+  }
+
+  if (deps.isSignedIn && deps.deleteCloudItem) {
+    try {
+      await deps.deleteCloudItem(bookId);
+      cloudDeleted = true;
+    } catch {
+      // Best-effort cloud cleanup; local removal still succeeds
+    }
+  }
+
+  return {
+    updatedLibrary,
+    removedBook,
+    vaultDeleted,
+    cloudDeleted,
+  };
 }

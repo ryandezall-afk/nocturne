@@ -1949,6 +1949,8 @@ export default function App() {
             (!prevCh ||
               prevCh.progress !== chapterUpdate!.progress ||
               prevCh.completed !== chapterUpdate!.completed ||
+              prevCh.currentPage !== chapterUpdate!.currentPage ||
+              prevCh.totalPages !== chapterUpdate!.totalPages ||
               b.lastReadChapterId !== chapterUpdate!.chapterId);
           if (!progressChanged && !chapterChanged) return b;
 
@@ -1961,8 +1963,11 @@ export default function App() {
               ? `${progress}% LISTENED`
               : `${progress}% READ`;
 
-          if (progressChanged) {
-            scheduleProgressCloudSync(b, progress);
+          if (progressChanged || chapterChanged) {
+            const loc = chapterUpdate
+              ? `${chapterUpdate.chapterIndex ?? 0}:${chapterUpdate.currentPage ?? 1}`
+              : undefined;
+            scheduleProgressCloudSync(b, progress, loc);
           }
 
           const nextChapterProgress = chapterUpdate
@@ -2199,6 +2204,51 @@ export default function App() {
     [library, ephemeralAudioBook, audioPlayer.activeBookId, audioPlayer.isPlaying]
   );
 
+  const handleToggleBookmark = useCallback(
+    (item: BookmarkItem) => {
+      const existing = bookmarks.find(
+        (b) =>
+          b.bookId === item.bookId &&
+          b.chapterIndex === item.chapterIndex &&
+          b.pageIndex === item.pageIndex
+      );
+      if (existing) {
+        setBookmarks((prev) =>
+          prev.filter(
+            (b) =>
+              !(
+                b.bookId === item.bookId &&
+                b.chapterIndex === item.chapterIndex &&
+                b.pageIndex === item.pageIndex
+              )
+          )
+        );
+        if (ecosystemState !== 'standalone' && existing.cloudId) {
+          void deleteNocturneBookmark(existing.cloudId).catch(() => {});
+        }
+        pushToast({ message: 'Bookmark removed', tone: 'amber' });
+        return;
+      }
+
+      setBookmarks((prev) => [item, ...prev]);
+      pushToast({ message: 'Page bookmarked', tone: 'cyan' });
+      if (ecosystemState !== 'standalone') {
+        void addNocturneBookmark({
+          item_key: item.bookId,
+          location: `${item.chapterIndex}:${item.pageIndex}`,
+          note: item.label,
+        })
+          .then((saved) => {
+            setBookmarks((prev) =>
+              prev.map((b) => (b.id === item.id ? { ...b, cloudId: saved.id } : b))
+            );
+          })
+          .catch(() => {});
+      }
+    },
+    [bookmarks, ecosystemState, pushToast]
+  );
+
   return (
     <>
       <NavigationShell
@@ -2260,6 +2310,7 @@ export default function App() {
             isLoading={isLoadingData}
             books={readableBooks}
             series={series}
+            queue={queue}
             onOpenBook={handleOpenBook}
             onOpenBookAtChapter={handleOpenBookAtChapter}
             onPlayAudio={(book) => {
@@ -2614,8 +2665,10 @@ export default function App() {
       {activeReaderBook && activeReaderBook.kind === 'manga' && (
         <MangaReader
           book={activeReaderBook}
+          bookmarks={bookmarks}
           onClose={() => setActiveReaderBookId(null)}
           onUpdateProgress={handleUpdateBookProgress}
+          onToggleBookmark={handleToggleBookmark}
         />
       )}
 
@@ -2633,39 +2686,7 @@ export default function App() {
           onRemoveHighlight={(id) =>
             setHighlights((prev) => prev.filter((h) => h.id !== id))
           }
-          onToggleBookmark={(item) => {
-            const existing = bookmarks.find(
-              (b) => b.bookId === item.bookId && b.pageIndex === item.pageIndex
-            );
-            if (existing) {
-              setBookmarks((prev) =>
-                prev.filter(
-                  (b) => !(b.bookId === item.bookId && b.pageIndex === item.pageIndex)
-                )
-              );
-              if (ecosystemState !== 'standalone' && existing.cloudId) {
-                void deleteNocturneBookmark(existing.cloudId).catch(() => {});
-              }
-              pushToast({ message: 'Bookmark removed', tone: 'amber' });
-              return;
-            }
-
-            setBookmarks((prev) => [item, ...prev]);
-            pushToast({ message: 'Page bookmarked', tone: 'cyan' });
-            if (ecosystemState !== 'standalone') {
-              void addNocturneBookmark({
-                item_key: item.bookId,
-                location: `${item.chapterIndex}:${item.pageIndex}`,
-                note: item.label,
-              })
-                .then((saved) => {
-                  setBookmarks((prev) =>
-                    prev.map((b) => (b.id === item.id ? { ...b, cloudId: saved.id } : b))
-                  );
-                })
-                .catch(() => {});
-            }
-          }}
+          onToggleBookmark={handleToggleBookmark}
         />
       )}
 

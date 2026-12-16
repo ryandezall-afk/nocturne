@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
   BookOpen,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Highlighter,
   List,
   Search,
@@ -12,6 +14,8 @@ import {
   StickyNote,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { BookmarkItem, ChapterProgressEntry, HighlightItem, LibraryBook } from '../types/nocturne';
 import { OFFLINE_DICTIONARY } from '../data/mockData';
@@ -25,6 +29,17 @@ import {
 } from '../services/api';
 import { getBuiltinAdapter } from '../services/sources/registry';
 import { sanitizeReaderHtml } from '../lib/sanitizeHtml';
+import type { SourceChapter } from '../services/sources/types';
+import {
+  clampPageInChapter,
+  computeMultiColumnPageCount,
+  formatChapterPageCounter,
+  getChapterReadStatus,
+  getDefaultEpubReadingMode,
+  resolvePagedNavigation,
+  stepPageInChapter,
+  type EpubReadingMode,
+} from '../services/readerUtils';
 
 interface EpubReaderProps {
   book: LibraryBook;
@@ -44,18 +59,9 @@ interface EpubReaderProps {
 type ReaderFont = 'serif' | 'sans' | 'dyslexic' | 'mono';
 type ReaderTheme = 'obsidian' | 'oled-amber' | 'sepia' | 'paper';
 type MarginSize = 'compact' | 'balanced' | 'wide';
-type LayoutMode = 'paginated' | 'scroll';
-type DrawerMode = null | 'toc' | 'bookmarks' | 'annotations' | 'search' | 'typography';
+type DrawerMode = null | 'contents' | 'bookmarks' | 'annotations' | 'search' | 'settings';
 
-interface FlatPage {
-  pageIndex: number;
-  chapterIndex: number;
-  chapterTitle: string;
-  paragraphs: { paragraphIndex: number; text: string }[];
-  html?: string;
-  isImageHeavy?: boolean;
-  isChapterStart: boolean;
-}
+const COLUMN_GAP = 32;
 
 const THEME_STYLES: Record<
   ReaderTheme,
@@ -113,6 +119,8 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
   onToggleBookmark,
 }) => {
   const [loadedChapters, setLoadedChapters] = useState(book.chapters ?? []);
+  const [remoteNovelChapters, setRemoteNovelChapters] = useState<SourceChapter[]>([]);
+  const [activeRemoteChapterIdx, setActiveRemoteChapterIdx] = useState<number>(0);
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const [resolvedAuthor, setResolvedAuthor] = useState(book.author);
   const [isImageHeavyBook, setIsImageHeavyBook] = useState(false);
@@ -124,11 +132,80 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
   );
   const blobUrlsRef = useRef<string[]>([]);
 
+  // Active chapter index (for local/streamed multi-chapter EPUBs)
+  const [activeChapterIdx, setActiveChapterIdx] = useState<number>(() =>
+    Math.max(0, (book.currentChapter ?? 1) - 1)
+  );
+  // 0-based page index strictly within the current chapter
+  const [pageInChapter, setPageInChapter] = useState<number>(0);
+  const [totalPagesInChapter, setTotalPagesInChapter] = useState<number>(1);
+  const pendingPageTargetRef = useRef<number | 'last' | null>(null);
+
+  // Typography, Zoom & Layout controls — default to LTR horizontal paginated mode
+  const [font, setFont] = useState<ReaderFont>('serif');
+  const [fontSize, setFontSize] = useState(18);
+  const [lineHeight, setLineHeight] = useState(1.7);
+  const [zoom, setZoom] = useState(1);
+  const [margins, setMargins] = useState<MarginSize>('balanced');
+  const [theme, setTheme] = useState<ReaderTheme>('obsidian');
+  const [layoutMode, setLayoutMode] = useState<EpubReadingMode>(() =>
+    getDefaultEpubReadingMode(book)
+  );
+  const [hudVisible, setHudVisible] = useState(true);
+  const [drawer, setDrawer] = useState<DrawerMode>(null);
+
+  // Viewport measurement for real CSS multi-column chapter pagination
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const columnContentRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLElement | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 640,
+    height: 520,
+  });
+
+  // Smooth horizontal swipe gesture state
+  const touchStartX = useRef<number | null>(null);
+  const touchStartY = useRef<number | null>(null);
+  const [dragOffsetX, setDragOffsetX] = useState<number>(0);
+  const [isDraggingSwipe, setIsDraggingSwipe] = useState<boolean>(false);
+
+  // Search & annotation state
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedParagraph, setSelectedParagraph] = useState<{
+    chapterIndex: number;
+    paragraphIndex: number;
+    text: string;
+  } | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [highlightColor, setHighlightColor] = useState<HighlightItem['color']>('cyan');
+  const [dictWord, setDictWord] = useState<string | null>(null);
+
+  const getSavedPageForChapter = useCallback(
+    (chapterId?: string, chIdx = 0): number => {
+      const map = book.chapterProgress ?? {};
+      const entry =
+        (chapterId ? map[chapterId] : undefined) || map[`${book.id}-ch-${chIdx + 1}`];
+      if (entry && entry.currentPage && entry.currentPage > 1 && !entry.completed) {
+        return Math.max(0, entry.currentPage - 1);
+      }
+      return 0;
+    },
+    [book.chapterProgress, book.id]
+  );
+
   useEffect(() => {
     setActiveStreamUrl(book.streamUrl || book.sourceUrl);
     setLiveHtmlNav(null);
-  }, [book.id, book.streamUrl, book.sourceUrl]);
+    setRemoteNovelChapters([]);
+    setActiveRemoteChapterIdx(0);
+    setActiveChapterIdx(Math.max(0, (book.currentChapter ?? 1) - 1));
+    pendingPageTargetRef.current = getSavedPageForChapter(
+      book.lastReadChapterId,
+      Math.max(0, (book.currentChapter ?? 1) - 1)
+    );
+  }, [book.id, book.streamUrl, book.sourceUrl, book.currentChapter, book.lastReadChapterId, getSavedPageForChapter]);
 
+  // Load EPUB / PDF / Web Novel content
   useEffect(() => {
     let cancelled = false;
     const revokePreviousBlobs = () => {
@@ -199,21 +276,30 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
           novelAdapter.getChapterHtml
         ) {
           const requestedUrl = (activeStreamUrl || '').trim();
-          const chs = novelAdapter.getChapters
-            ? await fetchAdapterChapters(book).catch(() => [])
-            : [];
+          const chs =
+            remoteNovelChapters.length > 0
+              ? remoteNovelChapters
+              : novelAdapter.getChapters
+                ? await fetchAdapterChapters(book).catch(() => [])
+                : [];
           if (chs.length > 0) {
             const matchedIdx = requestedUrl
               ? chs.findIndex(
                   (c) =>
                     c.url === requestedUrl ||
-                    c.url.replace(/\/+$/, '') === requestedUrl.replace(/\/+$/, '')
+                    c.url.replace(/\/+$/, '') === requestedUrl.replace(/\/+$/, '') ||
+                    (book.lastReadChapterId && c.id === book.lastReadChapterId)
                 )
-              : -1;
+              : book.lastReadChapterId
+                ? chs.findIndex((c) => c.id === book.lastReadChapterId)
+                : -1;
             const activeChIdx = matchedIdx >= 0 ? matchedIdx : 0;
             const activeCh = chs[activeChIdx] ?? chs[0];
             const loaded = await fetchAdapterChapterHtml(novelAdapter.id, activeCh);
             if (!cancelled) {
+              setRemoteNovelChapters(chs);
+              setActiveRemoteChapterIdx(activeChIdx);
+              setActiveChapterIdx(0);
               setLoadedChapters([
                 {
                   id: activeCh.id,
@@ -234,7 +320,6 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
             return;
           }
 
-          // Fallback when opened directly from a chapter URL without a parent series list
           if (requestedUrl && /^https?:\/\//i.test(requestedUrl)) {
             const loaded = await fetchAdapterChapterHtml(novelAdapter.id, {
               id: book.id,
@@ -312,7 +397,6 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
               }
               return;
             }
-            // If the URL returned an HTML chapter instead of a ZIP/EPUB, stream it as Live HTML
             if (remoteUrl && streamed.contentType.toLowerCase().includes('html')) {
               const liveCh = await streamHtmlChapter(remoteUrl);
               if (!cancelled) {
@@ -334,7 +418,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
           }
         }
 
-        // 3. Direct Live HTML Chapter streaming for web novels
+        // 4. Direct Live HTML Chapter streaming for web novels
         if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
           const liveCh = await streamHtmlChapter(remoteUrl);
           if (!cancelled) {
@@ -378,7 +462,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
       cancelled = true;
       revokePreviousBlobs();
     };
-  }, [book.id, book.title, book.author, book.chapters, book.format, book.archiveIdentifier, activeStreamUrl]);
+  }, [book.id, book.title, book.author, book.chapters, book.format, book.archiveIdentifier, activeStreamUrl]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const chapters = useMemo(
     () =>
@@ -387,10 +471,10 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
         : [
             {
               id: 'empty-1',
-              title: loadingEpub ? 'Opening EPUB...' : book.title,
+              title: loadingEpub ? 'Opening Book...' : book.title,
               paragraphs: [
                 loadingEpub
-                  ? 'Unpacking EPUB chapters from your local vault...'
+                  ? 'Unpacking chapters from your library...'
                   : epubError || book.synopsis || 'No readable chapters found.',
               ],
             },
@@ -398,137 +482,347 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     [loadedChapters, loadingEpub, epubError, book.title, book.synopsis]
   );
 
-  // Typography & Layout controls
-  const [font, setFont] = useState<ReaderFont>('serif');
-  const [fontSize, setFontSize] = useState(18);
-  const [lineHeight, setLineHeight] = useState(1.7);
-  const [margins, setMargins] = useState<MarginSize>('balanced');
-  const [theme, setTheme] = useState<ReaderTheme>('obsidian');
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>('paginated');
-  const [hudVisible, setHudVisible] = useState(true);
-  const [drawer, setDrawer] = useState<DrawerMode>(null);
+  const isRemoteNovelMode = remoteNovelChapters.length > 0;
+  const safeChapterIdx = Math.min(chapters.length - 1, Math.max(0, activeChapterIdx));
+  const activeChapter = chapters[safeChapterIdx] ?? chapters[0];
+  const logicalChapterIndex = isRemoteNovelMode ? activeRemoteChapterIdx : safeChapterIdx;
+  const logicalTotalChapters = isRemoteNovelMode ? remoteNovelChapters.length : chapters.length;
 
-  // Search state
-  const [searchTerm, setSearchTerm] = useState('');
+  const hasPrevChapter = isRemoteNovelMode
+    ? activeRemoteChapterIdx > 0
+    : Boolean(liveHtmlNav?.prevUrl) || safeChapterIdx > 0;
+  const hasNextChapter = isRemoteNovelMode
+    ? activeRemoteChapterIdx < remoteNovelChapters.length - 1
+    : Boolean(liveHtmlNav?.nextUrl) || safeChapterIdx < chapters.length - 1;
 
-  // Interactive paragraph highlight / note / dictionary popover
-  const [selectedParagraph, setSelectedParagraph] = useState<{
-    chapterIndex: number;
-    paragraphIndex: number;
-    text: string;
-  } | null>(null);
-  const [noteDraft, setNoteDraft] = useState('');
-  const [highlightColor, setHighlightColor] = useState<HighlightItem['color']>('cyan');
-  const [dictWord, setDictWord] = useState<string | null>(null);
+  const prevChapterTitle = isRemoteNovelMode
+    ? remoteNovelChapters[activeRemoteChapterIdx - 1]?.title
+    : safeChapterIdx > 0
+      ? chapters[safeChapterIdx - 1]?.title
+      : liveHtmlNav?.prevUrl
+        ? 'Previous Chapter'
+        : undefined;
 
-  // Build paginated pages: render rich XHTML chapters directly when html is available
-  // (including full-width manga/illustrated EPUB pages), or paragraph-paginate plain text.
-  const pages = useMemo<FlatPage[]>(() => {
-    const out: FlatPage[] = [];
-    const parasPerPage = fontSize >= 22 ? 2 : 3;
-    chapters.forEach((ch, chIdx) => {
-      if (ch.html) {
-        out.push({
-          pageIndex: out.length,
-          chapterIndex: chIdx,
-          chapterTitle: ch.title,
-          isChapterStart: true,
-          html: ch.html,
-          isImageHeavy: ch.isImageHeavy,
-          paragraphs: ch.paragraphs.map((text, offset) => ({ paragraphIndex: offset, text })),
+  const nextChapterTitle = isRemoteNovelMode
+    ? remoteNovelChapters[activeRemoteChapterIdx + 1]?.title
+    : safeChapterIdx < chapters.length - 1
+      ? chapters[safeChapterIdx + 1]?.title
+      : liveHtmlNav?.nextUrl
+        ? 'Next Chapter'
+        : undefined;
+
+  // Unified chapter list for the Contents dropdown
+  const contentsChapters = useMemo(() => {
+    if (isRemoteNovelMode) {
+      return remoteNovelChapters.map((c, idx) => ({
+        id: c.id,
+        title: c.title || `Chapter ${idx + 1}`,
+        index: idx,
+        url: c.url,
+      }));
+    }
+    return chapters.map((c, idx) => ({
+      id: c.id,
+      title: c.title || `Chapter ${idx + 1}`,
+      index: idx,
+      url: undefined as string | undefined,
+    }));
+  }, [isRemoteNovelMode, remoteNovelChapters, chapters]);
+
+  const effectiveFontSize = Math.round(fontSize * zoom);
+
+  // Measure viewport dimensions for real multi-column pagination
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewportSize({
+          width: Math.floor(rect.width),
+          height: Math.floor(rect.height),
+        });
+      }
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [layoutMode, pdfBlobUrl]);
+
+  // Measure paginated page count whenever chapter, typography, zoom, or viewport changes
+  const measureChapterPages = useCallback(() => {
+    if (layoutMode === 'paginated') {
+      const contentEl = columnContentRef.current;
+      if (!contentEl) return;
+      if (activeChapter.isImageHeavy || isImageHeavyBook) {
+        setTotalPagesInChapter(1);
+        setPageInChapter(0);
+        return;
+      }
+      const count = computeMultiColumnPageCount(
+        contentEl.scrollWidth,
+        viewportSize.width,
+        COLUMN_GAP
+      );
+      setTotalPagesInChapter(count);
+
+      if (pendingPageTargetRef.current !== null) {
+        const target = pendingPageTargetRef.current;
+        pendingPageTargetRef.current = null;
+        const resolved =
+          target === 'last' ? Math.max(0, count - 1) : clampPageInChapter(target, count);
+        setPageInChapter(resolved);
+      } else {
+        setPageInChapter((prev) => clampPageInChapter(prev, count));
+      }
+    } else {
+      const scrollEl = scrollContainerRef.current;
+      if (!scrollEl) return;
+      const pageCount = Math.max(
+        1,
+        Math.ceil(scrollEl.scrollHeight / Math.max(1, scrollEl.clientHeight))
+      );
+      setTotalPagesInChapter(pageCount);
+      if (pendingPageTargetRef.current !== null) {
+        const target = pendingPageTargetRef.current;
+        pendingPageTargetRef.current = null;
+        const resolved =
+          target === 'last' ? Math.max(0, pageCount - 1) : clampPageInChapter(target, pageCount);
+        setPageInChapter(resolved);
+        const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+        scrollEl.scrollTo({
+          top: pageCount > 1 ? (resolved / (pageCount - 1)) * maxScroll : 0,
+          behavior: 'auto',
         });
       } else {
-        for (let i = 0; i < ch.paragraphs.length; i += parasPerPage) {
-          out.push({
-            pageIndex: out.length,
-            chapterIndex: chIdx,
-            chapterTitle: ch.title,
-            isChapterStart: i === 0,
-            paragraphs: ch.paragraphs
-              .slice(i, i + parasPerPage)
-              .map((text, offset) => ({ paragraphIndex: i + offset, text })),
+        setPageInChapter((prev) => clampPageInChapter(prev, pageCount));
+      }
+    }
+  }, [layoutMode, activeChapter.isImageHeavy, isImageHeavyBook, viewportSize.width]);
+
+  useLayoutEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      measureChapterPages();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    measureChapterPages,
+    activeChapter.id,
+    activeChapter.html,
+    activeChapter.paragraphs.length,
+    effectiveFontSize,
+    lineHeight,
+    font,
+    margins,
+    viewportSize.width,
+    viewportSize.height,
+  ]);
+
+  const markChapterFinished = useCallback(() => {
+    const chId = activeChapter.id || `${book.id}-ch-${logicalChapterIndex + 1}`;
+    const overallPct =
+      logicalTotalChapters > 1
+        ? Math.min(100, Math.round(((logicalChapterIndex + 1) / logicalTotalChapters) * 100))
+        : 100;
+    onUpdateProgress(book.id, overallPct, {
+      chapterId: chId,
+      chapterTitle: activeChapter.title,
+      chapterUrl: activeStreamUrl,
+      progress: 100,
+      completed: true,
+      currentPage: totalPagesInChapter,
+      totalPages: totalPagesInChapter,
+      updatedAt: Date.now(),
+      chapterIndex: logicalChapterIndex,
+      totalChapters: logicalTotalChapters || undefined,
+    });
+  }, [
+    activeChapter.id,
+    activeChapter.title,
+    book.id,
+    logicalChapterIndex,
+    logicalTotalChapters,
+    activeStreamUrl,
+    totalPagesInChapter,
+    onUpdateProgress,
+  ]);
+
+  const switchToChapter = useCallback(
+    (
+      nextIdx: number,
+      options?: { markCurrentFinished?: boolean; targetPage?: number | 'last'; urlOverride?: string }
+    ) => {
+      if (options?.markCurrentFinished) {
+        markChapterFinished();
+      }
+      setSelectedParagraph(null);
+
+      if (isRemoteNovelMode) {
+        const target = remoteNovelChapters[nextIdx];
+        if (!target) return;
+        const resolvedTarget =
+          options?.targetPage !== undefined
+            ? options.targetPage
+            : getSavedPageForChapter(target.id, nextIdx);
+        pendingPageTargetRef.current = resolvedTarget;
+        setPageInChapter(typeof resolvedTarget === 'number' ? resolvedTarget : 0);
+        setActiveRemoteChapterIdx(nextIdx);
+        setActiveStreamUrl(target.url);
+        return;
+      }
+
+      if (options?.urlOverride) {
+        pendingPageTargetRef.current = options.targetPage ?? 0;
+        setPageInChapter(0);
+        setActiveStreamUrl(options.urlOverride);
+        return;
+      }
+
+      const clampedCh = Math.max(0, Math.min(chapters.length - 1, nextIdx));
+      const targetCh = chapters[clampedCh];
+      const resolvedTarget =
+        options?.targetPage !== undefined
+          ? options.targetPage
+          : getSavedPageForChapter(targetCh?.id, clampedCh);
+      pendingPageTargetRef.current = resolvedTarget;
+      setActiveChapterIdx(clampedCh);
+      setPageInChapter(typeof resolvedTarget === 'number' ? resolvedTarget : 0);
+      if (layoutMode === 'scroll' && scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTo({ top: 0, behavior: 'auto' });
+      }
+    },
+    [
+      markChapterFinished,
+      isRemoteNovelMode,
+      remoteNovelChapters,
+      chapters,
+      getSavedPageForChapter,
+      layoutMode,
+    ]
+  );
+
+  // Sync progress (overall + per-chapter) back to parent Library
+  useEffect(() => {
+    if (loadingEpub || !activeChapter || activeChapter.id === 'empty-1') return;
+    const safePage = clampPageInChapter(pageInChapter, totalPagesInChapter);
+    const chPct =
+      totalPagesInChapter <= 1
+        ? 100
+        : Math.round(((safePage + 1) / totalPagesInChapter) * 100);
+    const overallPct =
+      logicalTotalChapters > 1
+        ? Math.min(
+            100,
+            Math.round(
+              ((logicalChapterIndex + (safePage + 1) / Math.max(1, totalPagesInChapter)) /
+                logicalTotalChapters) *
+                100
+            )
+          )
+        : chPct;
+
+    onUpdateProgress(book.id, overallPct, {
+      chapterId: activeChapter.id || `${book.id}-ch-${logicalChapterIndex + 1}`,
+      chapterTitle: activeChapter.title,
+      chapterUrl: activeStreamUrl,
+      progress: chPct,
+      completed: safePage >= totalPagesInChapter - 1 && (totalPagesInChapter > 1 || chPct >= 95),
+      currentPage: safePage + 1,
+      totalPages: totalPagesInChapter,
+      updatedAt: Date.now(),
+      chapterIndex: logicalChapterIndex,
+      totalChapters: logicalTotalChapters || undefined,
+    });
+  }, [
+    pageInChapter,
+    totalPagesInChapter,
+    logicalChapterIndex,
+    logicalTotalChapters,
+    activeChapter.id,
+    loadingEpub,
+    book.id,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Horizontal swipe / edge button navigation (with smooth chapter boundary transitions)
+  const navigatePagedBy = useCallback(
+    (delta: number) => {
+      const nav = resolvePagedNavigation({
+        currentPageIndex: pageInChapter,
+        totalPagesInChapter,
+        stepDelta: delta,
+        hasPrevChapter,
+        hasNextChapter,
+      });
+
+      if (nav.action === 'page') {
+        setPageInChapter(nav.nextPageIndex);
+      } else if (nav.action === 'next-chapter') {
+        if (!isRemoteNovelMode && liveHtmlNav?.nextUrl && safeChapterIdx >= chapters.length - 1) {
+          switchToChapter(logicalChapterIndex + 1, {
+            markCurrentFinished: true,
+            targetPage: 0,
+            urlOverride: liveHtmlNav.nextUrl,
+          });
+        } else {
+          switchToChapter(logicalChapterIndex + 1, {
+            markCurrentFinished: true,
+            targetPage: 0,
+          });
+        }
+      } else if (nav.action === 'prev-chapter') {
+        if (!isRemoteNovelMode && liveHtmlNav?.prevUrl && safeChapterIdx <= 0) {
+          switchToChapter(logicalChapterIndex - 1, {
+            targetPage: 'last',
+            urlOverride: liveHtmlNav.prevUrl,
+          });
+        } else {
+          switchToChapter(logicalChapterIndex - 1, {
+            targetPage: 'last',
           });
         }
       }
-    });
-    return out;
-  }, [chapters, fontSize]);
+    },
+    [
+      pageInChapter,
+      totalPagesInChapter,
+      hasPrevChapter,
+      hasNextChapter,
+      isRemoteNovelMode,
+      liveHtmlNav,
+      safeChapterIdx,
+      chapters.length,
+      logicalChapterIndex,
+      switchToChapter,
+    ]
+  );
 
-  const initialPage = useMemo(() => {
-    if (book.progress <= 0 || pages.length <= 1) return 0;
-    return Math.min(pages.length - 1, Math.round((book.progress / 100) * (pages.length - 1)));
-  }, [book.id]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const [currentPageIdx, setCurrentPageIdx] = useState(initialPage);
-  const touchStartX = useRef<number | null>(null);
-
-  const safePageIdx = Math.min(pages.length - 1, Math.max(0, currentPageIdx));
-  const activePage = pages[safePageIdx] ?? pages[0];
-
-  // Chapter tick positions along bottom scrubber
-  const chapterTicks = useMemo(() => {
-    const ticks: { chapterIndex: number; title: string; pageIndex: number; pct: number }[] = [];
-    pages.forEach((p) => {
-      if (p.isChapterStart) {
-        ticks.push({
-          chapterIndex: p.chapterIndex,
-          title: p.chapterTitle,
-          pageIndex: p.pageIndex,
-          pct: pages.length > 1 ? (p.pageIndex / (pages.length - 1)) * 100 : 0,
-        });
+  // Bottom bar page scrubber & prev/next page arrows (strictly scoped to current chapter — never jumps chapters)
+  const jumpToPageInCurrentChapter = useCallback(
+    (targetIdx: number) => {
+      const clamped = clampPageInChapter(targetIdx, totalPagesInChapter);
+      setPageInChapter(clamped);
+      if (layoutMode === 'scroll' && scrollContainerRef.current) {
+        const el = scrollContainerRef.current;
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        const targetTop =
+          totalPagesInChapter > 1 ? (clamped / (totalPagesInChapter - 1)) * maxScroll : 0;
+        el.scrollTo({ top: targetTop, behavior: 'smooth' });
       }
-    });
-    return ticks;
-  }, [pages]);
-
-  // Jump to requested chapter when opened at a specific chapter from Library
-  const didJumpToInitialChapterRef = useRef(false);
-  useEffect(() => {
-    didJumpToInitialChapterRef.current = false;
-  }, [book.id, book.currentChapter]);
-
-  useEffect(() => {
-    if (didJumpToInitialChapterRef.current || pages.length === 0 || loadedChapters.length <= 1) return;
-    const targetChIdx = Math.max(0, (book.currentChapter ?? 1) - 1);
-    const startPage = pages.find((p) => p.chapterIndex === targetChIdx && p.isChapterStart);
-    if (startPage && startPage.pageIndex > 0) {
-      setCurrentPageIdx(startPage.pageIndex);
-    }
-    didJumpToInitialChapterRef.current = true;
-  }, [pages, loadedChapters.length, book.currentChapter]);
-
-  // Sync progress (overall + per-chapter) to parent library
-  useEffect(() => {
-    if (pages.length === 0 || !activePage) return;
-    const pct =
-      pages.length <= 1 ? 100 : Math.round(((safePageIdx + 1) / pages.length) * 100);
-    const chPages = pages.filter((p) => p.chapterIndex === activePage.chapterIndex);
-    const posInCh = Math.max(0, chPages.findIndex((p) => p.pageIndex === activePage.pageIndex));
-    const chPct =
-      chPages.length <= 1 ? 100 : Math.round(((posInCh + 1) / chPages.length) * 100);
-    const chObj = loadedChapters[activePage.chapterIndex];
-    onUpdateProgress(book.id, pct, {
-      chapterId: chObj?.id || `${book.id}-ch-${activePage.chapterIndex + 1}`,
-      chapterTitle: activePage.chapterTitle,
-      chapterUrl: activeStreamUrl,
-      progress: chPct,
-      completed: posInCh >= chPages.length - 1 || chPct >= 95,
-      currentPage: posInCh + 1,
-      totalPages: chPages.length,
-      updatedAt: Date.now(),
-      chapterIndex: activePage.chapterIndex,
-      totalChapters: loadedChapters.length || undefined,
-    });
-  }, [safePageIdx, pages.length, book.id, activePage?.chapterIndex]); // eslint-disable-line react-hooks/exhaustive-deps
+    },
+    [totalPagesInChapter, layoutMode]
+  );
 
   // Keyboard navigation
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (drawer === 'search') return;
       if (e.key === 'ArrowRight') {
-        setCurrentPageIdx((p) => Math.min(pages.length - 1, p + 1));
+        if (layoutMode === 'paginated') navigatePagedBy(1);
+        else jumpToPageInCurrentChapter(stepPageInChapter(pageInChapter, totalPagesInChapter, 1));
       } else if (e.key === 'ArrowLeft') {
-        setCurrentPageIdx((p) => Math.max(0, p - 1));
+        if (layoutMode === 'paginated') navigatePagedBy(-1);
+        else jumpToPageInCurrentChapter(stepPageInChapter(pageInChapter, totalPagesInChapter, -1));
       } else if (e.key === 'Escape') {
         if (drawer) setDrawer(null);
         else if (selectedParagraph) setSelectedParagraph(null);
@@ -537,7 +831,16 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pages.length, drawer, selectedParagraph, onClose]);
+  }, [
+    drawer,
+    layoutMode,
+    navigatePagedBy,
+    jumpToPageInCurrentChapter,
+    pageInChapter,
+    totalPagesInChapter,
+    selectedParagraph,
+    onClose,
+  ]);
 
   const bookHighlights = useMemo(
     () => highlights.filter((h) => h.bookId === book.id),
@@ -549,36 +852,48 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     [bookmarks, book.id]
   );
 
-  const isCurrentBookmarked = bookBookmarks.some((b) => b.pageIndex === safePageIdx);
+  const isCurrentBookmarked = bookBookmarks.some(
+    (b) => b.chapterIndex === logicalChapterIndex && b.pageIndex === pageInChapter
+  );
 
-  // Remaining chapter reading time estimate
-  const chapterRemainingPages = useMemo(() => {
-    return pages.filter(
-      (p) => p.chapterIndex === activePage.chapterIndex && p.pageIndex >= safePageIdx
-    ).length;
-  }, [pages, activePage.chapterIndex, safePageIdx]);
+  const handleToggleCurrentBookmark = () => {
+    onToggleBookmark({
+      id: `bm-${book.id}-${logicalChapterIndex}-${pageInChapter}`,
+      bookId: book.id,
+      chapterIndex: logicalChapterIndex,
+      pageIndex: pageInChapter,
+      label: `${activeChapter.title} · Page ${pageInChapter + 1}`,
+      createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    });
+  };
 
-  const minsRemainingInChapter = Math.max(1, chapterRemainingPages * 2);
-  const overallPct = Math.round(((safePageIdx + 1) / pages.length) * 100);
+  const handleJumpToBookmark = (bm: BookmarkItem) => {
+    setDrawer(null);
+    if (bm.chapterIndex !== logicalChapterIndex) {
+      switchToChapter(bm.chapterIndex, { targetPage: bm.pageIndex });
+    } else {
+      jumpToPageInCurrentChapter(bm.pageIndex);
+    }
+  };
 
-  // Global text search results
+  // Global text search results across all loaded chapters
   const searchResults = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     if (q.length < 2) return [];
-    const hits: { pageIndex: number; chapterTitle: string; snippet: string }[] = [];
-    pages.forEach((p) => {
-      p.paragraphs.forEach((para) => {
-        if (para.text.toLowerCase().includes(q)) {
+    const hits: { chapterIndex: number; chapterTitle: string; snippet: string }[] = [];
+    chapters.forEach((ch, chIdx) => {
+      ch.paragraphs.forEach((para) => {
+        if (para.toLowerCase().includes(q)) {
           hits.push({
-            pageIndex: p.pageIndex,
-            chapterTitle: p.chapterTitle,
-            snippet: para.text,
+            chapterIndex: chIdx,
+            chapterTitle: ch.title,
+            snippet: para,
           });
         }
       });
     });
-    return hits;
-  }, [pages, searchTerm]);
+    return hits.slice(0, 60);
+  }, [chapters, searchTerm]);
 
   const themeCfg = THEME_STYLES[theme];
 
@@ -591,13 +906,13 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
       ? 'font-mono-tech'
       : '';
 
-  const marginClass = isImageHeavyBook || activePage?.isImageHeavy
-    ? 'max-w-3xl px-0 sm:px-4'
+  const marginPadClass = isImageHeavyBook || activeChapter?.isImageHeavy
+    ? 'px-0 sm:px-4'
     : margins === 'compact'
-    ? 'max-w-3xl px-4 sm:px-6'
+    ? 'px-4 sm:px-6'
     : margins === 'wide'
-    ? 'max-w-xl px-7 sm:px-14'
-    : 'max-w-2xl px-5 sm:px-10';
+    ? 'px-8 sm:px-16'
+    : 'px-5 sm:px-10';
 
   const handleSaveHighlight = () => {
     if (!selectedParagraph) return;
@@ -616,7 +931,6 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     setDictWord(null);
   };
 
-  // Find dictionary-matched words inside selected paragraph
   const matchedDictWords = useMemo(() => {
     if (!selectedParagraph) return [];
     const lower = selectedParagraph.text.toLowerCase();
@@ -639,14 +953,14 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
           setSelectedParagraph({ chapterIndex: chIdx, paragraphIndex: pIdx, text });
           setDictWord(null);
         }}
-        className={`rounded-xl px-2.5 py-1.5 -mx-2.5 transition-colors cursor-pointer ${
+        className={`rounded-xl px-2 py-1 -mx-2 transition-colors cursor-pointer ${
           existingHl
             ? `${HIGHLIGHT_CLASSES[existingHl.color]} border`
             : isSelected
             ? 'bg-cyan-500/15 ring-1 ring-cyan-400/60'
             : 'hover:bg-slate-500/8'
         }`}
-        style={{ fontSize: `${fontSize}px`, lineHeight }}
+        style={{ fontSize: `${effectiveFontSize}px`, lineHeight, breakInside: 'avoid-column' }}
       >
         {text}
         {existingHl?.note && (
@@ -658,11 +972,41 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     );
   };
 
+  const renderChapterBody = () => (
+    <>
+      {!activeChapter.isImageHeavy && (
+        <div className="pb-3 mb-4 border-b border-current/15">
+          <p className={`text-xs font-mono-tech ${themeCfg.muted}`}>{resolvedAuthor}</p>
+          <h2 className="text-xl sm:text-2xl font-bold mt-1">{activeChapter.title}</h2>
+        </div>
+      )}
+
+      {activeChapter.html ? (
+        <div
+          className={`nocturne-epub-html ${activeChapter.isImageHeavy ? 'is-image-heavy' : ''}`}
+          style={
+            activeChapter.isImageHeavy
+              ? undefined
+              : { fontSize: `${effectiveFontSize}px`, lineHeight }
+          }
+          onLoadCapture={() => {
+            requestAnimationFrame(() => measureChapterPages());
+          }}
+          dangerouslySetInnerHTML={{ __html: sanitizeReaderHtml(activeChapter.html) }}
+        />
+      ) : (
+        <div className="space-y-4">
+          {activeChapter.paragraphs.map((text, pIdx) =>
+            renderParagraph(logicalChapterIndex, pIdx, text)
+          )}
+        </div>
+      )}
+    </>
+  );
+
   if (pdfBlobUrl) {
     return (
-      <div
-        className={`fixed inset-0 z-50 flex flex-col ${themeCfg.bg} ${themeCfg.text}`}
-      >
+      <div className={`fixed inset-0 z-50 flex flex-col ${themeCfg.bg} ${themeCfg.text}`}>
         <header
           className={`sticky top-0 z-30 pt-safe border-b ${themeCfg.border} ${themeCfg.surface} backdrop-blur-md`}
         >
@@ -694,15 +1038,15 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
           </div>
         </header>
         <main className="flex-1 overflow-hidden bg-slate-900">
-          <iframe
-            src={pdfBlobUrl}
-            title={book.title}
-            className="w-full h-full border-0 bg-white"
-          />
+          <iframe src={pdfBlobUrl} title={book.title} className="w-full h-full border-0 bg-white" />
         </main>
       </div>
     );
   }
+
+  const stride = viewportSize.width + COLUMN_GAP;
+  const pageTranslateX = -(pageInChapter * stride) + dragOffsetX;
+  const remainingPagesInChapter = Math.max(0, totalPagesInChapter - (pageInChapter + 1));
 
   return (
     <div
@@ -729,53 +1073,51 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
             <div className="min-w-0">
               <p className="text-sm font-bold truncate">{book.title}</p>
               <p className={`text-[11px] font-mono-tech truncate ${themeCfg.muted}`}>
-                {activePage.chapterTitle}
+                {activeChapter.title}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {/* Contents Dropdown Button */}
             <button
               type="button"
-              onClick={() => setDrawer(drawer === 'toc' ? null : 'toc')}
-              aria-label="Table of Contents"
-              className={`min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer ${
-                drawer === 'toc' ? 'bg-cyan-500/20 text-[#00F2FE]' : 'hover:bg-slate-500/15'
+              onClick={() => setDrawer(drawer === 'contents' ? null : 'contents')}
+              aria-label="Contents"
+              aria-expanded={drawer === 'contents'}
+              className={`min-h-[38px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold cursor-pointer ${
+                drawer === 'contents'
+                  ? 'bg-cyan-500/20 text-[#00F2FE]'
+                  : 'hover:bg-slate-500/15'
               }`}
             >
-              <List className="w-4 h-4" />
+              <List className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Contents</span>
             </button>
 
+            {/* Bookmarks Dropdown Button */}
             <button
               type="button"
-              onClick={() =>
-                onToggleBookmark({
-                  id: `bm-${book.id}-${safePageIdx}`,
-                  bookId: book.id,
-                  chapterIndex: activePage.chapterIndex,
-                  pageIndex: safePageIdx,
-                  label: `${activePage.chapterTitle} · Pg ${safePageIdx + 1}`,
-                  createdAt: new Date().toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  }),
-                })
-              }
-              aria-label="Toggle bookmark"
-              className={`min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer ${
-                isCurrentBookmarked ? 'text-[#00F2FE]' : 'hover:bg-slate-500/15'
+              onClick={() => setDrawer(drawer === 'bookmarks' ? null : 'bookmarks')}
+              aria-label="Bookmarks"
+              aria-expanded={drawer === 'bookmarks'}
+              className={`min-h-[38px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold cursor-pointer ${
+                drawer === 'bookmarks'
+                  ? 'bg-cyan-500/20 text-[#00F2FE]'
+                  : isCurrentBookmarked
+                    ? 'text-[#00F2FE] hover:bg-slate-500/15'
+                    : 'hover:bg-slate-500/15'
               }`}
             >
-              <Bookmark
-                className={`w-4 h-4 ${isCurrentBookmarked ? 'fill-[#00F2FE]' : ''}`}
-              />
+              <Bookmark className={`w-4 h-4 shrink-0 ${isCurrentBookmarked ? 'fill-[#00F2FE]' : ''}`} />
+              <span className="hidden sm:inline">Bookmarks</span>
             </button>
 
             <button
               type="button"
               onClick={() => setDrawer(drawer === 'annotations' ? null : 'annotations')}
-              aria-label="Highlights and bookmarks"
-              className={`min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer ${
+              aria-label="Highlights and notes"
+              className={`min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center cursor-pointer ${
                 drawer === 'annotations'
                   ? 'bg-violet-500/20 text-[#C084FC]'
                   : 'hover:bg-slate-500/15'
@@ -788,7 +1130,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
               type="button"
               onClick={() => setDrawer(drawer === 'search' ? null : 'search')}
               aria-label="Search book text"
-              className={`min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer ${
+              className={`min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center cursor-pointer ${
                 drawer === 'search' ? 'bg-cyan-500/20 text-[#00F2FE]' : 'hover:bg-slate-500/15'
               }`}
             >
@@ -797,10 +1139,11 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
 
             <button
               type="button"
-              onClick={() => setDrawer(drawer === 'typography' ? null : 'typography')}
-              aria-label="Typography and appearance"
-              className={`min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer ${
-                drawer === 'typography'
+              onClick={() => setDrawer(drawer === 'settings' ? null : 'settings')}
+              aria-label="Reader settings"
+              aria-expanded={drawer === 'settings'}
+              className={`min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center cursor-pointer ${
+                drawer === 'settings'
                   ? 'bg-cyan-500/20 text-[#00F2FE]'
                   : 'hover:bg-slate-500/15'
               }`}
@@ -811,153 +1154,179 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
         </div>
       </header>
 
-      {/* Main Reading Viewport */}
-      <main
-        className="flex-1 overflow-y-auto relative"
-        onClick={() => {
-          setSelectedParagraph(null);
-          if (drawer) setDrawer(null);
-          else setHudVisible((v) => !v);
-        }}
-        onTouchStart={(e) => {
-          touchStartX.current = e.touches[0].clientX;
-        }}
-        onTouchEnd={(e) => {
-          if (layoutMode !== 'paginated' || touchStartX.current === null) return;
-          const dx = e.changedTouches[0].clientX - touchStartX.current;
-          touchStartX.current = null;
-          if (dx < -45) setCurrentPageIdx((p) => Math.min(pages.length - 1, p + 1));
-          if (dx > 45) setCurrentPageIdx((p) => Math.max(0, p - 1));
-        }}
-      >
-        <div className={`mx-auto py-8 sm:py-12 ${marginClass} ${fontClass}`}>
-          {layoutMode === 'paginated' ? (
-            <div className="space-y-5 min-h-[60dvh]">
-              {activePage.isChapterStart && !activePage.isImageHeavy && (
-                <div className="pb-3 border-b border-current/15">
-                  <p className={`text-xs font-mono-tech ${themeCfg.muted}`}>
-                    {resolvedAuthor}
-                  </p>
-                  <h2 className="text-xl sm:text-2xl font-bold mt-1">
-                    {activePage.chapterTitle}
-                  </h2>
-                </div>
-              )}
-
-              {activePage.html ? (
-                <div
-                  className={`nocturne-epub-html ${activePage.isImageHeavy ? 'is-image-heavy' : ''}`}
-                  style={
-                    activePage.isImageHeavy
-                      ? undefined
-                      : { fontSize: `${fontSize}px`, lineHeight }
-                  }
-                  dangerouslySetInnerHTML={{ __html: sanitizeReaderHtml(activePage.html) }}
-                />
-              ) : (
-                <>
-                  <div className="space-y-4">
-                    {activePage.paragraphs.map((p) =>
-                      renderParagraph(activePage.chapterIndex, p.paragraphIndex, p.text)
-                    )}
-                  </div>
-                  <p className={`text-[11px] font-mono-tech pt-4 opacity-55 ${themeCfg.muted}`}>
-                    Tip: Tap any paragraph to highlight, attach a note, or open the offline dictionary.
-                  </p>
-                  {liveHtmlNav && (
-                    <div className="flex items-center justify-between gap-3 pt-4 border-t border-current/15">
-                      <button
-                        type="button"
-                        disabled={!liveHtmlNav.prevUrl || loadingEpub}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (liveHtmlNav.prevUrl) {
-                            setActiveStreamUrl(liveHtmlNav.prevUrl);
-                            setCurrentPageIdx(0);
-                          }
-                        }}
-                        className="min-h-[38px] px-3.5 rounded-xl border border-current/25 text-xs font-semibold disabled:opacity-35 cursor-pointer"
-                      >
-                        ← Previous Chapter
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!liveHtmlNav.nextUrl || loadingEpub}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (liveHtmlNav.nextUrl) {
-                            setActiveStreamUrl(liveHtmlNav.nextUrl);
-                            setCurrentPageIdx(0);
-                          }
-                        }}
-                        className="min-h-[38px] px-3.5 rounded-xl grad-cyan text-slate-950 text-xs font-bold disabled:opacity-35 cursor-pointer"
-                      >
-                        Next Chapter →
-                      </button>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          ) : (
-            /* Vertical Scroll Mode */
-            <div className="space-y-10 pb-16">
-              {chapters.map((ch, chIdx) => (
-                <section key={ch.id} className="space-y-4">
-                  {!ch.isImageHeavy && (
-                    <h2 className="text-xl sm:text-2xl font-bold pb-2 border-b border-current/15">
-                      {ch.title}
-                    </h2>
-                  )}
-                  {ch.html ? (
-                    <div
-                      className={`nocturne-epub-html ${ch.isImageHeavy ? 'is-image-heavy' : ''}`}
-                      style={
-                        ch.isImageHeavy
-                          ? undefined
-                          : { fontSize: `${fontSize}px`, lineHeight }
+      {/* Main Reading Viewport — Strictly Single Chapter */}
+      {layoutMode === 'paginated' ? (
+        <main
+          className="flex-1 overflow-hidden relative flex flex-col select-none"
+          onClick={() => {
+            setSelectedParagraph(null);
+            if (drawer) setDrawer(null);
+            else setHudVisible((v) => !v);
+          }}
+          onTouchStart={(e) => {
+            touchStartX.current = e.touches[0].clientX;
+            touchStartY.current = e.touches[0].clientY;
+            setIsDraggingSwipe(true);
+            setDragOffsetX(0);
+          }}
+          onTouchMove={(e) => {
+            if (touchStartX.current === null || touchStartY.current === null) return;
+            const dx = e.touches[0].clientX - touchStartX.current;
+            const dy = e.touches[0].clientY - touchStartY.current;
+            if (Math.abs(dx) > Math.abs(dy)) {
+              setDragOffsetX(dx * 0.45);
+            }
+          }}
+          onTouchEnd={(e) => {
+            setIsDraggingSwipe(false);
+            setDragOffsetX(0);
+            if (touchStartX.current === null) return;
+            const dx = e.changedTouches[0].clientX - touchStartX.current;
+            touchStartX.current = null;
+            touchStartY.current = null;
+            // Standard English LTR: swipe left -> next page/chapter, swipe right -> prev page/chapter
+            if (dx < -45) navigatePagedBy(1);
+            else if (dx > 45) navigatePagedBy(-1);
+          }}
+        >
+          <div className={`flex-1 w-full max-w-3xl mx-auto py-4 sm:py-6 flex flex-col overflow-hidden ${marginPadClass}`}>
+            <div ref={viewportRef} className="flex-1 w-full overflow-hidden relative">
+              <div
+                ref={columnContentRef}
+                className={`${fontClass} ${isDraggingSwipe ? '' : 'transition-transform duration-200 ease-out'}`}
+                style={
+                  activeChapter.isImageHeavy || isImageHeavyBook
+                    ? {
+                        width: '100%',
+                        height: `${viewportSize.height}px`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
                       }
-                      dangerouslySetInnerHTML={{ __html: sanitizeReaderHtml(ch.html) }}
-                    />
-                  ) : (
-                    ch.paragraphs.map((text, pIdx) => renderParagraph(chIdx, pIdx, text))
-                  )}
-                </section>
-              ))}
+                    : {
+                        height: `${viewportSize.height}px`,
+                        columnWidth: `${viewportSize.width}px`,
+                        columnGap: `${COLUMN_GAP}px`,
+                        columnFill: 'auto',
+                        width: `${viewportSize.width}px`,
+                        transform: `translate3d(${pageTranslateX}px, 0, 0)`,
+                      }
+                }
+              >
+                {renderChapterBody()}
+              </div>
             </div>
-          )}
-        </div>
+          </div>
 
-        {/* Left / Right Paging Edge Buttons (Paginated Mode) */}
-        {layoutMode === 'paginated' && (
-          <>
-            <button
-              type="button"
-              disabled={safePageIdx === 0}
-              onClick={(e) => {
-                e.stopPropagation();
-                setCurrentPageIdx((p) => Math.max(0, p - 1));
-              }}
-              aria-label="Previous page"
-              className="fixed left-2 sm:left-4 top-1/2 -translate-y-1/2 z-20 min-w-[44px] min-h-[44px] rounded-full bg-black/25 backdrop-blur-md border border-white/15 flex items-center justify-center text-current disabled:opacity-20 cursor-pointer hover:bg-black/40"
-            >
-              <ChevronLeft className="w-5 h-5" />
-            </button>
-            <button
-              type="button"
-              disabled={safePageIdx === pages.length - 1}
-              onClick={(e) => {
-                e.stopPropagation();
-                setCurrentPageIdx((p) => Math.min(pages.length - 1, p + 1));
-              }}
-              aria-label="Next page"
-              className="fixed right-2 sm:right-4 top-1/2 -translate-y-1/2 z-20 min-w-[44px] min-h-[44px] rounded-full bg-black/25 backdrop-blur-md border border-white/15 flex items-center justify-center text-current disabled:opacity-20 cursor-pointer hover:bg-black/40"
-            >
-              <ChevronRight className="w-5 h-5" />
-            </button>
-          </>
-        )}
-      </main>
+          {/* Left / Right Paging Edge Buttons (LTR Paginated Mode with Chapter Boundary Support) */}
+          <button
+            type="button"
+            disabled={pageInChapter === 0 && !hasPrevChapter}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigatePagedBy(-1);
+            }}
+            aria-label={pageInChapter === 0 && hasPrevChapter ? 'Previous chapter' : 'Previous page'}
+            className="fixed left-2 sm:left-4 top-1/2 -translate-y-1/2 z-20 min-w-[42px] min-h-[42px] rounded-full bg-black/25 backdrop-blur-md border border-white/15 flex items-center justify-center text-current disabled:opacity-20 cursor-pointer hover:bg-black/40"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+          <button
+            type="button"
+            disabled={pageInChapter >= totalPagesInChapter - 1 && !hasNextChapter}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigatePagedBy(1);
+            }}
+            aria-label={
+              pageInChapter >= totalPagesInChapter - 1 && hasNextChapter
+                ? 'Next chapter'
+                : 'Next page'
+            }
+            className="fixed right-2 sm:right-4 top-1/2 -translate-y-1/2 z-20 min-w-[42px] min-h-[42px] rounded-full bg-black/25 backdrop-blur-md border border-white/15 flex items-center justify-center text-current disabled:opacity-20 cursor-pointer hover:bg-black/40"
+          >
+            <ChevronRight className="w-5 h-5" />
+          </button>
+        </main>
+      ) : (
+        /* Vertical Scroll Mode — Current Chapter Only + End-of-Chapter Prev/Next Buttons */
+        <main
+          ref={scrollContainerRef}
+          className="flex-1 overflow-y-auto relative"
+          onClick={() => {
+            setSelectedParagraph(null);
+            if (drawer) setDrawer(null);
+            else setHudVisible((v) => !v);
+          }}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const maxScroll = Math.max(1, el.scrollHeight - el.clientHeight);
+            const ratio = el.scrollTop / maxScroll;
+            const nextPage = clampPageInChapter(
+              Math.round(ratio * (totalPagesInChapter - 1)),
+              totalPagesInChapter
+            );
+            setPageInChapter(nextPage);
+          }}
+        >
+          <div className={`max-w-2xl mx-auto py-8 sm:py-12 pb-16 ${marginPadClass} ${fontClass}`}>
+            {renderChapterBody()}
+
+            {/* End-of-Chapter Navigation */}
+            {(hasPrevChapter || hasNextChapter) && (
+              <div
+                className="mt-10 pt-6 border-t border-current/15 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {hasPrevChapter && (
+                  <button
+                    type="button"
+                    disabled={loadingEpub}
+                    onClick={() => {
+                      if (!isRemoteNovelMode && liveHtmlNav?.prevUrl && safeChapterIdx <= 0) {
+                        switchToChapter(logicalChapterIndex - 1, {
+                          targetPage: 0,
+                          urlOverride: liveHtmlNav.prevUrl,
+                        });
+                      } else {
+                        switchToChapter(logicalChapterIndex - 1, { targetPage: 0 });
+                      }
+                    }}
+                    className="flex-1 min-h-[42px] px-4 rounded-xl border border-current/25 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{prevChapterTitle || 'Previous Chapter'}</span>
+                  </button>
+                )}
+                {hasNextChapter && (
+                  <button
+                    type="button"
+                    disabled={loadingEpub}
+                    onClick={() => {
+                      if (!isRemoteNovelMode && liveHtmlNav?.nextUrl && safeChapterIdx >= chapters.length - 1) {
+                        switchToChapter(logicalChapterIndex + 1, {
+                          markCurrentFinished: true,
+                          targetPage: 0,
+                          urlOverride: liveHtmlNav.nextUrl,
+                        });
+                      } else {
+                        switchToChapter(logicalChapterIndex + 1, {
+                          markCurrentFinished: true,
+                          targetPage: 0,
+                        });
+                      }
+                    }}
+                    className="flex-1 min-h-[42px] px-4 rounded-xl grad-cyan text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-35 cursor-pointer"
+                  >
+                    <span className="truncate">{nextChapterTitle || 'Next Chapter'}</span>
+                    <ChevronRight className="w-4 h-4 shrink-0" />
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </main>
+      )}
 
       {/* Interactive Highlight / Note / Dictionary Action Sheet */}
       {selectedParagraph && (
@@ -1016,7 +1385,6 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
             </button>
           </div>
 
-          {/* Instant Offline Dictionary Lookup */}
           {matchedDictWords.length > 0 && (
             <div className="pt-2 border-t border-slate-200 dark:border-[#22263F] space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1057,128 +1425,184 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
         </div>
       )}
 
-      {/* Drawers (TOC / Annotations / Search / Typography) */}
+      {/* Drawers (Contents / Bookmarks / Highlights / Search / Settings) */}
       {drawer && (
         <div
           className="fixed inset-x-0 reader-drawer-top z-40 max-h-[68dvh] overflow-y-auto border-b border-cyan-500/40 glass-panel-elevated text-slate-900 dark:text-white shadow-2xl"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="max-w-2xl mx-auto p-4 sm:p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-bold flex items-center gap-2">
                 <BookOpen className="w-4 h-4 text-cyan-600 dark:text-[#00F2FE]" />
                 <span>
-                  {drawer === 'toc'
-                    ? 'Table of Contents'
+                  {drawer === 'contents'
+                    ? `Contents (${contentsChapters.length})`
+                    : drawer === 'bookmarks'
+                    ? `Bookmarks (${bookBookmarks.length})`
                     : drawer === 'annotations'
-                    ? 'Bookmarks & Highlights'
+                    ? `Highlights & Notes (${bookHighlights.length})`
                     : drawer === 'search'
                     ? 'Global Text Search'
-                    : 'Typography & Night Mode'}
+                    : 'Reader Settings'}
                 </span>
               </h3>
-              <button
-                type="button"
-                onClick={() => setDrawer(null)}
-                className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {drawer === 'toc' && (
-              <div className="space-y-1.5">
-                {chapterTicks.map((tick) => (
+              <div className="flex items-center gap-2">
+                {drawer === 'bookmarks' && (
                   <button
-                    key={tick.chapterIndex}
                     type="button"
-                    onClick={() => {
-                      setCurrentPageIdx(tick.pageIndex);
-                      setDrawer(null);
-                    }}
-                    className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between text-xs sm:text-sm cursor-pointer ${
-                      activePage.chapterIndex === tick.chapterIndex
-                        ? 'bg-cyan-500/18 text-cyan-700 dark:text-[#00F2FE] font-bold'
-                        : 'hover:bg-slate-500/10'
+                    onClick={handleToggleCurrentBookmark}
+                    className={`min-h-[34px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                      isCurrentBookmarked
+                        ? 'bg-amber-500/20 border border-amber-500/50 text-amber-600 dark:text-amber-300'
+                        : 'grad-cyan text-slate-950'
                     }`}
                   >
-                    <span>{tick.title}</span>
-                    <span className="font-mono-tech text-xs opacity-75">
-                      Pg {tick.pageIndex + 1}
-                    </span>
+                    <Bookmark className={`w-3.5 h-3.5 ${isCurrentBookmarked ? 'fill-current' : ''}`} />
+                    <span>{isCurrentBookmarked ? 'Remove Current' : 'Bookmark Page'}</span>
                   </button>
-                ))}
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDrawer(null)}
+                  aria-label="Close drawer"
+                  className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-            )}
+            </div>
 
-            {drawer === 'annotations' && (
-              <div className="space-y-4">
-                <div className="space-y-2">
-                  <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
-                    Bookmarks ({bookBookmarks.length})
-                  </p>
-                  {bookBookmarks.length === 0 ? (
-                    <p className="text-xs text-slate-400">
-                      Tap the bookmark icon in the top bar to save any page.
-                    </p>
-                  ) : (
-                    bookBookmarks.map((bm) => (
-                      <button
-                        key={bm.id}
-                        type="button"
-                        onClick={() => {
-                          setCurrentPageIdx(bm.pageIndex);
-                          setDrawer(null);
-                        }}
-                        className="w-full p-2.5 rounded-xl bg-white/50 dark:bg-[#0D1122] border border-slate-200 dark:border-[#22263F] flex items-center justify-between text-xs cursor-pointer"
-                      >
-                        <span className="font-semibold">{bm.label}</span>
-                        <span className="font-mono-tech text-cyan-600 dark:text-[#00F2FE]">
-                          {bm.createdAt}
-                        </span>
-                      </button>
-                    ))
-                  )}
-                </div>
-
-                <div className="space-y-2">
-                  <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
-                    Highlights &amp; Notes ({bookHighlights.length})
-                  </p>
-                  {bookHighlights.length === 0 ? (
-                    <p className="text-xs text-slate-400">
-                      Tap any paragraph while reading to highlight or attach a note.
-                    </p>
-                  ) : (
-                    bookHighlights.map((hl) => (
-                      <div
-                        key={hl.id}
-                        className="p-3 rounded-xl bg-white/50 dark:bg-[#0D1122] border border-slate-200 dark:border-[#22263F] space-y-1.5"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="text-xs italic line-clamp-2">&ldquo;{hl.excerpt}...&rdquo;</p>
-                          <button
-                            type="button"
-                            onClick={() => onRemoveHighlight(hl.id)}
-                            aria-label="Remove highlight"
-                            className="text-rose-500 hover:text-rose-400 cursor-pointer shrink-0"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                        {hl.note && (
-                          <p className="text-xs text-cyan-600 dark:text-[#00F2FE] flex items-center gap-1">
-                            <StickyNote className="w-3 h-3" />
-                            <span>{hl.note}</span>
-                          </p>
+            {/* Contents (Chapters / TOC) Dropdown */}
+            {drawer === 'contents' && (
+              <div className="divide-y divide-slate-200/70 dark:divide-[#1E2440] rounded-xl border border-slate-200 dark:border-[#22263F] overflow-hidden">
+                {contentsChapters.map((ch) => {
+                  const isActive = ch.index === logicalChapterIndex;
+                  const entry =
+                    book.chapterProgress?.[ch.id] ||
+                    book.chapterProgress?.[`${book.id}-ch-${ch.index + 1}`];
+                  const statusInfo = getChapterReadStatus(entry);
+                  const isFinished = statusInfo.status === 'finished';
+                  const isInProgress = statusInfo.status === 'in-progress';
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => {
+                        setDrawer(null);
+                        if (ch.index !== logicalChapterIndex) {
+                          switchToChapter(ch.index);
+                        }
+                      }}
+                      className={`w-full min-h-[44px] px-3.5 py-2.5 text-left flex items-center justify-between gap-2 text-xs sm:text-sm cursor-pointer transition-colors ${
+                        isActive
+                          ? 'bg-cyan-500/18 text-cyan-700 dark:text-[#00F2FE] font-bold'
+                          : 'hover:bg-slate-500/10'
+                      } ${isFinished && !isActive ? 'opacity-75' : ''}`}
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        {isFinished ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-[#00E676] shrink-0" />
+                        ) : isInProgress ? (
+                          <Clock className="w-3.5 h-3.5 text-cyan-500 dark:text-[#00F2FE] shrink-0" />
+                        ) : (
+                          <span className="w-2 h-2 rounded-full bg-slate-400 dark:bg-slate-600 mx-[3px] shrink-0" />
                         )}
+                        <span className="truncate">{ch.title}</span>
                       </div>
-                    ))
-                  )}
-                </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-mono-tech text-[10px] shrink-0 ${
+                          isActive
+                            ? 'bg-cyan-500/20 text-cyan-700 dark:text-[#00F2FE]'
+                            : isFinished
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-[#00E676]'
+                              : isInProgress
+                                ? 'bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE]'
+                                : 'bg-slate-200/70 dark:bg-[#192040] text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {isActive ? 'Reading' : statusInfo.badgeLabel}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
+            {/* Bookmarks Dropdown */}
+            {drawer === 'bookmarks' && (
+              <div className="space-y-2">
+                {bookBookmarks.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-2">
+                    No bookmarks saved yet. Tap &ldquo;Bookmark Page&rdquo; to save {activeChapter.title} · Page {pageInChapter + 1}.
+                  </p>
+                ) : (
+                  bookBookmarks.map((bm) => (
+                    <div
+                      key={bm.id}
+                      className="p-2.5 rounded-xl bg-white/50 dark:bg-[#0D1122] border border-slate-200 dark:border-[#22263F] flex items-center justify-between gap-2 text-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToBookmark(bm)}
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <p className="font-semibold truncate">{bm.label}</p>
+                        <p className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
+                          Ch. {bm.chapterIndex + 1} · Page {bm.pageIndex + 1} · {bm.createdAt}
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onToggleBookmark(bm)}
+                        aria-label="Remove bookmark"
+                        className="min-w-[32px] min-h-[32px] rounded-lg flex items-center justify-center text-rose-500 hover:bg-rose-500/15 cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {/* Highlights & Notes */}
+            {drawer === 'annotations' && (
+              <div className="space-y-2">
+                {bookHighlights.length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    Tap any paragraph while reading to highlight or attach a note.
+                  </p>
+                ) : (
+                  bookHighlights.map((hl) => (
+                    <div
+                      key={hl.id}
+                      className="p-3 rounded-xl bg-white/50 dark:bg-[#0D1122] border border-slate-200 dark:border-[#22263F] space-y-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-xs italic line-clamp-2">&ldquo;{hl.excerpt}...&rdquo;</p>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveHighlight(hl.id)}
+                          aria-label="Remove highlight"
+                          className="text-rose-500 hover:text-rose-400 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {hl.note && (
+                        <p className="text-xs text-cyan-600 dark:text-[#00F2FE] flex items-center gap-1">
+                          <StickyNote className="w-3 h-3" />
+                          <span>{hl.note}</span>
+                        </p>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {/* Search */}
             {drawer === 'search' && (
               <div className="space-y-3">
                 <input
@@ -1186,30 +1610,29 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                   autoFocus
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Search words across all chapters (e.g. orbital, archive)..."
+                  placeholder="Search words across chapters..."
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-sm focus:outline-none focus:border-[#00F2FE]"
                 />
                 <div className="max-h-56 overflow-y-auto space-y-2">
                   {searchTerm.trim().length < 2 ? (
                     <p className="text-xs text-slate-400">
-                      Type at least 2 characters to search the full book.
+                      Type at least 2 characters to search the book.
                     </p>
                   ) : searchResults.length === 0 ? (
                     <p className="text-xs text-slate-400">No matches found.</p>
                   ) : (
                     searchResults.map((hit, i) => (
                       <button
-                        key={`${hit.pageIndex}-${i}`}
+                        key={`${hit.chapterIndex}-${i}`}
                         type="button"
                         onClick={() => {
-                          setLayoutMode('paginated');
-                          setCurrentPageIdx(hit.pageIndex);
                           setDrawer(null);
+                          switchToChapter(hit.chapterIndex, { targetPage: 0 });
                         }}
                         className="w-full p-3 rounded-xl text-left bg-white/60 dark:bg-[#0D1122] border border-slate-200 dark:border-[#22263F] hover:border-[#00F2FE] cursor-pointer space-y-1"
                       >
                         <p className="text-[11px] font-mono-tech text-cyan-600 dark:text-[#00F2FE]">
-                          {hit.chapterTitle} · Page {hit.pageIndex + 1}
+                          {hit.chapterTitle}
                         </p>
                         <p className="text-xs line-clamp-2">{hit.snippet}</p>
                       </button>
@@ -1219,9 +1642,9 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
               </div>
             )}
 
-            {drawer === 'typography' && (
+            {/* Settings (Theme, Font, Zoom, Size/Line Height, Margins, Reading Flow) */}
+            {drawer === 'settings' && (
               <div className="space-y-4">
-                {/* Reader Night Themes */}
                 <div className="space-y-2">
                   <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                     Backdrop Theme
@@ -1232,7 +1655,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                         key={t}
                         type="button"
                         onClick={() => setTheme(t)}
-                        className={`min-h-[42px] px-3 rounded-xl text-xs font-semibold border cursor-pointer ${
+                        className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold border cursor-pointer ${
                           theme === t
                             ? 'border-[#00F2FE] bg-cyan-500/15 text-cyan-600 dark:text-[#00F2FE]'
                             : 'border-slate-300 dark:border-[#2D3359]'
@@ -1244,7 +1667,48 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                   </div>
                 </div>
 
-                {/* Font Selection */}
+                {/* Zoom Controls (Nested inside Settings) */}
+                <div className="space-y-2">
+                  <div className="flex justify-between text-xs font-mono-tech">
+                    <span className="font-sans font-semibold text-slate-500 dark:text-slate-400">
+                      Zoom
+                    </span>
+                    <span className="text-cyan-600 dark:text-[#00F2FE]">{Math.round(zoom * 100)}%</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setZoom((z) => Math.max(0.75, +(z - 0.15).toFixed(2)))}
+                      aria-label="Zoom out"
+                      className="min-h-[38px] rounded-xl text-xs font-semibold border border-slate-300 dark:border-[#2D3359] hover:border-[#00F2FE] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <ZoomOut className="w-3.5 h-3.5" />
+                      <span>Zoom Out</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setZoom(1)}
+                      aria-label="Reset zoom"
+                      className={`min-h-[38px] rounded-xl text-xs font-semibold border cursor-pointer ${
+                        zoom === 1
+                          ? 'border-[#00F2FE] bg-cyan-500/15 text-cyan-600 dark:text-[#00F2FE]'
+                          : 'border-slate-300 dark:border-[#2D3359]'
+                      }`}
+                    >
+                      Reset (100%)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setZoom((z) => Math.min(1.8, +(z + 0.15).toFixed(2)))}
+                      aria-label="Zoom in"
+                      className="min-h-[38px] rounded-xl text-xs font-semibold border border-slate-300 dark:border-[#2D3359] hover:border-[#00F2FE] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <ZoomIn className="w-3.5 h-3.5" />
+                      <span>Zoom In</span>
+                    </button>
+                  </div>
+                </div>
+
                 <div className="space-y-2">
                   <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                     Typeface
@@ -1262,7 +1726,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                         key={f.id}
                         type="button"
                         onClick={() => setFont(f.id)}
-                        className={`min-h-[40px] rounded-xl text-xs font-semibold border cursor-pointer ${
+                        className={`min-h-[38px] rounded-xl text-xs font-semibold border cursor-pointer ${
                           font === f.id
                             ? 'border-[#00F2FE] bg-cyan-500/15 text-cyan-600 dark:text-[#00F2FE]'
                             : 'border-slate-300 dark:border-[#2D3359]'
@@ -1274,7 +1738,6 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                   </div>
                 </div>
 
-                {/* Size & Line Height Sliders */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-xs font-mono-tech">
@@ -1307,7 +1770,6 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                   </div>
                 </div>
 
-                {/* Margins & Flow Mode */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -1333,12 +1795,12 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
 
                   <div className="space-y-1.5">
                     <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                      Reading Flow
+                      Reading Mode
                     </p>
                     <div className="grid grid-cols-2 gap-1.5">
                       {(
                         [
-                          { id: 'paginated', label: 'Horizontal Pages' },
+                          { id: 'paginated', label: 'LTR Pages' },
                           { id: 'scroll', label: 'Vertical Scroll' },
                         ] as const
                       ).map((mode) => (
@@ -1364,39 +1826,65 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
         </div>
       )}
 
-      {/* Bottom Persistent Slim Scrubber with Chapter Marker Ticks */}
+      {/* Bottom Bar: Strictly Page-in-Chapter Counter, Page Scrubber & Page Arrows */}
       <footer
-        className={`sticky bottom-0 z-30 pb-safe border-t ${themeCfg.border} ${themeCfg.surface} backdrop-blur-md px-4 pt-2.5`}
+        className={`sticky bottom-0 z-30 pb-safe border-t ${themeCfg.border} ${themeCfg.surface} backdrop-blur-md px-3 sm:px-4 pt-2 transition-all duration-200 ${
+          hudVisible
+            ? 'translate-y-0 opacity-100'
+            : 'translate-y-full opacity-0 pointer-events-none'
+        }`}
       >
         <div className="max-w-3xl mx-auto pb-2.5 space-y-1.5">
-          <div className="relative flex items-center">
-            {/* Chapter Marker Ticks */}
-            <div className="absolute inset-x-2 top-1/2 -translate-y-1/2 pointer-events-none h-2.5">
-              {chapterTicks.map((t) => (
-                <span
-                  key={t.chapterIndex}
-                  className="absolute top-0 w-0.5 h-2.5 bg-[#00F2FE]/65 rounded-full"
-                  style={{ left: `${t.pct}%` }}
-                />
-              ))}
-            </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={pageInChapter <= 0}
+              onClick={() =>
+                jumpToPageInCurrentChapter(
+                  stepPageInChapter(pageInChapter, totalPagesInChapter, -1)
+                )
+              }
+              aria-label="Previous page in chapter"
+              title="Previous page"
+              className="min-w-[34px] min-h-[34px] rounded-lg border border-current/20 hover:border-[#00F2FE] disabled:opacity-30 flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+
             <input
               type="range"
               min={0}
-              max={Math.max(0, pages.length - 1)}
-              value={safePageIdx}
-              onChange={(e) => setCurrentPageIdx(Number(e.target.value))}
-              aria-label="Page scrubber"
-              className="w-full nocturne-range relative z-10"
+              max={Math.max(0, totalPagesInChapter - 1)}
+              value={clampPageInChapter(pageInChapter, totalPagesInChapter)}
+              onChange={(e) => jumpToPageInCurrentChapter(Number(e.target.value))}
+              aria-label="Chapter page scrubber"
+              className="flex-1 nocturne-range"
             />
+
+            <button
+              type="button"
+              disabled={pageInChapter >= totalPagesInChapter - 1}
+              onClick={() =>
+                jumpToPageInCurrentChapter(
+                  stepPageInChapter(pageInChapter, totalPagesInChapter, 1)
+                )
+              }
+              aria-label="Next page in chapter"
+              title="Next page"
+              className="min-w-[34px] min-h-[34px] rounded-lg border border-current/20 hover:border-[#00F2FE] disabled:opacity-30 flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
           </div>
 
           <div className="flex items-center justify-between text-[11px] font-mono-tech">
-            <span>
-              Page {safePageIdx + 1} of {pages.length} · {overallPct}%
+            <span className="font-semibold text-cyan-600 dark:text-[#00F2FE]">
+              {formatChapterPageCounter(pageInChapter, totalPagesInChapter)}
             </span>
-            <span className={themeCfg.muted}>
-              ~{minsRemainingInChapter} min left in chapter
+            <span className={`${themeCfg.muted} truncate max-w-[60%] text-right`}>
+              {remainingPagesInChapter === 0
+                ? 'Last page of chapter'
+                : `${remainingPagesInChapter} ${remainingPagesInChapter === 1 ? 'page' : 'pages'} left in chapter`}
             </span>
           </div>
         </div>
