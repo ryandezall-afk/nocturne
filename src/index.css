@@ -201,11 +201,11 @@ input[type='range'].nocturne-range::-webkit-slider-thumb {
 }
 
 .main-safe-bottom {
-  padding-bottom: calc(96px + var(--safe-bottom));
+  padding-bottom: calc(80px + var(--safe-bottom));
 }
 
 .main-safe-bottom-player {
-  padding-bottom: calc(160px + var(--safe-bottom));
+  padding-bottom: calc(146px + var(--safe-bottom));
 }
 
 @media (min-width: 768px) {
@@ -216,12 +216,16 @@ input[type='range'].nocturne-range::-webkit-slider-thumb {
 }
 
 .bottom-nav-safe {
-  bottom: 0.625rem;
-  padding-bottom: var(--safe-bottom);
+  bottom: 0;
+  left: 0;
+  right: 0;
+  padding-bottom: calc(7px + var(--safe-bottom));
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
 }
 
 .mini-player-safe {
-  bottom: calc(82px + var(--safe-bottom));
+  bottom: calc(68px + var(--safe-bottom));
 }
 
 .toast-safe-top {

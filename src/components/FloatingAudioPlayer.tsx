@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
   Bookmark,
+  CheckCircle2,
   ChevronDown,
   ListMusic,
   Moon,
@@ -11,22 +12,32 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  SkipBack,
+  SkipForward,
   X,
 } from 'lucide-react';
 import { AudioPlayerState, ConnectionMode, LibraryBook } from '../types/nocturne';
+import {
+  computeChapterPlaybackMetrics,
+  formatAudioTime,
+  getAudioChapters,
+  mapChapterScrubberToRawSeconds,
+} from '../services/audioChapterUtils';
+import { isBookOffline } from '../services/librarySync';
 import { BookCover } from './BookCover';
-import { formatTimecode } from './AudioScreen';
 
 interface FloatingAudioPlayerProps {
   track: LibraryBook;
   player: AudioPlayerState;
   connectionMode: ConnectionMode;
+  liveAudioDurationSec?: number;
   onTogglePlay: () => void;
   onSeek: (bookId: string, seconds: number) => void;
   onSkip: (deltaSeconds: number) => void;
   onChangeRate: (rate: number) => void;
-  onSetSleepTimer: (minutes: number | null) => void;
+  onSetSleepTimer: (minutes: number | null, endOfChapter?: boolean) => void;
   onSelectChapter: (bookId: string, chapterNum: number) => void;
+  onStepChapter?: (bookId: string, delta: -1 | 1) => void;
   onTogglePinOffline: (bookId: string) => void;
   onDownloadForOffline?: (book: LibraryBook) => void;
   onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
@@ -41,12 +52,14 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
   track,
   player,
   connectionMode,
+  liveAudioDurationSec,
   onTogglePlay,
   onSeek,
   onSkip,
   onChangeRate,
   onSetSleepTimer,
   onSelectChapter,
+  onStepChapter,
   onTogglePinOffline,
   onDownloadForOffline,
   onRemoveDownloadKeepInLibrary,
@@ -58,12 +71,10 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
   const [bookmarks, setBookmarks] = useState<{ bookId: string; sec: number; label: string }[]>([]);
   const touchStartYRef = useRef<number | null>(null);
 
-  const totalSec = Math.max(1, track.durationSeconds ?? 36000);
-  const currentSec = Math.min(totalSec, Math.max(0, track.currentSeconds ?? 0));
-  const progressPct = Math.min(100, Math.max(0, (currentSec / totalSec) * 100));
+  const metrics = computeChapterPlaybackMetrics(track, liveAudioDurationSec);
+  const chapters = getAudioChapters(track, liveAudioDurationSec);
   const isPlaying = player.activeBookId === track.id && player.isPlaying;
-  const chaptersCount = track.audioChapters?.length || track.totalChapters || 18;
-  const activeChapter = track.currentChapter ?? 1;
+  const isOffline = isBookOffline(track);
   const trackBookmarks = bookmarks.filter((b) => b.bookId === track.id);
 
   const cycleSpeed = () => {
@@ -73,14 +84,39 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
   };
 
   const handleAddBookmark = () => {
+    const rawSec = mapChapterScrubberToRawSeconds(metrics, metrics.chapterElapsed);
     setBookmarks((prev) => [
       {
         bookId: track.id,
-        sec: currentSec,
-        label: `Ch. ${activeChapter} · ${formatTimecode(currentSec)}`,
+        sec: rawSec,
+        label: `Ch. ${metrics.chapterNumber} · ${formatAudioTime(metrics.chapterElapsed)}`,
       },
       ...prev.slice(0, 7),
     ]);
+  };
+
+  const handleChapterScrub = (chapterTargetSec: number) => {
+    const rawSec = mapChapterScrubberToRawSeconds(metrics, chapterTargetSec);
+    onSeek(track.id, rawSec);
+  };
+
+  const handlePrevChapter = () => {
+    if (onStepChapter) {
+      onStepChapter(track.id, -1);
+    } else if (metrics.chapterNumber > 1) {
+      onSelectChapter(track.id, metrics.chapterNumber - 1);
+    } else {
+      handleChapterScrub(0);
+    }
+  };
+
+  const handleNextChapter = () => {
+    if (metrics.chapterNumber >= metrics.totalChapters) return;
+    if (onStepChapter) {
+      onStepChapter(track.id, 1);
+    } else {
+      onSelectChapter(track.id, metrics.chapterNumber + 1);
+    }
   };
 
   return (
@@ -109,7 +145,7 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
                   {track.title}
                 </p>
                 <p className="text-[10px] font-mono-tech text-emerald-600 dark:text-[#00E676] truncate">
-                  Ch. {activeChapter} · {track.author}
+                  {metrics.chapterTitle} · {formatAudioTime(metrics.chapterElapsed)} / -{formatAudioTime(metrics.chapterRemaining)}
                 </p>
               </div>
             </button>
@@ -140,11 +176,11 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
             </button>
           </div>
 
-          {/* Slim Progress Bar */}
+          {/* Slim Chapter-Scoped Progress Bar */}
           <div className="h-[3px] w-full bg-slate-200/80 dark:bg-[#1A2040]">
             <div
               className="h-full grad-emerald transition-all duration-300"
-              style={{ width: `${progressPct}%` }}
+              style={{ width: `${metrics.chapterProgressPct}%` }}
             />
           </div>
         </div>
@@ -197,7 +233,6 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const isOffline = track.cachedLocally && track.storageMode !== 'stream';
                   if (isOffline && onRemoveDownloadKeepInLibrary) {
                     onRemoveDownloadKeepInLibrary(track.id);
                   } else if (!isOffline && onDownloadForOffline) {
@@ -208,7 +243,7 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
                 }}
                 className="min-h-[36px] px-2.5 rounded-xl glass-panel text-[10px] font-mono-tech font-semibold text-cyan-600 dark:text-[#00F2FE] flex items-center gap-1 cursor-pointer"
               >
-                {track.cachedLocally && track.storageMode !== 'stream' ? (
+                {isOffline ? (
                   <>
                     <PinOff className="w-3 h-3" />
                     <span>📱 Offline</span>
@@ -233,13 +268,16 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
               />
             </div>
 
-            {/* Title & Author */}
+            {/* Title, Active Chapter & Book Progress Subtitle */}
             <div className="text-center space-y-1">
               <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white leading-snug">
                 {track.title}
               </h2>
-              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                {track.author} · Ch. {activeChapter} of {chaptersCount}
+              <p className="text-xs sm:text-sm font-semibold text-emerald-600 dark:text-[#00E676] truncate px-2">
+                {metrics.chapterTitle}
+              </p>
+              <p className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-400">
+                Chapter {metrics.chapterNumber} of {metrics.totalChapters} • {metrics.bookProgressPct}% of book
               </p>
             </div>
 
@@ -249,20 +287,18 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
                 {isConnected ? 'Cross-Device Sync Active' : 'Nocturne Audio Engine'}
               </span>
               <span>
-                {track.cachedLocally && track.storageMode !== 'stream'
-                  ? '📱 Offline File'
-                  : '☁️ Direct Stream (0 B Vault)'}
+                {isOffline ? '📱 Offline File' : '☁️ Direct Stream (0 B Vault)'}
               </span>
             </div>
 
-            {/* Waveform Visualizer */}
+            {/* Chapter-Scoped Waveform Visualizer */}
             <div
               className="h-14 rounded-xl bg-slate-900/5 dark:bg-[#090D1C]/80 border border-slate-200 dark:border-[#22263F] px-3 flex items-center justify-between gap-1"
               aria-label="Audio waveform visualizer"
             >
               {WAVEFORM_BARS.map((height, i) => {
                 const pctPos = i / WAVEFORM_BARS.length;
-                const played = pctPos <= currentSec / totalSec;
+                const played = pctPos <= metrics.chapterElapsed / Math.max(1, metrics.chapterDuration);
                 return (
                   <div
                     key={i}
@@ -276,7 +312,7 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
                         isPlaying
                           ? Math.max(
                               18,
-                              (height + ((i * 19 + Math.floor(currentSec * 7)) % 35)) % 92
+                              (height + ((i * 19 + Math.floor(metrics.chapterElapsed * 7)) % 35)) % 92
                             )
                           : Math.max(16, Math.round(height * 0.65))
                       }%`,
@@ -286,30 +322,41 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
               })}
             </div>
 
-            {/* Scrubber */}
+            {/* Audible-Style Chapter-Scoped Scrubber */}
             <div className="space-y-1.5">
               <input
                 type="range"
                 min={0}
-                max={totalSec}
-                value={currentSec}
-                onChange={(e) => onSeek(track.id, Number(e.target.value))}
-                aria-label="Audiobook timeline scrubber"
+                max={metrics.chapterDuration}
+                value={metrics.chapterElapsed}
+                onChange={(e) => handleChapterScrub(Number(e.target.value))}
+                aria-label="Chapter timeline scrubber"
                 className="w-full nocturne-range"
               />
               <div className="flex justify-between text-[11px] font-mono-tech text-slate-500 dark:text-slate-400">
-                <span>{formatTimecode(currentSec)}</span>
-                <span>-{formatTimecode(Math.max(0, totalSec - currentSec))}</span>
+                <span>{formatAudioTime(metrics.chapterElapsed)}</span>
+                <span className="opacity-70">{formatAudioTime(metrics.chapterDuration)}</span>
+                <span>-{formatAudioTime(metrics.chapterRemaining)}</span>
               </div>
             </div>
 
-            {/* Transport Controls */}
-            <div className="flex items-center justify-center gap-6">
+            {/* Transport Controls: Prev Chapter, -15s, Play/Pause, +15s, Next Chapter */}
+            <div className="flex items-center justify-center gap-3 sm:gap-5">
+              <button
+                type="button"
+                onClick={handlePrevChapter}
+                disabled={metrics.chapterNumber <= 1 && metrics.chapterElapsed <= 0}
+                aria-label="Previous chapter"
+                className="min-w-[44px] min-h-[44px] rounded-xl glass-panel flex items-center justify-center text-slate-700 dark:text-slate-200 hover:border-cyan-500 dark:hover:border-[#00F2FE] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <SkipBack className="w-4 h-4" />
+              </button>
+
               <button
                 type="button"
                 onClick={() => onSkip(-15)}
                 aria-label="Skip back 15 seconds"
-                className="min-w-[52px] min-h-[52px] rounded-2xl glass-panel flex flex-col items-center justify-center text-slate-700 dark:text-slate-200 hover:border-cyan-500 dark:hover:border-[#00F2FE] cursor-pointer"
+                className="min-w-[50px] min-h-[50px] rounded-2xl glass-panel flex flex-col items-center justify-center text-slate-700 dark:text-slate-200 hover:border-cyan-500 dark:hover:border-[#00F2FE] cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" />
                 <span className="text-[9px] font-mono-tech mt-0.5">15s</span>
@@ -332,10 +379,20 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
                 type="button"
                 onClick={() => onSkip(15)}
                 aria-label="Skip forward 15 seconds"
-                className="min-w-[52px] min-h-[52px] rounded-2xl glass-panel flex flex-col items-center justify-center text-slate-700 dark:text-slate-200 hover:border-cyan-500 dark:hover:border-[#00F2FE] cursor-pointer"
+                className="min-w-[50px] min-h-[50px] rounded-2xl glass-panel flex flex-col items-center justify-center text-slate-700 dark:text-slate-200 hover:border-cyan-500 dark:hover:border-[#00F2FE] cursor-pointer"
               >
                 <RotateCw className="w-4 h-4" />
                 <span className="text-[9px] font-mono-tech mt-0.5">15s</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleNextChapter}
+                disabled={metrics.chapterNumber >= metrics.totalChapters}
+                aria-label="Next chapter"
+                className="min-w-[44px] min-h-[44px] rounded-xl glass-panel flex items-center justify-center text-slate-700 dark:text-slate-200 hover:border-cyan-500 dark:hover:border-[#00F2FE] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <SkipForward className="w-4 h-4" />
               </button>
             </div>
 
@@ -359,14 +416,16 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
                   setShowChapters(false);
                 }}
                 className={`min-h-[48px] rounded-xl glass-panel flex flex-col items-center justify-center cursor-pointer ${
-                  player.sleepTimerMinutes !== null
+                  player.sleepTimerMinutes !== null || player.sleepTimerEndOfChapter
                     ? 'border-violet-500/70 text-violet-600 dark:text-[#C084FC]'
                     : 'text-slate-700 dark:text-slate-200 hover:border-cyan-500'
                 }`}
               >
                 <Moon className="w-4 h-4" />
                 <span className="text-[10px] font-mono-tech mt-0.5">
-                  {player.sleepTimerRemainingSec
+                  {player.sleepTimerEndOfChapter
+                    ? 'End Ch.'
+                    : player.sleepTimerRemainingSec
                     ? `${Math.ceil(player.sleepTimerRemainingSec / 60)}m`
                     : 'Sleep'}
                 </span>
@@ -398,7 +457,7 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
               </button>
             </div>
 
-            {/* Sleep Timer Drawer */}
+            {/* Sleep Timer Drawer (including End of Chapter) */}
             {showSleepMenu && (
               <div className="p-3 rounded-xl bg-slate-100/80 dark:bg-[#0D1122] border border-slate-200 dark:border-[#22263F] space-y-2">
                 <div className="flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-200">
@@ -412,27 +471,49 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
                   </button>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { label: 'Off', val: null },
-                    { label: '15m', val: 15 },
-                    { label: '30m', val: 30 },
-                    { label: '45m', val: 45 },
-                    { label: '60m', val: 60 },
-                  ].map((opt) => (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetSleepTimer(null, false);
+                      setShowSleepMenu(false);
+                    }}
+                    className={`min-h-[34px] px-3 rounded-lg text-xs font-mono-tech cursor-pointer border ${
+                      player.sleepTimerMinutes === null && !player.sleepTimerEndOfChapter
+                        ? 'bg-violet-500/20 border-violet-500 text-violet-700 dark:text-[#D8B4FE]'
+                        : 'border-slate-300 dark:border-[#2D3359] text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Off
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetSleepTimer(null, true);
+                      setShowSleepMenu(false);
+                    }}
+                    className={`min-h-[34px] px-3 rounded-lg text-xs font-mono-tech cursor-pointer border ${
+                      player.sleepTimerEndOfChapter
+                        ? 'bg-violet-500/20 border-violet-500 text-violet-700 dark:text-[#D8B4FE]'
+                        : 'border-slate-300 dark:border-[#2D3359] text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    End of Chapter
+                  </button>
+                  {[15, 30, 45, 60].map((mins) => (
                     <button
-                      key={opt.label}
+                      key={mins}
                       type="button"
                       onClick={() => {
-                        onSetSleepTimer(opt.val);
+                        onSetSleepTimer(mins, false);
                         setShowSleepMenu(false);
                       }}
                       className={`min-h-[34px] px-3 rounded-lg text-xs font-mono-tech cursor-pointer border ${
-                        player.sleepTimerMinutes === opt.val
+                        player.sleepTimerMinutes === mins && !player.sleepTimerEndOfChapter
                           ? 'bg-violet-500/20 border-violet-500 text-violet-700 dark:text-[#D8B4FE]'
                           : 'border-slate-300 dark:border-[#2D3359] text-slate-600 dark:text-slate-300'
                       }`}
                     >
-                      {opt.label}
+                      {mins}m
                     </button>
                   ))}
                 </div>
@@ -442,49 +523,35 @@ export const FloatingAudioPlayer: React.FC<FloatingAudioPlayerProps> = ({
             {/* Chapters Drawer */}
             {showChapters && (
               <div className="max-h-52 overflow-y-auto rounded-xl bg-slate-100/80 dark:bg-[#0D1122] border border-slate-200 dark:border-[#22263F] divide-y divide-slate-200 dark:divide-[#1D223D]">
-                {track.audioChapters && track.audioChapters.length > 0
-                  ? track.audioChapters.map((ch, idx) => {
-                      const chNum = idx + 1;
-                      const isCurrent = chNum === activeChapter;
-                      return (
-                        <button
-                          key={ch.id}
-                          type="button"
-                          onClick={() => onSelectChapter(track.id, chNum)}
-                          className={`w-full px-3 py-2.5 text-left flex items-center justify-between text-xs cursor-pointer transition-colors ${
-                            isCurrent
-                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-[#00E676] font-semibold'
-                              : 'text-slate-700 dark:text-slate-300 hover:bg-white/40 dark:hover:bg-[#161B36]'
-                          }`}
-                        >
-                          <span className="truncate pr-2">{ch.title}</span>
-                          <span className="font-mono-tech text-[11px] opacity-80 shrink-0">
-                            {formatTimecode(ch.start)}
-                          </span>
-                        </button>
-                      );
-                    })
-                  : Array.from({ length: Math.min(chaptersCount, 24) }, (_, idx) => {
-                      const chNum = idx + 1;
-                      const isCurrent = chNum === activeChapter;
-                      return (
-                        <button
-                          key={chNum}
-                          type="button"
-                          onClick={() => onSelectChapter(track.id, chNum)}
-                          className={`w-full px-3 py-2.5 text-left flex items-center justify-between text-xs cursor-pointer transition-colors ${
-                            isCurrent
-                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-[#00E676] font-semibold'
-                              : 'text-slate-700 dark:text-slate-300 hover:bg-white/40 dark:hover:bg-[#161B36]'
-                          }`}
-                        >
-                          <span>Chapter {String(chNum).padStart(2, '0')}</span>
-                          <span className="font-mono-tech text-[11px] opacity-80">
-                            {formatTimecode(((chNum - 1) / chaptersCount) * totalSec)}
-                          </span>
-                        </button>
-                      );
-                    })}
+                {chapters.map((ch) => {
+                  const isCurrent = ch.chapterNumber === metrics.chapterNumber;
+                  const isFinished =
+                    Boolean(track.chapterProgress?.[ch.id]?.completed) ||
+                    track.progress >= 100 ||
+                    ch.chapterNumber < metrics.chapterNumber;
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => onSelectChapter(track.id, ch.chapterNumber)}
+                      className={`w-full px-3 py-2.5 text-left flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                        isCurrent
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-[#00E676] font-semibold'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-white/40 dark:hover:bg-[#161B36]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        {isFinished && !isCurrent && (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                        )}
+                        <span className="truncate">{ch.title}</span>
+                      </span>
+                      <span className="font-mono-tech text-[11px] opacity-80 shrink-0">
+                        {formatAudioTime(ch.duration)}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 

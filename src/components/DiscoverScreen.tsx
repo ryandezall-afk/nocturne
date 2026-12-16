@@ -77,7 +77,7 @@ interface DiscoverScreenProps {
   ) => void;
   onOpenConnectModal: () => void;
   onManageSources: () => void;
-  onNavigateTab: (tab: 'queue' | 'library') => void;
+  onNavigateTab: (target: 'settings:queue' | 'library') => void;
   onSearchCatalog?: (
     query: string,
     kindFilter?: DiscoverFilter,
@@ -1319,7 +1319,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                   {status.state === 'queued' ? (
                     <button
                       type="button"
-                      onClick={() => onNavigateTab('queue')}
+                      onClick={() => onNavigateTab('settings:queue')}
                       className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-violet-500/60 dark:border-[#A855F7]/60 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer hover:bg-violet-500/20 transition-colors"
                     >
                       <Clock className="w-4 h-4" />

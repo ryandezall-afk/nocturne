@@ -39,6 +39,7 @@ import { inspectCbzBlob, parseEpubBlob } from '../services/archiveParser';
 import { getBuiltinAdapter } from '../services/sources/registry';
 import { getChapterReadStatus, getLibraryReadButtonLabel } from '../services/readerUtils';
 import { BookCover } from './BookCover';
+import { DeleteLibraryConfirmModal } from './DeleteLibraryConfirmModal';
 
 interface LibraryChapterRow {
   id: string;
@@ -71,6 +72,8 @@ interface LibraryScreenProps {
   onTogglePinOffline: (bookId: string) => void;
   onDownloadForOffline?: (book: LibraryBook) => void;
   onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
+  onDeleteFromLibrary?: (bookId: string) => void | Promise<void>;
+  isSignedIn?: boolean;
   onMarkFinished: (bookId: string) => void;
   onSyncLibrary: () => void;
   onOpenConnectModal: () => void;
@@ -92,6 +95,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onTogglePinOffline,
   onDownloadForOffline,
   onRemoveDownloadKeepInLibrary,
+  onDeleteFromLibrary,
+  isSignedIn = false,
   onMarkFinished,
   onSyncLibrary,
   onOpenConnectModal,
@@ -111,6 +116,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     Record<string, { loading: boolean; chapters: LibraryChapterRow[] }>
   >({});
   const [confirmRemoveOfflineId, setConfirmRemoveOfflineId] = useState<string | null>(null);
+  const [pendingDeleteBook, setPendingDeleteBook] = useState<LibraryBook | null>(null);
 
   // Import File form state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -716,16 +722,28 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           </div>
         )}
 
-        {/* Secondary Utility Action: Mark Finished / Reset Progress */}
-        <div className="flex items-center justify-between gap-2 pt-1">
+        {/* Secondary Utility Actions: Mark Finished + Delete from Library */}
+        <div className="flex items-center gap-2 pt-1">
           <button
             type="button"
             onClick={() => onMarkFinished(book.id)}
-            className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#2D3359] bg-white/60 dark:bg-[#141933] text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5 hover:border-emerald-500 dark:hover:border-[#00E676] transition-colors cursor-pointer"
+            className="flex-1 min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#2D3359] bg-white/60 dark:bg-[#141933] text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5 hover:border-emerald-500 dark:hover:border-[#00E676] transition-colors cursor-pointer"
           >
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-[#00E676]" />
             <span>{book.progress === 100 ? 'Reset Progress' : 'Mark Finished'}</span>
           </button>
+
+          {onDeleteFromLibrary && (
+            <button
+              type="button"
+              onClick={() => setPendingDeleteBook(book)}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 flex items-center justify-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+              title="Delete from Library"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Delete from Library</span>
+            </button>
+          )}
         </div>
 
         {/* Technical Metadata Table */}
@@ -1324,6 +1342,17 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           </form>
         </div>
       )}
+      {/* Delete from Library Confirmation Dialog */}
+      <DeleteLibraryConfirmModal
+        book={pendingDeleteBook}
+        isSignedIn={isSignedIn}
+        onCancel={() => setPendingDeleteBook(null)}
+        onConfirm={(bookToDelete) => {
+          setPendingDeleteBook(null);
+          setMobileDetailOpen(false);
+          void onDeleteFromLibrary?.(bookToDelete.id);
+        }}
+      />
     </div>
   );
 };

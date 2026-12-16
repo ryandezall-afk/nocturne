@@ -5,9 +5,11 @@ import type { NocturneLibraryItem } from '../lib/ecosystem-core/types';
 import {
   cloudRowToLibraryBook,
   createStreamLibraryBook,
+  deleteLibraryItemCompletely,
   isBookOffline,
   libraryBookToCloudInput,
   mergeLibraryWithCloud,
+  removeBookFromLibraryState,
   toggleBookToOffline,
   toggleBookToOnline,
 } from './librarySync';
@@ -175,5 +177,62 @@ describe('librarySync Cloud Library merge & restore', () => {
     assert.equal(restored.id, book.id);
     assert.equal(restored.title, book.title);
     assert.equal(restored.storageMode, 'stream');
+  });
+});
+
+describe('librarySync Delete from Library cleanup', () => {
+  it('removes item from library state and deletes local vault + cloud when signed in', async () => {
+    const bookA = toggleBookToOffline(createStreamLibraryBook(sampleDiscover, sampleRelease));
+    const bookB = createStreamLibraryBook(
+      { ...sampleDiscover, id: 'se-foundation', title: 'Foundation' },
+      sampleRelease
+    );
+
+    const vaultDeletedIds: string[] = [];
+    const cloudDeletedIds: string[] = [];
+
+    const res = await deleteLibraryItemCompletely([bookA, bookB], bookA.id, {
+      isSignedIn: true,
+      deleteLocalVault: async (id) => {
+        vaultDeletedIds.push(id);
+      },
+      deleteCloudItem: async (id) => {
+        cloudDeletedIds.push(id);
+      },
+    });
+
+    assert.equal(res.removedBook?.id, bookA.id);
+    assert.equal(res.updatedLibrary.length, 1);
+    assert.equal(res.updatedLibrary[0].id, bookB.id);
+    assert.deepEqual(vaultDeletedIds, [bookA.id]);
+    assert.deepEqual(cloudDeletedIds, [bookA.id]);
+    assert.equal(res.vaultDeleted, true);
+    assert.equal(res.cloudDeleted, true);
+  });
+
+  it('skips cloud deletion when signed out while still cleaning local state and vault', async () => {
+    const bookA = createStreamLibraryBook(sampleDiscover, sampleRelease);
+    const vaultDeletedIds: string[] = [];
+    const cloudDeletedIds: string[] = [];
+
+    const stateOnly = removeBookFromLibraryState([bookA], 'missing-id');
+    assert.equal(stateOnly.removedBook, null);
+    assert.equal(stateOnly.updatedLibrary.length, 1);
+
+    const res = await deleteLibraryItemCompletely([bookA], bookA.id, {
+      isSignedIn: false,
+      deleteLocalVault: async (id) => {
+        vaultDeletedIds.push(id);
+      },
+      deleteCloudItem: async (id) => {
+        cloudDeletedIds.push(id);
+      },
+    });
+
+    assert.equal(res.updatedLibrary.length, 0);
+    assert.deepEqual(vaultDeletedIds, [bookA.id]);
+    assert.deepEqual(cloudDeletedIds, []);
+    assert.equal(res.vaultDeleted, true);
+    assert.equal(res.cloudDeleted, false);
   });
 });

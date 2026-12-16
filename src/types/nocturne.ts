@@ -1,4 +1,4 @@
-export type TabId = 'discover' | 'library' | 'audio' | 'queue' | 'settings';
+export type TabId = 'discover' | 'library' | 'audio' | 'settings';
 
 export type ConnectionMode = 'standalone' | 'connected';
 
@@ -329,6 +329,7 @@ export interface LibraryBook {
   id: string;
   title: string;
   author: string;
+  narrator?: string;
   kind: 'book' | 'audiobook' | 'manga';
   format: FileFormat;
   sizeLabel: string;
@@ -473,6 +474,7 @@ export interface AudioPlayerState {
   playbackRate: number;
   sleepTimerMinutes: number | null;
   sleepTimerRemainingSec: number | null;
+  sleepTimerEndOfChapter?: boolean;
   isSheetOpen: boolean;
 }
 

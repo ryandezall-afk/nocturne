@@ -28,6 +28,7 @@ interface QueueScreenProps {
   onCleanUpQueue: () => void;
   onRefreshQueue: () => void;
   onOpenConnectModal: () => void;
+  embedded?: boolean;
 }
 
 type QueueTab = 'all' | 'device' | 'server' | 'reading-list';
@@ -44,6 +45,7 @@ export const QueueScreen: React.FC<QueueScreenProps> = ({
   onCleanUpQueue,
   onRefreshQueue,
   onOpenConnectModal,
+  embedded = false,
 }) => {
   const isConnected = connectionMode === 'connected';
   const [filterTab, setFilterTab] = useState<QueueTab>('all');
@@ -135,13 +137,19 @@ export const QueueScreen: React.FC<QueueScreenProps> = ({
   const showReadingList = effectiveTab === 'all' || effectiveTab === 'reading-list';
 
   return (
-    <div className="space-y-5 pb-8">
+    <div className={embedded ? 'space-y-4 pb-2' : 'space-y-5 pb-8'}>
       {/* Header & Telemetry Line */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-slate-900 dark:text-white">
-            Active Downloads
-          </h1>
+          {embedded ? (
+            <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Download Queue
+            </h2>
+          ) : (
+            <h1 className="text-2xl sm:text-[28px] font-bold tracking-tight text-slate-900 dark:text-white">
+              Active Downloads
+            </h1>
+          )}
           <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400 mt-0.5">
             <span className="text-cyan-600 dark:text-[#00F2FE] font-semibold">
               {counts.downloading} Downloading

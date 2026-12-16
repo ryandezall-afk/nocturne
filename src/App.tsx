@@ -46,11 +46,20 @@ import {
 } from './services/localVault';
 import {
   createStreamLibraryBook,
+  deleteLibraryItemCompletely,
+  isBookOffline,
   libraryBookToCloudInput,
   mergeLibraryWithCloud,
   toggleBookToOffline,
   toggleBookToOnline,
 } from './services/librarySync';
+import {
+  advanceAudioChapterTransition,
+  computeChapterPlaybackMetrics,
+  getAudioChapters,
+  hasCrossedSingleFileChapterBoundary,
+  updateAudioChapterProgressMap,
+} from './services/audioChapterUtils';
 import { relinkDeviceFolderFiles } from './services/deviceFolder';
 import {
   checkForAppUpdate,
@@ -60,6 +69,7 @@ import {
 import {
   addNocturneBookmark,
   deleteNocturneBookmark,
+  deleteNocturneLibraryItem,
   getProfile,
   initNocturneEcosystem,
   listNocturneBookmarks,
@@ -77,8 +87,16 @@ import { PowerOfSimpleModal } from './components/PowerOfSimpleModal';
 import { DiscoverScreen } from './components/DiscoverScreen';
 import { LibraryScreen } from './components/LibraryScreen';
 import { AudioScreen } from './components/AudioScreen';
-import { QueueScreen } from './components/QueueScreen';
 import { SettingsScreen, SettingsSubTab } from './components/SettingsScreen';
+import { resolveNavigationTarget, type AppNavDestination } from './lib/navigation';
+import {
+  loadUsageStats,
+  recordBookCompletion,
+  recordListeningActivity,
+  recordReadingActivity,
+  saveUsageStats,
+  type UsageStatsStore,
+} from './services/usageStats';
 import { SourceManagerModal } from './components/SourceManagerModal';
 import { EpubReader } from './components/EpubReader';
 import { MangaReader } from './components/MangaReader';
@@ -155,8 +173,18 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<TabId>('discover');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
+  const [usageStats, setUsageStats] = useState<UsageStatsStore>(() => loadUsageStats());
+
+  const navigateTo = useCallback((destination: AppNavDestination) => {
+    const target = resolveNavigationTarget(destination);
+    if (target.settingsSubTab) {
+      setSettingsSubTab(target.settingsSubTab);
+    }
+    setActiveTab(target.tab);
+  }, []);
   const [ecosystemState, setEcosystemState] = useState<EcosystemConnectionState>('standalone');
   const [accountEmail, setAccountEmail] = useState<string | null>(null);
+  const [accountDisplayName, setAccountDisplayName] = useState<string | null>(null);
   const [session, setSession] = useState<PowerOfSimpleSession | null>(null);
   const [unclaimedServer, setUnclaimedServer] = useState<{
     url: string;
@@ -234,8 +262,12 @@ export default function App() {
     playbackRate: 1.0,
     sleepTimerMinutes: null,
     sleepTimerRemainingSec: null,
+    sleepTimerEndOfChapter: false,
     isSheetOpen: false,
   });
+  const [audioLiveDurationSec, setAudioLiveDurationSec] = useState<number | undefined>(undefined);
+  const audioPlayerRef = useRef<AudioPlayerState>(audioPlayer);
+  audioPlayerRef.current = audioPlayer;
 
   const pushToast = useCallback((msg: Omit<ToastMessage, 'id'>) => {
     setToast({ id: `toast-${Date.now()}`, ...msg });
@@ -260,6 +292,9 @@ export default function App() {
       ]);
 
       if (profile) {
+        if (profile.username) {
+          setAccountDisplayName(profile.username);
+        }
         setSettings((prev) => ({
           ...prev,
           appearance: profile.theme_preference ?? prev.appearance,
@@ -337,6 +372,10 @@ export default function App() {
       if (cancelled) return;
       setEcosystemState(details.state);
       setAccountEmail(details.session?.user?.email ?? null);
+      const meta = details.session?.user?.user_metadata as
+        | { display_name?: string; full_name?: string; name?: string }
+        | undefined;
+      setAccountDisplayName(meta?.display_name || meta?.full_name || meta?.name || null);
       setSession(posSession);
       if (details.state !== 'standalone') {
         void syncCloudStateFromSupabase();
@@ -349,6 +388,7 @@ export default function App() {
       if (!nextAuthSession) {
         setEcosystemState('standalone');
         setAccountEmail(null);
+        setAccountDisplayName(null);
         setSession(null);
         setUnclaimedServer(null);
         return;
@@ -467,6 +507,11 @@ export default function App() {
     queueService.saveLocalQueue(queue);
   }, [queue, isLoadingData]);
 
+  // Persist reading & listening usage stats locally
+  useEffect(() => {
+    saveUsageStats(usageStats);
+  }, [usageStats]);
+
   // Persist user preferences, session, highlights, bookmarks
   useEffect(() => {
     try {
@@ -546,7 +591,7 @@ export default function App() {
   useEffect(() => {
     if (ecosystemState !== 'server_connected') return;
     const hasServerActivity =
-      activeTab === 'queue' ||
+      (activeTab === 'settings' && settingsSubTab === 'queue') ||
       queue.some((q) => q.origin === 'server' && q.status === 'downloading');
     if (!hasServerActivity) return;
 
@@ -561,7 +606,7 @@ export default function App() {
     }, 4000);
 
     return () => window.clearInterval(interval);
-  }, [ecosystemState, activeTab, queue.length]);
+  }, [ecosystemState, activeTab, settingsSubTab, queue.length]);
 
   const audiobooks = useMemo(
     () =>
@@ -595,6 +640,9 @@ export default function App() {
           );
     return visible.find((b) => b.id === audioPlayer.activeBookId) ?? visible[0] ?? null;
   }, [audiobooks, audioPlayer.activeBookId, connectionMode, ephemeralAudioBook]);
+
+  const activeAudioTrackRef = useRef<LibraryBook | null>(activeAudioTrack);
+  activeAudioTrackRef.current = activeAudioTrack;
 
   // Real HTML5 <audio> + HLS.js Playback Engine
   useEffect(() => {
@@ -700,6 +748,7 @@ export default function App() {
         }
         if (Number.isFinite(audio.duration) && audio.duration > 0) {
           const dur = Math.round(audio.duration);
+          setAudioLiveDurationSec(dur);
           setLibrary((prev) =>
             prev.map((b) =>
               b.id === activeAudioTrack.id && !b.durationSeconds
@@ -708,8 +757,8 @@ export default function App() {
             )
           );
         }
-        audio.playbackRate = audioPlayer.playbackRate;
-        if (audioPlayer.isPlaying) {
+        audio.playbackRate = audioPlayerRef.current.playbackRate;
+        if (audioPlayerRef.current.isPlaying) {
           void audio.play().catch(() => {});
         }
       };
@@ -740,47 +789,203 @@ export default function App() {
     }
   }, [audioPlayer.isPlaying, audioPlayer.playbackRate]);
 
-  // Listen to <audio> timeupdate & ended events
+  // Listen to <audio> timeupdate, durationchange & ended events (Audible-style chapter transitions)
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
 
+    const onDurationChange = () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        setAudioLiveDurationSec(Math.round(audio.duration));
+      }
+    };
+
     const onTimeUpdate = () => {
-      if (!audioPlayer.activeBookId) return;
-      const cur = Math.floor(audio.currentTime);
-      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? Math.floor(audio.duration) : 0;
-      setLibrary((prev) =>
-        prev.map((b) => {
-          if (b.id !== audioPlayer.activeBookId) return b;
-          const total = dur || b.durationSeconds || 36000;
-          const pct = Math.min(100, Math.round((cur / total) * 100));
-          const now = Date.now();
-          if (now - lastAudioSyncRef.current > 10000) {
-            lastAudioSyncRef.current = now;
-            scheduleProgressCloudSync(b, pct, String(cur));
+      const bookId = audioPlayerRef.current.activeBookId;
+      if (!bookId) return;
+      const rawCur = audio.currentTime;
+      const cur = Math.floor(rawCur);
+      const dur =
+        Number.isFinite(audio.duration) && audio.duration > 0 ? Math.floor(audio.duration) : 0;
+      if (dur > 0) {
+        setAudioLiveDurationSec(dur);
+      }
+
+      const currentTrack = activeAudioTrackRef.current;
+      if (
+        currentTrack &&
+        currentTrack.id === bookId &&
+        hasCrossedSingleFileChapterBoundary(currentTrack, rawCur, dur)
+      ) {
+        const transition = advanceAudioChapterTransition(currentTrack, {
+          sleepTimerEndOfChapter: audioPlayerRef.current.sleepTimerEndOfChapter,
+          liveAudioDurationSec: dur,
+        });
+        const applyTransition = (b: LibraryBook) =>
+          b.id === bookId ? transition.updatedBook : b;
+        setLibrary((prev) => prev.map(applyTransition));
+        setEphemeralAudioBook((prev) => (prev ? applyTransition(prev) : null));
+        scheduleProgressCloudSync(
+          transition.updatedBook,
+          transition.updatedBook.progress,
+          String(transition.updatedBook.currentSeconds ?? 0)
+        );
+        setUsageStats((prev) =>
+          recordListeningActivity(prev, transition.updatedBook, 0, {
+            chapterCompleted: true,
+            bookCompleted: transition.reachedBookEnd,
+          })
+        );
+
+        if (transition.pausedForSleepTimer || transition.reachedBookEnd) {
+          audio.pause();
+          if (transition.nextRawAudioTime !== undefined && !transition.reachedBookEnd) {
+            audio.currentTime = transition.nextRawAudioTime;
           }
-          return {
-            ...b,
-            currentSeconds: cur,
-            durationSeconds: dur || b.durationSeconds,
-            progress: pct,
-            statusLabel: pct >= 100 ? '100% DONE' : `${pct}% LISTENED`,
-          };
-        })
-      );
+          setAudioPlayer((p) => ({
+            ...p,
+            isPlaying: false,
+            sleepTimerEndOfChapter: false,
+          }));
+          if (transition.pausedForSleepTimer) {
+            pushToast({
+              message: 'Sleep timer paused at end of chapter',
+              tone: 'violet',
+            });
+          }
+        }
+        return;
+      }
+
+      const updateBookTick = (b: LibraryBook): LibraryBook => {
+        if (b.id !== bookId) return b;
+        const candidate: LibraryBook = { ...b, currentSeconds: cur };
+        const metrics = computeChapterPlaybackMetrics(candidate, dur);
+        const segments = getAudioChapters(candidate, dur);
+        const activeSeg = segments[metrics.chapterIndex];
+        const nextChapterProgress = activeSeg
+          ? updateAudioChapterProgressMap(
+              b.chapterProgress,
+              activeSeg,
+              metrics.chapterProgressPct,
+              false
+            )
+          : b.chapterProgress;
+
+        const now = Date.now();
+        if (now - lastAudioSyncRef.current > 10000) {
+          lastAudioSyncRef.current = now;
+          scheduleProgressCloudSync(b, metrics.bookProgressPct, String(cur));
+        }
+
+        return {
+          ...b,
+          currentSeconds: cur,
+          currentChapter: metrics.chapterNumber,
+          durationSeconds: b.durationSeconds || (metrics.mode === 'single-file' && dur ? dur : b.durationSeconds),
+          progress: metrics.bookProgressPct,
+          statusLabel:
+            metrics.bookProgressPct >= 100
+              ? '100% DONE'
+              : `${metrics.bookProgressPct}% LISTENED`,
+          chapterProgress: nextChapterProgress,
+          lastReadChapterId: activeSeg?.id ?? b.lastReadChapterId,
+          lastReadChapterTitle: activeSeg?.title ?? b.lastReadChapterTitle,
+        };
+      };
+
+      setLibrary((prev) => prev.map(updateBookTick));
+      setEphemeralAudioBook((prev) => (prev ? updateBookTick(prev) : null));
     };
 
     const onEnded = () => {
-      setAudioPlayer((p) => ({ ...p, isPlaying: false }));
+      const bookId = audioPlayerRef.current.activeBookId;
+      const currentTrack = activeAudioTrackRef.current;
+      if (!bookId || !currentTrack || currentTrack.id !== bookId) {
+        setAudioPlayer((p) => ({ ...p, isPlaying: false }));
+        return;
+      }
+
+      const dur =
+        Number.isFinite(audio.duration) && audio.duration > 0 ? Math.floor(audio.duration) : 0;
+      const transition = advanceAudioChapterTransition(currentTrack, {
+        sleepTimerEndOfChapter: audioPlayerRef.current.sleepTimerEndOfChapter,
+        liveAudioDurationSec: dur,
+      });
+
+      const applyTransition = (b: LibraryBook) =>
+        b.id === bookId ? transition.updatedBook : b;
+      setLibrary((prev) => prev.map(applyTransition));
+      setEphemeralAudioBook((prev) => (prev ? applyTransition(prev) : null));
+      scheduleProgressCloudSync(
+        transition.updatedBook,
+        transition.updatedBook.progress,
+        String(transition.updatedBook.currentSeconds ?? 0)
+      );
+      setUsageStats((prev) =>
+        recordListeningActivity(prev, transition.updatedBook, 0, {
+          chapterCompleted: true,
+          bookCompleted: transition.reachedBookEnd,
+        })
+      );
+
+      if (transition.reachedBookEnd || transition.pausedForSleepTimer) {
+        setAudioPlayer((p) => ({
+          ...p,
+          isPlaying: false,
+          sleepTimerEndOfChapter: false,
+        }));
+        if (transition.pausedForSleepTimer) {
+          pushToast({
+            message: 'Sleep timer paused at end of chapter',
+            tone: 'violet',
+          });
+        }
+        return;
+      }
+
+      if (transition.nextStreamUrl) {
+        setAudioLiveDurationSec(undefined);
+        audio.src = transition.nextStreamUrl;
+        audio.currentTime = 0;
+        audio.playbackRate = audioPlayerRef.current.playbackRate;
+        void audio.play().catch(() => {
+          setAudioPlayer((p) => ({ ...p, isPlaying: false }));
+        });
+      } else {
+        setAudioPlayer((p) => ({ ...p, isPlaying: false }));
+      }
     };
 
+    audio.addEventListener('durationchange', onDurationChange);
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('ended', onEnded);
     return () => {
+      audio.removeEventListener('durationchange', onDurationChange);
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('ended', onEnded);
     };
-  }, [audioPlayer.activeBookId, scheduleProgressCloudSync]);
+  }, [audioPlayer.activeBookId, scheduleProgressCloudSync, pushToast]);
+
+  // Lightweight active listening time tracker while audio plays
+  useEffect(() => {
+    if (!audioPlayer.isPlaying || !activeAudioTrack) return;
+    let lastTick = Date.now();
+    const flush = () => {
+      const track = activeAudioTrackRef.current;
+      const now = Date.now();
+      const deltaSec = Math.floor((now - lastTick) / 1000);
+      lastTick = now;
+      if (track && deltaSec > 0) {
+        setUsageStats((prev) => recordListeningActivity(prev, track, deltaSec));
+      }
+    };
+    const interval = window.setInterval(flush, 10000);
+    return () => {
+      window.clearInterval(interval);
+      flush();
+    };
+  }, [audioPlayer.isPlaying, activeAudioTrack?.id]);
 
   // Sleep Timer Countdown Engine (pauses real audio when timer expires)
   useEffect(() => {
@@ -1483,7 +1688,7 @@ export default function App() {
         detail: `${item.title} (${formatLabel}) via ${sourceLabel}`,
         tone: 'violet',
         actionLabel: 'View Queue',
-        onAction: () => setActiveTab('queue'),
+        onAction: () => navigateTo('settings:queue'),
       });
       void executeServerDownload(item, release).then(async (res) => {
         if (res.ok) {
@@ -1523,7 +1728,7 @@ export default function App() {
       detail: `${item.title} (${formatLabel}) via ${sourceLabel}`,
       tone: 'cyan',
       actionLabel: 'View Queue',
-      onAction: () => setActiveTab('queue'),
+      onAction: () => navigateTo('settings:queue'),
     });
 
     const controller = new AbortController();
@@ -1637,7 +1842,7 @@ export default function App() {
             : 'Downloading to on-device vault.',
       tone: target === 'server' ? 'violet' : 'cyan',
       actionLabel: 'View Queue',
-      onAction: () => setActiveTab('queue'),
+      onAction: () => navigateTo('settings:queue'),
     });
   };
 
@@ -1876,6 +2081,52 @@ export default function App() {
     });
   };
 
+  // Completely delete a book or audiobook from Library state, local IndexedDB vault, and Supabase when signed in
+  const handleDeleteFromLibrary = useCallback(
+    async (bookId: string) => {
+      const target = libraryRef.current.find((b) => b.id === bookId);
+      const wasOffline = target ? isBookOffline(target) : false;
+
+      if (audioPlayerRef.current.activeBookId === bookId) {
+        audioRef.current?.pause();
+        loadedAudioIdRef.current = null;
+        setAudioLiveDurationSec(undefined);
+        setAudioPlayer((p) => ({
+          ...p,
+          activeBookId: null,
+          isPlaying: false,
+          sleepTimerEndOfChapter: false,
+        }));
+      }
+      if (activeReaderBookId === bookId) {
+        setActiveReaderBookId(null);
+      }
+
+      const res = await deleteLibraryItemCompletely(libraryRef.current, bookId, {
+        deleteLocalVault: deleteVaultBook,
+        deleteCloudItem: deleteNocturneLibraryItem,
+        isSignedIn: ecosystemState !== 'standalone',
+      });
+
+      setLibrary(res.updatedLibrary);
+      const nextSeries = await libraryService.getSeries(res.updatedLibrary);
+      setSeries(nextSeries);
+      const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
+      setStorageSnapshot(snap);
+
+      pushToast({
+        message: 'Deleted from Library',
+        detail: target
+          ? wasOffline
+            ? `${target.title} & its offline files were removed.`
+            : `${target.title} was removed from your library.`
+          : 'Item removed from your library.',
+        tone: 'amber',
+      });
+    },
+    [activeReaderBookId, ecosystemState, pushToast]
+  );
+
   // Manual "Scan Device Folder" (Documents/Nocturne) handler for Settings -> Storage
   const handleScanDeviceFolder = async () => {
     const res = await relinkDeviceFolderFiles(libraryRef.current);
@@ -1931,12 +2182,48 @@ export default function App() {
     setActiveReaderBookId(book.id);
   };
 
+  const handleRecordReadingActivity = useCallback(
+    (event: { bookId: string; secondsDelta?: number; pagesTurned?: number }) => {
+      const targetBook =
+        libraryRef.current.find((b) => b.id === event.bookId) ??
+        (ephemeralReaderBook?.id === event.bookId ? ephemeralReaderBook : undefined);
+      if (!targetBook) return;
+      setUsageStats((prev) =>
+        recordReadingActivity(prev, targetBook, {
+          secondsDelta: event.secondsDelta,
+          pagesTurned: event.pagesTurned,
+        })
+      );
+    },
+    [ephemeralReaderBook]
+  );
+
   const handleUpdateBookProgress = useCallback(
     (
       bookId: string,
       progress: number,
       chapterUpdate?: ChapterProgressEntry & { chapterIndex?: number; totalChapters?: number }
     ) => {
+      const currentBook =
+        libraryRef.current.find((b) => b.id === bookId) ??
+        (ephemeralReaderBook?.id === bookId ? ephemeralReaderBook : undefined);
+      if (currentBook) {
+        const prevCh = chapterUpdate
+          ? currentBook.chapterProgress?.[chapterUpdate.chapterId]
+          : undefined;
+        const newlyCompletedChapter = Boolean(
+          chapterUpdate?.completed && !prevCh?.completed
+        );
+        const newlyCompletedBook = progress >= 100 && currentBook.progress < 100;
+        if (newlyCompletedChapter || newlyCompletedBook) {
+          setUsageStats((prev) =>
+            recordReadingActivity(prev, currentBook, {
+              chapterCompleted: newlyCompletedChapter,
+              bookCompleted: newlyCompletedBook,
+            })
+          );
+        }
+      }
       setLibrary((prev) =>
         prev.map((b) => {
           if (b.id !== bookId) return b;
@@ -2080,55 +2367,58 @@ export default function App() {
 
   const handleAudioSeek = useCallback(
     (bookId: string, seconds: number) => {
-      const total = activeAudioTrack?.durationSeconds ?? 36000;
-      const clamped = Math.max(0, Math.min(total, seconds));
-      if (audioRef.current && audioPlayer.activeBookId === bookId) {
+      const targetBook =
+        libraryRef.current.find((b) => b.id === bookId) ??
+        (ephemeralAudioBook?.id === bookId ? ephemeralAudioBook : activeAudioTrackRef.current);
+      const liveDur = audioRef.current && Number.isFinite(audioRef.current.duration) && audioRef.current.duration > 0
+        ? Math.floor(audioRef.current.duration)
+        : audioLiveDurationSec;
+      const maxSec = liveDur || targetBook?.durationSeconds || 36000;
+      const clamped = Math.max(0, Math.min(maxSec, seconds));
+      if (audioRef.current && audioPlayerRef.current.activeBookId === bookId) {
         audioRef.current.currentTime = clamped;
       }
-      setLibrary((prev) =>
-        prev.map((b) => {
-          if (b.id !== bookId) return b;
-          const bTotal = b.durationSeconds ?? 36000;
-          const bClamped = Math.max(0, Math.min(bTotal, seconds));
-          const pct = Math.round((bClamped / bTotal) * 100);
-          scheduleProgressCloudSync(b, pct, String(Math.round(bClamped)));
-          return {
-            ...b,
-            currentSeconds: bClamped,
-            progress: pct,
-            statusLabel: pct >= 100 ? '100% DONE' : `${pct}% LISTENED`,
-          };
-        })
-      );
+      const applySeek = (b: LibraryBook): LibraryBook => {
+        if (b.id !== bookId) return b;
+        const nextBook: LibraryBook = { ...b, currentSeconds: clamped };
+        const metrics = computeChapterPlaybackMetrics(nextBook, liveDur);
+        scheduleProgressCloudSync(b, metrics.bookProgressPct, String(Math.round(clamped)));
+        return {
+          ...b,
+          currentSeconds: clamped,
+          currentChapter: metrics.chapterNumber,
+          progress: metrics.bookProgressPct,
+          statusLabel:
+            metrics.bookProgressPct >= 100
+              ? '100% DONE'
+              : `${metrics.bookProgressPct}% LISTENED`,
+        };
+      };
+      setLibrary((prev) => prev.map(applySeek));
+      setEphemeralAudioBook((prev) => (prev ? applySeek(prev) : null));
     },
-    [activeAudioTrack?.durationSeconds, audioPlayer.activeBookId, scheduleProgressCloudSync]
+    [audioLiveDurationSec, ephemeralAudioBook, scheduleProgressCloudSync]
   );
 
   const handleAudioSkip = useCallback(
     (deltaSeconds: number) => {
-      if (!activeAudioTrack) return;
-      const total = activeAudioTrack.durationSeconds ?? 36000;
-      const nextSec = Math.max(
-        0,
-        Math.min(total, (activeAudioTrack.currentSeconds ?? 0) + deltaSeconds)
-      );
-      if (audioRef.current) {
-        audioRef.current.currentTime = nextSec;
-      }
-      setLibrary((prev) =>
-        prev.map((b) => {
-          if (b.id !== activeAudioTrack.id) return b;
-          const pct = Math.round((nextSec / total) * 100);
-          return {
-            ...b,
-            currentSeconds: nextSec,
-            progress: pct,
-            statusLabel: `${pct}% LISTENED`,
-          };
-        })
-      );
+      const current = activeAudioTrackRef.current;
+      if (!current) return;
+      const liveDur =
+        audioRef.current && Number.isFinite(audioRef.current.duration) && audioRef.current.duration > 0
+          ? Math.floor(audioRef.current.duration)
+          : audioLiveDurationSec;
+      const metrics = computeChapterPlaybackMetrics(current, liveDur);
+      const minBound = metrics.mode === 'multi-track' ? 0 : metrics.chapterStart;
+      const maxBound = metrics.mode === 'multi-track' ? metrics.chapterDuration : metrics.chapterEnd;
+      const curRaw =
+        audioRef.current && Number.isFinite(audioRef.current.currentTime)
+          ? audioRef.current.currentTime
+          : current.currentSeconds ?? 0;
+      const nextSec = Math.max(minBound, Math.min(maxBound, Math.floor(curRaw + deltaSeconds)));
+      handleAudioSeek(current.id, nextSec);
     },
-    [activeAudioTrack]
+    [audioLiveDurationSec, handleAudioSeek]
   );
 
   const handleAudioChangeRate = useCallback(
@@ -2140,14 +2430,19 @@ export default function App() {
   );
 
   const handleAudioSetSleepTimer = useCallback(
-    (minutes: number | null) => {
+    (minutes: number | null, endOfChapter = false) => {
       setAudioPlayer((p) => ({
         ...p,
-        sleepTimerMinutes: minutes,
-        sleepTimerRemainingSec: minutes ? minutes * 60 : null,
+        sleepTimerMinutes: endOfChapter ? null : minutes,
+        sleepTimerRemainingSec: endOfChapter ? null : minutes ? minutes * 60 : null,
+        sleepTimerEndOfChapter: endOfChapter,
       }));
       pushToast({
-        message: minutes ? `Sleep timer set (${minutes}m)` : 'Sleep timer off',
+        message: endOfChapter
+          ? 'Sleep timer: End of Chapter'
+          : minutes
+          ? `Sleep timer set (${minutes}m)`
+          : 'Sleep timer off',
         tone: 'violet',
       });
     },
@@ -2157,51 +2452,68 @@ export default function App() {
   const handleAudioSelectChapter = useCallback(
     (bookId: string, chapterNum: number) => {
       const targetBook =
-        library.find((b) => b.id === bookId) ??
+        libraryRef.current.find((b) => b.id === bookId) ??
         (ephemeralAudioBook?.id === bookId ? ephemeralAudioBook : undefined);
       if (targetBook) {
-        const total = targetBook.durationSeconds ?? 36000;
-        const ch = targetBook.audioChapters?.[chapterNum - 1];
-        const count = targetBook.totalChapters ?? 18;
-        if (ch?.streamUrl && audioRef.current && audioPlayer.activeBookId === bookId) {
+        const segments = getAudioChapters(targetBook, audioLiveDurationSec);
+        const safeNum = Math.max(1, Math.min(segments.length, chapterNum));
+        const ch = segments[safeNum - 1];
+        if (ch?.streamUrl && audioRef.current && audioPlayerRef.current.activeBookId === bookId) {
+          setAudioLiveDurationSec(undefined);
           audioRef.current.src = ch.streamUrl;
           audioRef.current.currentTime = 0;
-          if (audioPlayer.isPlaying) {
+          audioRef.current.playbackRate = audioPlayerRef.current.playbackRate;
+          if (audioPlayerRef.current.isPlaying) {
             void audioRef.current.play().catch(() => {});
           }
-        } else {
-          const sec = ch
-            ? Math.floor(ch.start)
-            : Math.floor(((chapterNum - 1) / count) * total);
-          if (audioRef.current && audioPlayer.activeBookId === bookId) {
-            audioRef.current.currentTime = sec;
-          }
+        } else if (audioRef.current && audioPlayerRef.current.activeBookId === bookId) {
+          const sec = ch ? Math.floor(ch.start) : 0;
+          audioRef.current.currentTime = sec;
         }
       }
       const applyChapter = (b: LibraryBook): LibraryBook => {
         if (b.id !== bookId) return b;
-        const total = b.durationSeconds ?? 36000;
-        const ch = b.audioChapters?.[chapterNum - 1];
-        const count = b.totalChapters ?? 18;
-        const sec = ch?.streamUrl
-          ? 0
-          : ch
-          ? Math.floor(ch.start)
-          : Math.floor(((chapterNum - 1) / count) * total);
-        const pct = Math.round((sec / total) * 100);
-        return {
+        const segments = getAudioChapters(b, audioLiveDurationSec);
+        const safeNum = Math.max(1, Math.min(segments.length, chapterNum));
+        const ch = segments[safeNum - 1];
+        const sec = ch?.streamUrl ? 0 : ch ? Math.floor(ch.start) : 0;
+        const candidate: LibraryBook = {
           ...b,
-          currentChapter: chapterNum,
+          currentChapter: safeNum,
           currentSeconds: sec,
           streamUrl: ch?.streamUrl || b.streamUrl,
-          progress: pct,
-          statusLabel: `${pct}% LISTENED`,
+          lastReadChapterId: ch?.id ?? b.lastReadChapterId,
+          lastReadChapterTitle: ch?.title ?? b.lastReadChapterTitle,
+          lastOpenedAt: Date.now(),
+        };
+        const metrics = computeChapterPlaybackMetrics(candidate, audioLiveDurationSec);
+        return {
+          ...candidate,
+          progress: metrics.bookProgressPct,
+          statusLabel:
+            metrics.bookProgressPct >= 100
+              ? '100% DONE'
+              : `${metrics.bookProgressPct}% LISTENED`,
         };
       };
       setLibrary((prev) => prev.map(applyChapter));
       setEphemeralAudioBook((prev) => (prev ? applyChapter(prev) : null));
     },
-    [library, ephemeralAudioBook, audioPlayer.activeBookId, audioPlayer.isPlaying]
+    [audioLiveDurationSec, ephemeralAudioBook]
+  );
+
+  const handleAudioStepChapter = useCallback(
+    (bookId: string, delta: -1 | 1) => {
+      const targetBook =
+        libraryRef.current.find((b) => b.id === bookId) ??
+        (ephemeralAudioBook?.id === bookId ? ephemeralAudioBook : undefined);
+      if (!targetBook) return;
+      const segments = getAudioChapters(targetBook, audioLiveDurationSec);
+      const curNum = targetBook.currentChapter ?? 1;
+      const nextNum = Math.max(1, Math.min(segments.length, curNum + delta));
+      handleAudioSelectChapter(bookId, nextNum);
+    },
+    [audioLiveDurationSec, ephemeralAudioBook, handleAudioSelectChapter]
   );
 
   const handleToggleBookmark = useCallback(
@@ -2257,11 +2569,17 @@ export default function App() {
         connectionMode={connectionMode}
         ecosystemState={ecosystemState}
         accountEmail={accountEmail}
+        accountDisplayName={accountDisplayName}
         session={session}
         onOpenConnectModal={() => setConnectModalOpen(true)}
+        onOpenAccountSettings={() => {
+          setSettingsSubTab('power-of-simple');
+          setActiveTab('settings');
+        }}
         activeQueueCount={activeQueueCount}
         activeAudioTrack={activeAudioTrack}
         audioPlayer={audioPlayer}
+        audioLiveDurationSec={audioLiveDurationSec}
         onToggleAudioPlay={() =>
           setAudioPlayer((p) => ({ ...p, isPlaying: !p.isPlaying }))
         }
@@ -2270,6 +2588,7 @@ export default function App() {
         onAudioChangeRate={handleAudioChangeRate}
         onAudioSetSleepTimer={handleAudioSetSleepTimer}
         onAudioSelectChapter={handleAudioSelectChapter}
+        onAudioStepChapter={handleAudioStepChapter}
         onTogglePinOffline={handleTogglePinOffline}
         onDownloadForOffline={handleDownloadForOffline}
         onRemoveDownloadKeepInLibrary={handleRemoveDownloadKeepInLibrary}
@@ -2298,7 +2617,7 @@ export default function App() {
             onAddSeriesToLibrary={handleAddSeriesToLibrary}
             onOpenConnectModal={() => setConnectModalOpen(true)}
             onManageSources={() => setSourceManagerModalOpen(true)}
-            onNavigateTab={(tab) => setActiveTab(tab)}
+            onNavigateTab={(target) => navigateTo(target)}
             onSearchCatalog={handleSearchCatalog}
             onLoadMore={handleLoadMoreCatalog}
           />
@@ -2332,7 +2651,16 @@ export default function App() {
             onTogglePinOffline={handleTogglePinOffline}
             onDownloadForOffline={handleDownloadForOffline}
             onRemoveDownloadKeepInLibrary={handleRemoveDownloadKeepInLibrary}
+            onDeleteFromLibrary={handleDeleteFromLibrary}
+            isSignedIn={ecosystemState !== 'standalone'}
             onMarkFinished={(bookId) => {
+              const existingBook = libraryRef.current.find((b) => b.id === bookId);
+              if (existingBook) {
+                const nextDone = existingBook.progress < 100;
+                setUsageStats((prev) =>
+                  recordBookCompletion(prev, existingBook, nextDone)
+                );
+              }
               setLibrary((prev) =>
                 prev.map((b) => {
                   if (b.id !== bookId) return b;
@@ -2378,7 +2706,9 @@ export default function App() {
           <AudioScreen
             connectionMode={connectionMode}
             isLoading={isLoadingData}
+            isSignedIn={ecosystemState !== 'standalone'}
             audiobooks={audiobooks}
+            queue={queue}
             player={audioPlayer}
             onSelectTrack={(bookId, autoPlay = true) => {
               setAudioPlayer((p) => ({
@@ -2387,20 +2717,28 @@ export default function App() {
                 isPlaying: autoPlay ? true : p.isPlaying,
               }));
             }}
-            onSelectAudioChapter={(bookId, chapterIdx, streamUrl, startSeconds) => {
+            onSelectAudioChapter={(bookId, chapterIdx, streamUrl, startSeconds, resolvedChapters) => {
               setLibrary((prev) =>
                 prev.map((b) =>
                   b.id === bookId
                     ? {
                         ...b,
                         currentChapter: chapterIdx + 1,
+                        ...(resolvedChapters && resolvedChapters.length > 0
+                          ? {
+                              audioChapters: resolvedChapters,
+                              totalChapters: resolvedChapters.length,
+                            }
+                          : {}),
                         ...(streamUrl ? { streamUrl } : {}),
-                        ...(startSeconds !== undefined ? { currentSeconds: startSeconds } : {}),
+                        currentSeconds:
+                          startSeconds !== undefined ? startSeconds : streamUrl ? 0 : b.currentSeconds,
                         lastOpenedAt: Date.now(),
                       }
                     : b
                 )
               );
+              setAudioLiveDurationSec(undefined);
               loadedAudioIdRef.current = null;
               setAudioPlayer((p) => ({
                 ...p,
@@ -2436,16 +2774,30 @@ export default function App() {
             onTogglePinOffline={handleTogglePinOffline}
             onDownloadForOffline={handleDownloadForOffline}
             onRemoveDownloadKeepInLibrary={handleRemoveDownloadKeepInLibrary}
+            onDeleteFromLibrary={handleDeleteFromLibrary}
             onOpenConnectModal={() => setConnectModalOpen(true)}
           />
         )}
 
-        {activeTab === 'queue' && (
-          <QueueScreen
+        {activeTab === 'settings' && (
+          <SettingsScreen
+            initialSubTab={settingsSubTab}
+            onSubTabChange={setSettingsSubTab}
             connectionMode={connectionMode}
+            ecosystemState={ecosystemState}
+            accountEmail={accountEmail}
+            unclaimedServer={unclaimedServer}
             isLoading={isLoadingData}
+            session={session}
+            books={library}
+            snapshot={storageSnapshot}
+            sources={sources}
+            presets={presets}
+            settings={settings}
             queue={queue}
-            onTogglePause={(id) => {
+            activeQueueCount={activeQueueCount}
+            usageStats={usageStats}
+            onToggleQueuePause={(id) => {
               const target = queue.find((item) => item.id === id);
               if (target && target.origin === 'server') {
                 void queueService.toggleServerTransfer(target);
@@ -2463,7 +2815,7 @@ export default function App() {
                 )
               );
             }}
-            onCancelItem={(id) => {
+            onCancelQueueItem={(id) => {
               const target = queue.find((item) => item.id === id);
               if (target && target.origin === 'server') {
                 void queueService.cancelServerTransfer(target);
@@ -2473,7 +2825,7 @@ export default function App() {
               setQueue((prev) => prev.filter((item) => item.id !== id));
               pushToast({ message: 'Removed from queue', tone: 'amber' });
             }}
-            onPromoteRequested={(id) => {
+            onPromoteQueueRequested={(id) => {
               setQueue((prev) =>
                 prev.map((item) =>
                   item.id === id
@@ -2510,25 +2862,6 @@ export default function App() {
                 tone: 'emerald',
               });
             }}
-            onOpenConnectModal={() => setConnectModalOpen(true)}
-          />
-        )}
-
-        {activeTab === 'settings' && (
-          <SettingsScreen
-            key={settingsSubTab}
-            initialSubTab={settingsSubTab}
-            connectionMode={connectionMode}
-            ecosystemState={ecosystemState}
-            accountEmail={accountEmail}
-            unclaimedServer={unclaimedServer}
-            isLoading={isLoadingData}
-            session={session}
-            books={library}
-            snapshot={storageSnapshot}
-            sources={sources}
-            presets={presets}
-            settings={settings}
             onUpdateSettings={handleUpdateSettings}
             onUpdateSmartRouting={handleUpdateSmartRouting}
             onToggleSource={handleToggleSource}
@@ -2669,6 +3002,7 @@ export default function App() {
           onClose={() => setActiveReaderBookId(null)}
           onUpdateProgress={handleUpdateBookProgress}
           onToggleBookmark={handleToggleBookmark}
+          onRecordReadingActivity={handleRecordReadingActivity}
         />
       )}
 
@@ -2687,6 +3021,7 @@ export default function App() {
             setHighlights((prev) => prev.filter((h) => h.id !== id))
           }
           onToggleBookmark={handleToggleBookmark}
+          onRecordReadingActivity={handleRecordReadingActivity}
         />
       )}
 

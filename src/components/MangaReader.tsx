@@ -56,6 +56,11 @@ interface MangaReaderProps {
     chapterUpdate?: ChapterProgressEntry & { chapterIndex?: number; totalChapters?: number }
   ) => void;
   onToggleBookmark?: (item: BookmarkItem) => void;
+  onRecordReadingActivity?: (event: {
+    bookId: string;
+    secondsDelta?: number;
+    pagesTurned?: number;
+  }) => void;
 }
 
 type ReadDirection = 'rtl' | 'ltr' | 'webtoon';
@@ -438,6 +443,7 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
   onClose,
   onUpdateProgress,
   onToggleBookmark,
+  onRecordReadingActivity,
 }) => {
   const [imageUrls, setImageUrls] = useState<string[]>(book.pageImageUrls ?? []);
   const [streamChapters, setStreamChapters] = useState<StreamChapterEntry[]>([]);
@@ -459,6 +465,39 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
   const pageElementRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const pendingTargetPageRef = useRef<number | 'last' | null>(null);
   const programmaticScrollUntilRef = useRef<number>(0);
+
+  // Lightweight reading session tracker (active time + pages turned)
+  const lastTrackedPageRef = useRef<{ chapterIdx: number; page: number } | null>(null);
+  const readingActivityCbRef = useRef(onRecordReadingActivity);
+  readingActivityCbRef.current = onRecordReadingActivity;
+
+  useEffect(() => {
+    let lastTick = Date.now();
+    const flush = () => {
+      const now = Date.now();
+      const deltaSec = Math.floor((now - lastTick) / 1000);
+      lastTick = now;
+      if (deltaSec > 0 && document.visibilityState !== 'hidden') {
+        readingActivityCbRef.current?.({
+          bookId: book.id,
+          secondsDelta: Math.min(60, deltaSec),
+        });
+      }
+    };
+    const interval = window.setInterval(flush, 15000);
+    return () => {
+      window.clearInterval(interval);
+      flush();
+    };
+  }, [book.id]);
+
+  useEffect(() => {
+    const prev = lastTrackedPageRef.current;
+    if (prev && prev.chapterIdx === activeChapterIdx && prev.page !== pageIdx) {
+      readingActivityCbRef.current?.({ bookId: book.id, pagesTurned: 1 });
+    }
+    lastTrackedPageRef.current = { chapterIdx: activeChapterIdx, page: pageIdx };
+  }, [book.id, activeChapterIdx, pageIdx]);
 
   const getSavedPageForChapter = useCallback(
     (chapterId?: string, chIdx = 0): number => {

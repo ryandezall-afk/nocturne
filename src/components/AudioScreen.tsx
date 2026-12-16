@@ -1,46 +1,40 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
-  CheckCircle2,
-  ChevronDown,
-  Cloud,
-  CloudDownload,
   FileUp,
   Headphones,
-  List,
-  Loader2,
   Pause,
-  PinOff,
   Play,
   Plus,
   Search,
   Volume2,
   X,
-  Zap,
 } from 'lucide-react';
-import { AudioPlayerState, ConnectionMode, FileFormat, LibraryBook } from '../types/nocturne';
-import { fetchAdapterChapters, resolveLibriVoxTracks } from '../services/api';
+import {
+  AudioPlayerState,
+  ConnectionMode,
+  FileFormat,
+  LibraryBook,
+  QueueItem,
+} from '../types/nocturne';
+import { isBookOffline } from '../services/librarySync';
+import { formatAudioTime } from '../services/audioChapterUtils';
 import { BookCover } from './BookCover';
-
-interface AudioTrackRow {
-  id: string;
-  title: string;
-  start?: number;
-  end?: number;
-  streamUrl?: string;
-  durationLabel?: string;
-}
+import { AudiobookDetailView } from './AudiobookDetailView';
 
 interface AudioScreenProps {
   connectionMode: ConnectionMode;
   isLoading: boolean;
+  isSignedIn?: boolean;
   audiobooks: LibraryBook[];
+  queue?: QueueItem[];
   player: AudioPlayerState;
   onSelectTrack: (bookId: string, autoPlay?: boolean) => void;
   onSelectAudioChapter?: (
     bookId: string,
     chapterIdx: number,
     streamUrl?: string,
-    startSeconds?: number
+    startSeconds?: number,
+    resolvedChapters?: { id: string; title: string; start: number; end: number; streamUrl?: string }[]
   ) => void;
   onTogglePlay: () => void;
   onImportAudiobook: (
@@ -53,28 +47,22 @@ interface AudioScreenProps {
   onTogglePinOffline: (bookId: string) => void;
   onDownloadForOffline?: (book: LibraryBook) => void;
   onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
+  onDeleteFromLibrary?: (bookId: string) => void | Promise<void>;
   onOpenConnectModal: () => void;
 }
 
-const WAVEFORM_BARS = [
-  24, 48, 72, 36, 84, 62, 30, 92, 56, 44, 78, 96, 42, 68, 88, 34, 60, 76,
-];
+type AudioFilterPill = 'all' | 'offline' | 'online' | 'in-progress' | 'finished';
 
 export function formatTimecode(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
-  const hrs = Math.floor(safe / 3600);
-  const mins = Math.floor((safe % 3600) / 60);
-  const secs = safe % 60;
-  if (hrs > 0) {
-    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  return formatAudioTime(totalSeconds);
 }
 
 export const AudioScreen: React.FC<AudioScreenProps> = ({
   connectionMode,
   isLoading,
+  isSignedIn = false,
   audiobooks,
+  queue = [],
   player,
   onSelectTrack,
   onSelectAudioChapter,
@@ -83,11 +71,14 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
   onTogglePinOffline,
   onDownloadForOffline,
   onRemoveDownloadKeepInLibrary,
-  onOpenConnectModal,
+  onDeleteFromLibrary,
 }) => {
   const isConnected = connectionMode === 'connected';
   const [searchQuery, setSearchQuery] = useState('');
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'device' | 'stream'>('all');
+  const [filterPill, setFilterPill] = useState<AudioFilterPill>('all');
+  const [selectedBookId, setSelectedBookId] = useState<string>(audiobooks[0]?.id ?? '');
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+
   const [importOpen, setImportOpen] = useState(false);
   const [impTitle, setImpTitle] = useState('');
   const [impAuthor, setImpAuthor] = useState('');
@@ -96,67 +87,6 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
   const [pickedFile, setPickedFile] = useState<File | undefined>(undefined);
   const [pickedFileName, setPickedFileName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [expandedAudioId, setExpandedAudioId] = useState<string | null>(null);
-  const [tracksCache, setTracksCache] = useState<
-    Record<string, { loading: boolean; tracks: AudioTrackRow[] }>
-  >({});
-
-  const toggleExpandTracks = (book: LibraryBook) => {
-    if (expandedAudioId === book.id) {
-      setExpandedAudioId(null);
-      return;
-    }
-    setExpandedAudioId(book.id);
-    if (tracksCache[book.id]) return;
-
-    if (book.audioChapters && book.audioChapters.length > 0) {
-      setTracksCache((prev) => ({
-        ...prev,
-        [book.id]: {
-          loading: false,
-          tracks: book.audioChapters!.map((c) => ({
-            id: c.id,
-            title: c.title,
-            start: c.start,
-            end: c.end,
-            streamUrl: c.streamUrl,
-          })),
-        },
-      }));
-      return;
-    }
-
-    setTracksCache((prev) => ({ ...prev, [book.id]: { loading: true, tracks: [] } }));
-    void (async () => {
-      try {
-        let rows: AudioTrackRow[] = [];
-        if (book.audioRssUrl) {
-          const lv = await resolveLibriVoxTracks(book.audioRssUrl);
-          if (lv?.tracks.length) {
-            rows = lv.tracks.map((t) => ({
-              id: t.id,
-              title: t.title,
-              start: t.start,
-              end: t.end,
-              streamUrl: t.streamUrl,
-            }));
-          }
-        }
-        if (rows.length === 0 && book.sourceId) {
-          const chs = await fetchAdapterChapters(book);
-          rows = chs.map((c) => ({
-            id: c.id,
-            title: c.title,
-            streamUrl: c.audioUrl || c.url,
-            durationLabel: c.durationLabel,
-          }));
-        }
-        setTracksCache((prev) => ({ ...prev, [book.id]: { loading: false, tracks: rows } }));
-      } catch {
-        setTracksCache((prev) => ({ ...prev, [book.id]: { loading: false, tracks: [] } }));
-      }
-    })();
-  };
 
   // Strict Audiobook Library: M4B, MP3, Audiobookshelf, and Online stream audiobooks
   const visibleAudiobooks = useMemo(() => {
@@ -174,19 +104,54 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
     );
   }, [audiobooks, isConnected]);
 
+  // Recently Played: only audiobooks the user has actually started listening to
+  const recentlyPlayed = useMemo(
+    () =>
+      visibleAudiobooks
+        .filter(
+          (b) =>
+            (b.progress ?? 0) > 0 ||
+            (b.currentSeconds ?? 0) > 0 ||
+            player.activeBookId === b.id
+        )
+        .sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0))
+        .slice(0, 8),
+    [visibleAudiobooks, player.activeBookId]
+  );
+
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return visibleAudiobooks.filter((b) => {
-      if (sourceFilter === 'device' && !b.cachedLocally) return false;
-      if (sourceFilter === 'stream' && b.cachedLocally) return false;
+      const offline = isBookOffline(b);
+      if (filterPill === 'offline' && !offline) return false;
+      if (filterPill === 'online' && offline) return false;
+      if (filterPill === 'in-progress' && !(b.progress > 0 && b.progress < 100)) return false;
+      if (filterPill === 'finished' && b.progress < 100) return false;
       if (!q) return true;
       return (
         b.title.toLowerCase().includes(q) ||
         b.author.toLowerCase().includes(q) ||
+        (b.narrator?.toLowerCase().includes(q) ?? false) ||
         b.format.toLowerCase().includes(q)
       );
     });
-  }, [visibleAudiobooks, searchQuery, sourceFilter]);
+  }, [visibleAudiobooks, searchQuery, filterPill]);
+
+  const selectedBook = useMemo(
+    () =>
+      visibleAudiobooks.find((b) => b.id === selectedBookId) ??
+      filtered[0] ??
+      visibleAudiobooks[0] ??
+      null,
+    [visibleAudiobooks, selectedBookId, filtered]
+  );
+
+  const handleOpenDetail = (book: LibraryBook) => {
+    setSelectedBookId(book.id);
+    if (window.innerWidth < 768) {
+      setMobileDetailOpen(true);
+    }
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -220,7 +185,7 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
   };
 
   return (
-    <div className="space-y-5 pb-4">
+    <div className="space-y-4 pb-6">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
@@ -234,7 +199,7 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {isConnected
               ? 'Streaming Audiobookshelf library + local cached M4B/MP3 files'
-              : 'On-Device M4B & MP3 audiobook library'}
+              : 'On-Device & Online M4B / MP3 audiobook library'}
           </p>
         </div>
         <button
@@ -247,93 +212,72 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
         </button>
       </div>
 
-      {/* Standalone Mode Power of Simple Banner */}
-      {!isConnected && (
-        <section className="glass-panel rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-violet-500/40">
-          <div className="flex items-start sm:items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-violet-500/20 text-violet-600 dark:text-[#C084FC] flex items-center justify-center shrink-0">
-              <Zap className="w-4 h-4" />
-            </div>
-            <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-              Sign in to <span className="font-bold">Power of Simple</span> (no server required) to
-              sync your audiobook shelf &amp; listening spot — or link a Home Server for Audiobookshelf streaming.
-            </p>
-          </div>
+      {/* Search Input (matching LibraryScreen.tsx) */}
+      <div className="relative">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search audiobooks, authors, narrators, or format..."
+          aria-label="Search audiobooks"
+          className="w-full min-h-[44px] pl-10 pr-10 rounded-xl glass-panel-elevated text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 dark:focus:border-[#00E676]"
+        />
+        {searchQuery && (
           <button
             type="button"
-            onClick={onOpenConnectModal}
-            className="min-h-[38px] px-4 py-1.5 rounded-xl grad-violet text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => setSearchQuery('')}
+            aria-label="Clear search"
+            className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
           >
-            Sign In
+            <X className="w-4 h-4" />
           </button>
-        </section>
-      )}
-
-      {/* Search & Filter Bar */}
-      <div className="flex flex-col sm:flex-row gap-2.5">
-        <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search audiobooks, narrators, or format..."
-            aria-label="Search audiobooks"
-            className="w-full min-h-[44px] pl-10 pr-10 rounded-xl glass-panel-elevated text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 dark:focus:border-[#00E676]"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
-              aria-label="Clear search"
-              className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-
-        {isConnected && (
-          <div className="flex items-center gap-1.5">
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'device', label: 'On Device' },
-                { id: 'stream', label: 'Stream' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setSourceFilter(opt.id)}
-                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold cursor-pointer border whitespace-nowrap ${
-                  sourceFilter === opt.id
-                    ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-700 dark:text-[#00E676]'
-                    : 'glass-panel border-transparent text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
         )}
+      </div>
+
+      {/* Filter Pills (matching LibraryScreen.tsx) */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+        {(
+          [
+            { id: 'all', label: 'All' },
+            { id: 'offline', label: 'Offline' },
+            { id: 'online', label: 'Online' },
+            { id: 'in-progress', label: 'In Progress' },
+            { id: 'finished', label: 'Finished' },
+          ] as const
+        ).map((pill) => {
+          const active = filterPill === pill.id;
+          return (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={() => setFilterPill(pill.id)}
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer border ${
+                active
+                  ? 'bg-emerald-500/15 dark:bg-[#00E676]/20 text-emerald-700 dark:text-[#00E676] border-emerald-500/70 dark:border-[#00E676]/75 shadow-[0_0_14px_rgba(0,230,118,0.18)]'
+                  : 'bg-white/60 dark:bg-[#12162B]/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-[#22263F] hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              {pill.label}
+            </button>
+          );
+        })}
       </div>
 
       {isLoading ? (
         <div className="space-y-3" aria-busy="true">
           {[1, 2, 3].map((n) => (
-            <div key={n} className="glass-panel rounded-2xl p-4 h-28 animate-pulse" />
+            <div key={n} className="glass-panel rounded-2xl p-3 h-20 animate-pulse" />
           ))}
         </div>
       ) : visibleAudiobooks.length === 0 ? (
         <div className="glass-panel rounded-2xl p-10 text-center space-y-3">
           <Headphones className="w-8 h-8 mx-auto text-slate-400" />
           <p className="text-base font-semibold text-slate-900 dark:text-white">
-            No audiobooks on this device yet
+            No audiobooks in your library yet
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
-            Import a local M4B/MP3 audiobook file, download one from Discover, or connect Power of
-            Simple to stream from Audiobookshelf.
+            Import a local M4B or MP3 audiobook file, or add free audiobooks from the Discover tab.
           </p>
           <div className="flex items-center justify-center gap-2 pt-1">
             <button
@@ -343,357 +287,284 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
             >
               + Import Audio
             </button>
-            {!isConnected && (
-              <button
-                type="button"
-                onClick={onOpenConnectModal}
-                className="min-h-[40px] px-4 py-2 rounded-xl border border-violet-500/60 text-violet-600 dark:text-[#C084FC] text-xs font-semibold cursor-pointer"
-              >
-                Connect Server
-              </button>
-            )}
           </div>
         </div>
       ) : (
-        <>
-          {/* Recently Played Horizontal Carousel */}
-          <section className="space-y-2.5">
-            <h2 className="text-xs font-semibold tracking-wider text-slate-500 dark:text-slate-400">
-              Recently Played
-            </h2>
-            <div className="flex gap-3 overflow-x-auto no-scrollbar pb-1">
-              {visibleAudiobooks.map((book) => {
-                const isCurrent = player.activeBookId === book.id;
-                const isPlaying = isCurrent && player.isPlaying;
-                return (
-                  <button
-                    key={book.id}
-                    type="button"
-                    onClick={() => {
-                      if (isCurrent) {
-                        onTogglePlay();
-                      } else {
-                        onSelectTrack(book.id, true);
-                      }
-                    }}
-                    className={`w-48 shrink-0 glass-panel rounded-2xl p-3 text-left flex items-center gap-3 transition-all cursor-pointer ${
-                      isCurrent
-                        ? 'border-emerald-500 dark:border-[#00E676] shadow-[0_0_18px_rgba(0,230,118,0.2)]'
-                        : 'hover:border-cyan-500/60'
-                    }`}
-                  >
-                    <div className="relative w-12 h-14 rounded-lg overflow-hidden shrink-0">
-                      <BookCover
-                        theme={book.coverTheme}
-                        title={book.title}
-                        imageUrl={book.coverImageUrl}
-                        compact
-                        className="w-full h-full"
-                      />
-                      <span className="absolute inset-0 bg-black/35 flex items-center justify-center">
-                        {isPlaying ? (
-                          <Volume2 className="w-4 h-4 text-[#00E676]" />
-                        ) : (
-                          <Play className="w-4 h-4 text-white fill-white" />
-                        )}
-                      </span>
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                        {book.title}
-                      </p>
-                      <p className="text-[10px] font-mono-tech text-emerald-600 dark:text-[#00E676] mt-0.5">
-                        {formatTimecode(book.currentSeconds ?? 0)}
-                      </p>
-                      <div className="mt-1.5 h-1 rounded-full bg-slate-200 dark:bg-[#1E2447] overflow-hidden">
-                        <div
-                          className="h-full grad-emerald"
-                          style={{ width: `${Math.max(book.progress, 5)}%` }}
-                        />
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Clean Audiobook Library Grid (Player is now the global FloatingAudioPlayer) */}
-          {filtered.length === 0 ? (
-            <div className="glass-panel rounded-2xl p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              No audiobooks match "{searchQuery}".
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-              {filtered.map((book) => {
-                const isCurrent = player.activeBookId === book.id;
-                const isPlaying = isCurrent && player.isPlaying;
-                const totalSec = book.durationSeconds ?? 36000;
-                const curSec = book.currentSeconds ?? 0;
-
-                return (
-                  <article
-                    key={book.id}
-                    className={`glass-panel rounded-2xl p-4 space-y-3 transition-colors ${
-                      isCurrent
-                        ? 'border-emerald-500/75 dark:border-[#00E676]/75 shadow-[0_0_20px_rgba(0,230,118,0.14)]'
-                        : 'hover:border-cyan-500/50'
-                    }`}
-                  >
-                    <div className="flex items-start gap-3.5">
-                      <BookCover
-                        theme={book.coverTheme}
-                        title={book.title}
-                        author={book.author}
-                        imageUrl={book.coverImageUrl}
-                        compact
-                        className="w-16 h-20 rounded-xl shrink-0 border border-white/15"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-start justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => onSelectTrack(book.id, true)}
-                            className="text-left min-w-0 cursor-pointer"
-                          >
-                            <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
-                              {book.title}
-                            </h3>
-                            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                              {book.author} · {book.durationLabel || book.sizeLabel}
-                            </p>
-                          </button>
-
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-mono-tech font-semibold inline-flex items-center gap-1 shrink-0 border ${
-                              book.cachedLocally && book.storageMode !== 'stream'
-                                ? 'bg-cyan-500/10 border-cyan-500/35 text-cyan-700 dark:text-[#00F2FE]'
-                                : 'bg-violet-500/10 border-violet-500/35 text-violet-700 dark:text-[#D8B4FE]'
-                            }`}
-                          >
-                            {book.cachedLocally && book.storageMode !== 'stream' ? (
-                              <>
-                                <span aria-hidden="true">📱</span>
-                                <span>Offline</span>
-                              </>
-                            ) : (
-                              <>
-                                <span aria-hidden="true">☁️</span>
-                                <span>Online</span>
-                              </>
-                            )}
-                          </span>
-                        </div>
-
-                        <p className="text-[11px] font-mono-tech text-cyan-600 dark:text-[#00F2FE] mt-1">
-                          {isPlaying ? 'Playing' : isCurrent ? 'Paused' : book.progress >= 100 ? 'Finished' : book.progress > 0 ? 'In Progress' : 'Ready'} · Ch.{' '}
-                          {book.currentChapter ?? 1}
-                          {(book.totalChapters || book.audioChapters?.length)
-                            ? ` / ${book.totalChapters || book.audioChapters?.length}`
-                            : ''}
-                          {book.progress > 0 ? ` · ${book.progress}%` : ''}
-                        </p>
-
-                        <div className="mt-2.5 flex items-center gap-2.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isCurrent) {
-                                onTogglePlay();
-                              } else {
-                                onSelectTrack(book.id, true);
-                              }
-                            }}
-                            aria-label={
-                              isPlaying ? `Pause ${book.title}` : `Play ${book.title}`
-                            }
-                            className="min-w-[38px] min-h-[38px] rounded-xl grad-emerald text-slate-950 flex items-center justify-center shrink-0 cursor-pointer active:scale-95 transition-transform"
-                          >
-                            {isPlaying ? (
-                              <Pause className="w-4 h-4 fill-slate-950" />
-                            ) : (
-                              <Play className="w-4 h-4 fill-slate-950 ml-0.5" />
-                            )}
-                          </button>
-
-                          <div className="flex-1 h-7 flex items-center gap-[3px]">
-                            {WAVEFORM_BARS.map((h, i) => (
-                              <span
-                                key={i}
-                                className={`flex-1 rounded-full transition-all duration-300 ${
-                                  i / WAVEFORM_BARS.length <= curSec / totalSec
-                                    ? 'bg-cyan-500 dark:bg-[#00F2FE]'
-                                    : 'bg-slate-300 dark:bg-[#2A325C]'
-                                }`}
-                                style={{
-                                  height: `${
-                                    isPlaying
-                                      ? Math.max(
-                                          20,
-                                          (h + ((i * 13 + Math.floor(curSec * 5)) % 40)) % 95
-                                        )
-                                      : Math.max(20, Math.round(h * 0.6))
-                                  }%`,
-                                }}
-                              />
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="h-1 rounded-full bg-slate-200 dark:bg-[#1E2447] overflow-hidden">
-                        <div
-                          className="h-full grad-emerald"
-                          style={{
-                            width: `${Math.min(100, Math.round((curSec / totalSec) * 100))}%`,
-                          }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
-                        <span>
-                          {formatTimecode(curSec)} / {formatTimecode(totalSec)}
-                          {totalSec > curSec ? ` · ${formatTimecode(totalSec - curSec)} left` : ''}
-                        </span>
-                        <span>
-                          {book.format} · {book.bitrate ?? '128kbps'}
-                        </span>
-                      </div>
-                      <div className="pt-1.5 flex items-center justify-between gap-2">
+        <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1.35fr)_minmax(310px,0.95fr)] gap-5 items-start">
+          {/* Left Master Column */}
+          <div className="space-y-5 min-w-0">
+            {/* Section 1: Recently Played (only shown when at least one audiobook has been played) */}
+            {recentlyPlayed.length > 0 && (
+              <section className="space-y-2.5 pb-4 border-b border-slate-200/80 dark:border-[#22263F]">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-bold uppercase tracking-wider font-mono-tech text-slate-500 dark:text-slate-400">
+                    Recently Played
+                  </h2>
+                  <span className="text-[10px] font-mono-tech text-slate-400 dark:text-slate-500">
+                    {recentlyPlayed.length} {recentlyPlayed.length === 1 ? 'title' : 'titles'}
+                  </span>
+                </div>
+                <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
+                  {recentlyPlayed.map((book) => {
+                    const isCurrent = player.activeBookId === book.id;
+                    const isPlaying = isCurrent && player.isPlaying;
+                    return (
+                      <div
+                        key={book.id}
+                        className={`w-48 shrink-0 glass-panel rounded-xl p-2.5 flex items-center gap-2.5 transition-all ${
+                          isCurrent
+                            ? 'border-emerald-500/80 dark:border-[#00E676]/75 shadow-[0_0_16px_rgba(0,230,118,0.16)]'
+                            : 'hover:border-cyan-500/60'
+                        }`}
+                      >
                         <button
                           type="button"
-                          onClick={() => toggleExpandTracks(book)}
-                          className="min-h-[30px] px-2.5 py-1 rounded-lg border border-slate-300/70 dark:border-[#2D3359] bg-white/60 dark:bg-[#12162B] text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:border-emerald-500/60 transition-colors"
+                          onClick={() => {
+                            if (isCurrent) {
+                              onTogglePlay();
+                            } else {
+                              onSelectTrack(book.id, true);
+                            }
+                          }}
+                          aria-label={isPlaying ? `Pause ${book.title}` : `Resume ${book.title}`}
+                          className="relative w-11 h-11 rounded-lg overflow-hidden shrink-0 cursor-pointer"
                         >
-                          <List className="w-3 h-3 text-emerald-500 dark:text-[#00E676]" />
-                          <span>
-                            Chapters
-                            {(tracksCache[book.id]?.tracks.length || book.audioChapters?.length || book.totalChapters)
-                              ? ` (${tracksCache[book.id]?.tracks.length || book.audioChapters?.length || book.totalChapters})`
-                              : ''}
-                          </span>
-                          <ChevronDown
-                            className={`w-3 h-3 transition-transform ${
-                              expandedAudioId === book.id ? 'rotate-180' : ''
-                            }`}
+                          <BookCover
+                            theme={book.coverTheme}
+                            title={book.title}
+                            imageUrl={book.coverImageUrl}
+                            compact
+                            className="w-full h-full"
                           />
+                          <span className="absolute inset-0 bg-black/40 flex items-center justify-center">
+                            {isPlaying ? (
+                              <Volume2 className="w-4 h-4 text-[#00E676]" />
+                            ) : (
+                              <Play className="w-3.5 h-3.5 text-white fill-white ml-0.5" />
+                            )}
+                          </span>
                         </button>
-                        {book.cachedLocally && book.storageMode !== 'stream' ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (onRemoveDownloadKeepInLibrary) {
-                                onRemoveDownloadKeepInLibrary(book.id);
-                              } else {
-                                onTogglePinOffline(book.id);
-                              }
-                            }}
-                            className="min-h-[30px] px-2.5 py-1 rounded-lg border border-amber-500/45 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-amber-500/20 transition-colors"
-                          >
-                            <PinOff className="w-3 h-3" />
-                            <span>Remove Download</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (onDownloadForOffline) {
-                                onDownloadForOffline(book);
-                              } else {
-                                onTogglePinOffline(book.id);
-                              }
-                            }}
-                            className="min-h-[30px] px-2.5 py-1 rounded-lg border border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-cyan-500/20 transition-colors"
-                          >
-                            <CloudDownload className="w-3 h-3" />
-                            <span>Download</span>
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenDetail(book)}
+                          className="min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                            {book.title}
+                          </p>
+                          <p className="text-[10px] font-mono-tech text-emerald-600 dark:text-[#00E676] truncate">
+                            Ch. {book.currentChapter ?? 1} · {book.progress}%
+                          </p>
+                          <div className="mt-1.5 h-1 rounded-full bg-slate-200 dark:bg-[#1E2447] overflow-hidden">
+                            <div
+                              className="h-full grad-emerald"
+                              style={{ width: `${Math.max(book.progress, 4)}%` }}
+                            />
+                          </div>
+                        </button>
                       </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
 
-                      {/* Expandable Audiobook Chapters / Tracks List */}
-                      {expandedAudioId === book.id && (
-                        <div className="mt-2 rounded-xl border border-slate-200/80 dark:border-[#22263F] bg-slate-50/70 dark:bg-[#080B19]/80 divide-y divide-slate-200/60 dark:divide-[#1B203A] max-h-48 overflow-y-auto">
-                          {tracksCache[book.id]?.loading ? (
-                            <div className="px-3 py-3 flex items-center justify-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
-                              <span>Loading audiobook chapters...</span>
+            {/* Section 2: Audiobook Library (Condensed Cards) */}
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold uppercase tracking-wider font-mono-tech text-slate-500 dark:text-slate-400">
+                  Audiobook Library ·{' '}
+                  <span className="text-emerald-600 dark:text-[#00E676]">{filtered.length}</span>
+                </h2>
+              </div>
+
+              {filtered.length === 0 ? (
+                <div className="glass-panel rounded-2xl p-8 text-center space-y-2">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    No audiobooks match your current search or filter.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setFilterPill('all');
+                    }}
+                    className="min-h-[36px] px-3.5 py-1.5 rounded-xl border border-slate-300 dark:border-[#2D3359] text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    Reset Filters
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {filtered.map((book) => {
+                    const isSelected = selectedBook?.id === book.id;
+                    const isCurrent = player.activeBookId === book.id;
+                    const isPlaying = isCurrent && player.isPlaying;
+                    const offline = isBookOffline(book);
+
+                    return (
+                      <article
+                        key={book.id}
+                        className={`glass-panel rounded-xl p-2.5 flex items-center gap-3 transition-all ${
+                          isSelected
+                            ? 'border-emerald-500 dark:border-[#00E676] shadow-[0_0_16px_rgba(0,230,118,0.16)]'
+                            : 'hover:border-cyan-500/50'
+                        }`}
+                      >
+                        {/* Tappable main area opens Audiobook Detail Page */}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenDetail(book)}
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          <div className="relative w-12 h-14 rounded-lg overflow-hidden shrink-0 border border-white/15">
+                            <BookCover
+                              theme={book.coverTheme}
+                              title={book.title}
+                              author={book.author}
+                              imageUrl={book.coverImageUrl}
+                              compact
+                              className="w-full h-full"
+                            />
+                            <span
+                              title={offline ? 'Offline' : 'Online'}
+                              className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/75 text-[9px] leading-tight"
+                              aria-label={offline ? 'Offline' : 'Online'}
+                            >
+                              {offline ? '📱' : '☁️'}
+                            </span>
+                          </div>
+
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                              {book.title}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {book.author}
+                            </p>
+                            <div className="flex items-center gap-2 pt-0.5">
+                              <div className="flex-1 h-1 rounded-full bg-slate-200 dark:bg-[#1E2447] overflow-hidden">
+                                <div
+                                  className="h-full grad-emerald"
+                                  style={{ width: `${Math.max(book.progress ?? 0, 3)}%` }}
+                                />
+                              </div>
+                              <span className="text-[10px] font-mono-tech text-emerald-600 dark:text-[#00E676] shrink-0">
+                                {book.progress > 0 ? `${book.progress}%` : book.durationLabel || book.format}
+                              </span>
                             </div>
-                          ) : (tracksCache[book.id]?.tracks.length ?? 0) === 0 ? (
-                            <div className="px-3 py-2.5 text-[11px] text-slate-500 dark:text-slate-400">
-                              Single continuous audio file ({book.format} · {formatTimecode(totalSec)}).
-                            </div>
+                          </div>
+                        </button>
+
+                        {/* Compact Quick-Play Button */}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isCurrent) {
+                              onTogglePlay();
+                            } else {
+                              onSelectTrack(book.id, true);
+                            }
+                          }}
+                          aria-label={isPlaying ? `Pause ${book.title}` : `Play ${book.title}`}
+                          className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-transform active:scale-95 ${
+                            isPlaying
+                              ? 'grad-emerald text-slate-950 shadow-[0_0_12px_rgba(0,230,118,0.4)]'
+                              : 'bg-emerald-500/12 border border-emerald-500/40 text-emerald-600 dark:text-[#00E676] hover:bg-emerald-500/20'
+                          }`}
+                        >
+                          {isPlaying ? (
+                            <Pause className="w-3.5 h-3.5 fill-current" />
                           ) : (
-                            tracksCache[book.id]!.tracks.map((tr, idx) => {
-                              const curChIdx = (book.currentChapter ?? 1) - 1;
-                              const isListened = book.progress >= 100 || idx < curChIdx;
-                              const isActiveCh = idx === curChIdx && book.progress < 100;
-                              return (
-                                <button
-                                  key={tr.id}
-                                  type="button"
-                                  onClick={() => {
-                                    if (onSelectAudioChapter) {
-                                      onSelectAudioChapter(book.id, idx, tr.streamUrl, tr.start);
-                                    } else {
-                                      onSelectTrack(book.id, true);
-                                    }
-                                  }}
-                                  className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
-                                    isActiveCh
-                                      ? 'bg-emerald-500/10 dark:bg-[#0F2422]'
-                                      : 'hover:bg-slate-100/80 dark:hover:bg-[#111730]'
-                                  }`}
-                                >
-                                  <div className="min-w-0 flex-1 flex items-center gap-1.5">
-                                    {isListened ? (
-                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-[#00E676] shrink-0" />
-                                    ) : isActiveCh ? (
-                                      <Volume2 className="w-3.5 h-3.5 text-emerald-500 dark:text-[#00E676] shrink-0" />
-                                    ) : (
-                                      <span className="w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 mx-[3px] shrink-0" />
-                                    )}
-                                    <span
-                                      className={`truncate ${
-                                        isListened
-                                          ? 'text-slate-500 dark:text-slate-400'
-                                          : 'font-medium text-slate-800 dark:text-slate-100'
-                                      }`}
-                                    >
-                                      {tr.title}
-                                    </span>
-                                  </div>
-                                  <span
-                                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold shrink-0 ${
-                                      isListened
-                                        ? 'bg-emerald-500/12 text-emerald-700 dark:text-[#00E676]'
-                                        : isActiveCh
-                                          ? 'bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE]'
-                                          : 'bg-slate-200/70 dark:bg-[#192040] text-slate-500 dark:text-slate-400'
-                                    }`}
-                                  >
-                                    {isListened
-                                      ? 'Listened'
-                                      : isActiveCh
-                                        ? isPlaying
-                                          ? 'Playing'
-                                          : 'Current'
-                                        : tr.durationLabel || (tr.end && tr.start !== undefined ? formatTimecode(tr.end - tr.start) : 'Play')}
-                                  </span>
-                                </button>
-                              );
-                            })
+                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
                           )}
-                        </div>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Right Detail Pane (Persistent on Tablet/Desktop >= 768px) */}
+          <aside className="hidden md:block glass-panel-elevated rounded-2xl p-5 sticky top-4">
+            {selectedBook ? (
+              <AudiobookDetailView
+                book={selectedBook}
+                player={player}
+                connectionMode={connectionMode}
+                isSignedIn={isSignedIn}
+                queue={queue}
+                onStartOrContinue={(b) => onSelectTrack(b.id, true)}
+                onSelectChapter={(b, idx, streamUrl, startSeconds, resolvedChapters) => {
+                  if (onSelectAudioChapter) {
+                    onSelectAudioChapter(b.id, idx, streamUrl, startSeconds, resolvedChapters);
+                  } else {
+                    onSelectTrack(b.id, true);
+                  }
+                }}
+                onDownloadForOffline={onDownloadForOffline}
+                onRemoveDownloadKeepInLibrary={onRemoveDownloadKeepInLibrary}
+                onTogglePinOffline={onTogglePinOffline}
+                onDeleteFromLibrary={onDeleteFromLibrary}
+              />
+            ) : (
+              <div className="py-12 text-center text-sm text-slate-400">
+                Select an audiobook to view chapters and playback options.
+              </div>
+            )}
+          </aside>
+        </div>
+      )}
+
+      {/* Mobile Audiobook Detail Sheet */}
+      {mobileDetailOpen && selectedBook && (
+        <div
+          className="fixed inset-0 z-50 md:hidden pt-safe flex items-end bg-black/65 backdrop-blur-sm"
+          onClick={() => setMobileDetailOpen(false)}
+        >
+          <div
+            className="w-full max-h-[88dvh] overflow-y-auto glass-panel-elevated rounded-t-3xl p-5 pb-safe-lg border-t border-emerald-500/40"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 rounded-full bg-slate-500/60 mx-auto mb-4" />
+            <div className="flex items-center justify-between mb-3">
+              <span className="text-xs font-mono-tech text-emerald-600 dark:text-[#00E676]">
+                Audiobook Details
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileDetailOpen(false)}
+                aria-label="Close audiobook details"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
             </div>
-          )}
-        </>
+            <AudiobookDetailView
+              book={selectedBook}
+              player={player}
+              connectionMode={connectionMode}
+              isSignedIn={isSignedIn}
+              queue={queue}
+              onStartOrContinue={(b) => onSelectTrack(b.id, true)}
+              onSelectChapter={(b, idx, streamUrl, startSeconds, resolvedChapters) => {
+                if (onSelectAudioChapter) {
+                  onSelectAudioChapter(b.id, idx, streamUrl, startSeconds, resolvedChapters);
+                } else {
+                  onSelectTrack(b.id, true);
+                }
+              }}
+              onDownloadForOffline={onDownloadForOffline}
+              onRemoveDownloadKeepInLibrary={onRemoveDownloadKeepInLibrary}
+              onTogglePinOffline={onTogglePinOffline}
+              onDeleteFromLibrary={onDeleteFromLibrary}
+              onClose={() => setMobileDetailOpen(false)}
+            />
+          </div>
+        </div>
       )}
 
       {/* Import Audiobook Modal */}
@@ -799,19 +670,20 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                 </div>
               </div>
             </div>
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setImportOpen(false)}
-                className="min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-[#2D3359] text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 dark:border-[#2D3359] text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="min-h-[44px] px-5 rounded-xl grad-emerald text-slate-950 text-xs font-bold cursor-pointer"
+                className="min-h-[44px] px-5 py-2 rounded-xl grad-emerald text-slate-950 text-xs font-bold cursor-pointer"
               >
-                Add to Device Audio
+                Import Audiobook
               </button>
             </div>
           </form>

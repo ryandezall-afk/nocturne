@@ -54,6 +54,11 @@ interface EpubReaderProps {
   onAddHighlight: (item: HighlightItem) => void;
   onRemoveHighlight: (id: string) => void;
   onToggleBookmark: (item: BookmarkItem) => void;
+  onRecordReadingActivity?: (event: {
+    bookId: string;
+    secondsDelta?: number;
+    pagesTurned?: number;
+  }) => void;
 }
 
 type ReaderFont = 'serif' | 'sans' | 'dyslexic' | 'mono';
@@ -117,6 +122,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
   onAddHighlight,
   onRemoveHighlight,
   onToggleBookmark,
+  onRecordReadingActivity,
 }) => {
   const [loadedChapters, setLoadedChapters] = useState(book.chapters ?? []);
   const [remoteNovelChapters, setRemoteNovelChapters] = useState<SourceChapter[]>([]);
@@ -204,6 +210,39 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
       Math.max(0, (book.currentChapter ?? 1) - 1)
     );
   }, [book.id, book.streamUrl, book.sourceUrl, book.currentChapter, book.lastReadChapterId, getSavedPageForChapter]);
+
+  // Lightweight reading session tracker (active time + pages turned)
+  const lastTrackedPageRef = useRef<{ chapterIdx: number; page: number } | null>(null);
+  const readingActivityCbRef = useRef(onRecordReadingActivity);
+  readingActivityCbRef.current = onRecordReadingActivity;
+
+  useEffect(() => {
+    let lastTick = Date.now();
+    const flush = () => {
+      const now = Date.now();
+      const deltaSec = Math.floor((now - lastTick) / 1000);
+      lastTick = now;
+      if (deltaSec > 0 && document.visibilityState !== 'hidden') {
+        readingActivityCbRef.current?.({
+          bookId: book.id,
+          secondsDelta: Math.min(60, deltaSec),
+        });
+      }
+    };
+    const interval = window.setInterval(flush, 15000);
+    return () => {
+      window.clearInterval(interval);
+      flush();
+    };
+  }, [book.id]);
+
+  useEffect(() => {
+    const prev = lastTrackedPageRef.current;
+    if (prev && prev.chapterIdx === activeChapterIdx && prev.page !== pageInChapter) {
+      readingActivityCbRef.current?.({ bookId: book.id, pagesTurned: 1 });
+    }
+    lastTrackedPageRef.current = { chapterIdx: activeChapterIdx, page: pageInChapter };
+  }, [book.id, activeChapterIdx, pageInChapter]);
 
   // Load EPUB / PDF / Web Novel content
   useEffect(() => {

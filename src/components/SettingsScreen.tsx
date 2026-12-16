@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   CheckCircle2,
   ChevronRight,
   Cloud,
@@ -31,6 +32,7 @@ import {
   ConnectionMode,
   LibraryBook,
   PowerOfSimpleSession,
+  QueueItem,
   SearchSource,
   SmartRoutingRules,
   SourcePreset,
@@ -38,6 +40,7 @@ import {
   TextSizeScale,
 } from '../types/nocturne';
 import type { EcosystemConnectionState } from '../lib/ecosystem';
+import { getSettingsPillTabs, type SettingsSubTab } from '../lib/navigation';
 import {
   CURRENT_APP_VERSION,
   detectPlatform,
@@ -49,10 +52,13 @@ import {
 } from '../lib/updates';
 import { platformFeatures } from '../lib/platform';
 import { CreateSourceInput } from '../services/api';
+import type { UsageStatsStore } from '../services/usageStats';
+import { QueueScreen } from './QueueScreen';
+import { StatsDashboard } from './StatsDashboard';
 import { StorageScreen } from './StorageScreen';
 import { SourcesManager } from './SourcesManager';
 
-export type SettingsSubTab = 'general' | 'sources' | 'storage' | 'power-of-simple' | 'updates';
+export type { SettingsSubTab };
 
 interface SettingsScreenProps {
   connectionMode: ConnectionMode;
@@ -91,12 +97,23 @@ interface SettingsScreenProps {
   onSyncNow: () => void;
   onScanDeviceFolder?: () => Promise<void>;
   onOpenBook: (book: LibraryBook) => void;
+  queue: QueueItem[];
+  activeQueueCount: number;
+  onToggleQueuePause: (id: string) => void;
+  onCancelQueueItem: (id: string) => void;
+  onPromoteQueueRequested: (id: string) => void;
+  onReorderQueue: (fromId: string, toId: string) => void;
+  onMoveQueueStep: (id: string, direction: 'up' | 'down') => void;
+  onCleanUpQueue: () => void;
+  onRefreshQueue: () => void;
+  usageStats: UsageStatsStore;
   updateInfo: AppUpdateInfo | null;
   updateError: string | null;
   checkingUpdate: boolean;
   onCheckUpdates: () => Promise<void>;
   onUpdateNotice?: (ok: boolean, message: string) => void;
   initialSubTab?: SettingsSubTab;
+  onSubTabChange?: (subTab: SettingsSubTab) => void;
 }
 
 const TEXT_SIZE_OPTIONS: { id: TextSizeScale; label: string }[] = [
@@ -176,16 +193,36 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onSyncNow,
   onScanDeviceFolder,
   onOpenBook,
+  queue,
+  activeQueueCount,
+  onToggleQueuePause,
+  onCancelQueueItem,
+  onPromoteQueueRequested,
+  onReorderQueue,
+  onMoveQueueStep,
+  onCleanUpQueue,
+  onRefreshQueue,
+  usageStats,
   updateInfo,
   updateError,
   checkingUpdate,
   onCheckUpdates,
   onUpdateNotice,
   initialSubTab = 'general',
+  onSubTabChange,
 }) => {
   const isConnected = connectionMode === 'connected' && !!session;
   const isCloudSynced = !isConnected && ecosystemState === 'cloud_synced';
-  const [activeTab, setActiveTab] = useState<SettingsSubTab>(initialSubTab);
+  const [activeTab, setActiveTabState] = useState<SettingsSubTab>(initialSubTab);
+
+  useEffect(() => {
+    setActiveTabState(initialSubTab);
+  }, [initialSubTab]);
+
+  const setActiveTab = (next: SettingsSubTab) => {
+    setActiveTabState(next);
+    onSubTabChange?.(next);
+  };
 
   // Inline sign-in state for Power of Simple tab
   const [serverUrl, setServerUrl] = useState(session?.serverUrl ?? '');
@@ -364,23 +401,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </span>
       </section>
 
-      {/* Scrollable Pill Bar: General | Sources | Storage | Account | Updates */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
-        {(
-          [
-            { id: 'general', label: 'General' },
-            { id: 'sources', label: 'Sources' },
-            { id: 'storage', label: 'Storage' },
-            { id: 'power-of-simple', label: 'Account' },
-            ...(canSelfUpdate ? [{ id: 'updates' as const, label: 'Updates' }] : []),
-          ] as const
-        ).map((tab) => {
+      {/* Scrollable Pill Bar: General | Stats | Queue | Sources | Storage | Server | Updates */}
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1" role="tablist" aria-label="Settings sections">
+        {getSettingsPillTabs(canSelfUpdate).map((tab) => {
           const active = activeTab === tab.id;
           const showUpdateDot = tab.id === 'updates' && Boolean(updateInfo?.hasUpdate);
+          const showQueueCount = tab.id === 'queue' && activeQueueCount > 0;
           return (
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={active}
               onClick={() => {
                 setActiveTab(tab.id);
                 if (tab.id === 'updates' && !updateInfo && !checkingUpdate) {
@@ -394,6 +426,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               }`}
             >
               <span>{tab.label}</span>
+              {showQueueCount && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#00F2FE] text-slate-950 text-[10px] font-mono-tech font-bold inline-flex items-center justify-center">
+                  {activeQueueCount}
+                </span>
+              )}
               {showUpdateDot && (
                 <span className="w-2 h-2 rounded-full bg-[#00F2FE] shadow-[0_0_8px_#00F2FE]" />
               )}
@@ -407,6 +444,53 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
           {/* Quick Shortcuts */}
           <section className="glass-panel rounded-2xl divide-y divide-slate-200 dark:divide-[#22263F]">
+            <button
+              type="button"
+              onClick={() => setActiveTab('stats')}
+              className="w-full min-h-[60px] px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-white/40 dark:hover:bg-[#161B36]/80 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-3">
+                <BarChart3 className="w-4 h-4 text-emerald-600 dark:text-[#00E676]" />
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Reading &amp; Listening Stats
+                  </p>
+                  <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
+                    Streaks, time logged, format breakdown &amp; completed titles
+                  </p>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('queue')}
+              className="w-full min-h-[60px] px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-white/40 dark:hover:bg-[#161B36]/80 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-3">
+                <Download className="w-4 h-4 text-cyan-600 dark:text-[#00F2FE]" />
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Download Queue
+                  </p>
+                  <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
+                    {activeQueueCount > 0
+                      ? `${activeQueueCount} active transfer${activeQueueCount === 1 ? '' : 's'} running`
+                      : 'Manage device downloads, priority order & reading list'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {activeQueueCount > 0 && (
+                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#00F2FE] text-slate-950 text-[10px] font-mono-tech font-bold inline-flex items-center justify-center">
+                    {activeQueueCount}
+                  </span>
+                )}
+                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+              </div>
+            </button>
+
             <button
               type="button"
               onClick={() => setActiveTab('sources')}
@@ -577,6 +661,33 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </section>
           </div>
         </div>
+      )}
+
+      {/* TAB: STATS DASHBOARD */}
+      {activeTab === 'stats' && (
+        <StatsDashboard
+          stats={usageStats}
+          books={books}
+          onOpenBook={onOpenBook}
+        />
+      )}
+
+      {/* TAB: NESTED DOWNLOAD QUEUE */}
+      {activeTab === 'queue' && (
+        <QueueScreen
+          embedded
+          connectionMode={connectionMode}
+          isLoading={isLoading}
+          queue={queue}
+          onTogglePause={onToggleQueuePause}
+          onCancelItem={onCancelQueueItem}
+          onPromoteRequested={onPromoteQueueRequested}
+          onReorderQueue={onReorderQueue}
+          onMoveQueueStep={onMoveQueueStep}
+          onCleanUpQueue={onCleanUpQueue}
+          onRefreshQueue={onRefreshQueue}
+          onOpenConnectModal={onOpenConnectModal}
+        />
       )}
 
       {/* TAB 2: SOURCES & INDEXERS MANAGER */}

@@ -1,13 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
-  ChevronDown,
   Compass,
-  Download,
   Headphones,
+  LogIn,
   Pause,
   Play,
   Settings,
+  User,
 } from 'lucide-react';
 import {
   AudioPlayerState,
@@ -16,6 +16,7 @@ import {
   PowerOfSimpleSession,
   TabId,
 } from '../types/nocturne';
+import { PRIMARY_NAV_TABS } from '../lib/navigation';
 import type { EcosystemConnectionState } from '../lib/ecosystem';
 import { formatTimecode } from './AudioScreen';
 import { FloatingAudioPlayer } from './FloatingAudioPlayer';
@@ -26,8 +27,10 @@ interface NavigationShellProps {
   connectionMode: ConnectionMode;
   ecosystemState?: EcosystemConnectionState;
   accountEmail?: string | null;
+  accountDisplayName?: string | null;
   session: PowerOfSimpleSession | null;
   onOpenConnectModal: () => void;
+  onOpenAccountSettings?: () => void;
   activeQueueCount: number;
   activeAudioTrack: LibraryBook | null;
   audioPlayer: AudioPlayerState;
@@ -35,58 +38,28 @@ interface NavigationShellProps {
   onAudioSeek: (bookId: string, seconds: number) => void;
   onAudioSkip: (deltaSeconds: number) => void;
   onAudioChangeRate: (rate: number) => void;
-  onAudioSetSleepTimer: (minutes: number | null) => void;
+  onAudioSetSleepTimer: (minutes: number | null, endOfChapter?: boolean) => void;
   onAudioSelectChapter: (bookId: string, chapterNum: number) => void;
+  onAudioStepChapter?: (bookId: string, delta: -1 | 1) => void;
   onTogglePinOffline: (bookId: string) => void;
   onDownloadForOffline?: (book: LibraryBook) => void;
   onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
+  audioLiveDurationSec?: number;
   hasAppUpdate?: boolean;
   children: React.ReactNode;
 }
 
-const NAV_ITEMS: {
-  id: TabId;
-  label: string;
-  icon: typeof Compass;
-  accentClass: string;
-  glowBar: string;
-}[] = [
-  {
-    id: 'discover',
-    label: 'Discover',
-    icon: Compass,
-    accentClass: 'text-cyan-600 dark:text-[#00F2FE]',
-    glowBar: 'bg-[#00F2FE] shadow-[0_0_12px_#00F2FE]',
-  },
-  {
-    id: 'library',
-    label: 'Library',
-    icon: BookOpen,
-    accentClass: 'text-violet-600 dark:text-[#C084FC]',
-    glowBar: 'bg-[#A855F7] shadow-[0_0_12px_#A855F7]',
-  },
-  {
-    id: 'audio',
-    label: 'Audio',
-    icon: Headphones,
-    accentClass: 'text-emerald-600 dark:text-[#00E676]',
-    glowBar: 'bg-[#00E676] shadow-[0_0_12px_#00E676]',
-  },
-  {
-    id: 'queue',
-    label: 'Queue',
-    icon: Download,
-    accentClass: 'text-cyan-600 dark:text-[#00F2FE]',
-    glowBar: 'bg-[#00F2FE] shadow-[0_0_12px_#00F2FE]',
-  },
-  {
-    id: 'settings',
-    label: 'Settings',
-    icon: Settings,
-    accentClass: 'text-pink-600 dark:text-[#FF007F]',
-    glowBar: 'bg-[#FF007F] shadow-[0_0_12px_#FF007F]',
-  },
-];
+const NAV_ICONS: Record<TabId, typeof Compass> = {
+  discover: Compass,
+  library: BookOpen,
+  audio: Headphones,
+  settings: Settings,
+};
+
+const NAV_ITEMS = PRIMARY_NAV_TABS.map((item) => ({
+  ...item,
+  icon: NAV_ICONS[item.id],
+}));
 
 export const NavigationShell: React.FC<NavigationShellProps> = ({
   activeTab,
@@ -94,8 +67,10 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
   connectionMode,
   ecosystemState = 'standalone',
   accountEmail = null,
+  accountDisplayName = null,
   session,
   onOpenConnectModal,
+  onOpenAccountSettings,
   activeQueueCount,
   activeAudioTrack,
   audioPlayer,
@@ -105,14 +80,22 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
   onAudioChangeRate,
   onAudioSetSleepTimer,
   onAudioSelectChapter,
+  onAudioStepChapter,
   onTogglePinOffline,
   onDownloadForOffline,
   onRemoveDownloadKeepInLibrary,
+  audioLiveDurationSec,
   hasAppUpdate = false,
   children,
 }) => {
   const isConnected = connectionMode === 'connected' && !!session;
   const isCloudSynced = !isConnected && ecosystemState === 'cloud_synced';
+  const isSignedIn = isConnected || isCloudSynced || Boolean(accountEmail);
+  const accountLabel =
+    accountDisplayName?.trim() ||
+    (accountEmail ? accountEmail.split('@')[0] : '') ||
+    session?.username ||
+    'Account';
 
   const [headerVisible, setHeaderVisible] = useState(true);
   const [isAtTop, setIsAtTop] = useState(true);
@@ -155,41 +138,52 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
 
   const showFloatingMiniPlayer = Boolean(activeAudioTrack);
 
-  const renderStatusPill = (fullWidth = false) => (
-    <button
-      type="button"
-      onClick={onOpenConnectModal}
-      className={`${
-        fullWidth ? 'w-full justify-between' : ''
-      } min-h-[38px] px-3 py-1.5 rounded-full flex items-center gap-1.5 text-[11px] font-mono-tech transition-all cursor-pointer whitespace-nowrap shrink-0 border ${
-        isConnected
-          ? 'bg-emerald-500/12 dark:bg-[#0D2322]/90 border-emerald-500/60 dark:border-[#00E676]/60 text-emerald-700 dark:text-[#00E676] shadow-[0_0_16px_rgba(0,230,118,0.2)]'
-          : isCloudSynced
-          ? 'bg-violet-500/12 dark:bg-[#1B1536]/90 border-violet-500/55 dark:border-[#A855F7]/60 text-violet-700 dark:text-[#D8B4FE] shadow-[0_0_14px_rgba(168,85,247,0.18)]'
-          : 'bg-cyan-500/10 dark:bg-[#141B34]/90 border-cyan-500/45 dark:border-[#38BDF8]/45 text-cyan-700 dark:text-cyan-200 shadow-[0_0_14px_rgba(0,242,254,0.14)]'
-      }`}
-    >
-      <span className="flex items-center gap-1.5 min-w-0">
+  const handleAccountAction = () => {
+    if (isSignedIn && onOpenAccountSettings) {
+      onOpenAccountSettings();
+    } else {
+      onOpenConnectModal();
+    }
+  };
+
+  const renderAccountButton = (fullWidth = false) => {
+    if (!isSignedIn) {
+      return (
+        <button
+          type="button"
+          onClick={onOpenConnectModal}
+          className={`${
+            fullWidth ? 'w-full justify-center' : ''
+          } min-h-[34px] px-3 py-1.5 rounded-full flex items-center gap-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 border bg-cyan-500/10 dark:bg-[#141B34]/90 border-cyan-500/45 dark:border-[#38BDF8]/45 text-cyan-700 dark:text-cyan-200 hover:bg-cyan-500/20`}
+        >
+          <LogIn className="w-3.5 h-3.5 shrink-0" />
+          <span>Sign In</span>
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={handleAccountAction}
+        title={accountEmail || accountLabel}
+        className={`${
+          fullWidth ? 'w-full justify-between' : 'max-w-[156px]'
+        } min-h-[34px] px-3 py-1.5 rounded-full flex items-center gap-1.5 text-xs font-semibold transition-all cursor-pointer shrink-0 border ${
+          isConnected
+            ? 'bg-emerald-500/12 dark:bg-[#0D2322]/90 border-emerald-500/55 dark:border-[#00E676]/55 text-emerald-700 dark:text-[#00E676]'
+            : 'bg-violet-500/12 dark:bg-[#1B1536]/90 border-violet-500/55 dark:border-[#A855F7]/55 text-violet-700 dark:text-[#D8B4FE]'
+        }`}
+      >
         <span
           className={`w-2 h-2 rounded-full shrink-0 ${
-            isConnected ? 'bg-[#00E676]' : isCloudSynced ? 'bg-[#A855F7]' : 'bg-[#00F2FE]'
+            isConnected ? 'bg-[#00E676]' : 'bg-[#A855F7]'
           }`}
         />
-        <span className="font-semibold">
-          {isConnected ? 'Live' : isCloudSynced ? 'Cloud Sync' : 'Standalone'}
-        </span>
-        <span className="opacity-50">·</span>
-        <span className="truncate max-w-[110px]">
-          {isConnected
-            ? session.serverName
-            : isCloudSynced
-            ? accountEmail || 'Free Sync'
-            : 'Sign In Free'}
-        </span>
-      </span>
-      <ChevronDown className="w-3.5 h-3.5 opacity-75 shrink-0" />
-    </button>
-  );
+        <span className="truncate">{accountLabel}</span>
+      </button>
+    );
+  };
 
   return (
     <div className="min-h-[100dvh] nocturne-canvas flex flex-col md:flex-row">
@@ -224,28 +218,26 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
           </div>
         </div>
 
-        {/* Tablet Dual-Mode Header Status Pill */}
-        <div className="hidden lg:block px-3 pt-3">{renderStatusPill(true)}</div>
+        {/* Tablet Account Button */}
+        <div className="hidden lg:block px-3 pt-3">{renderAccountButton(true)}</div>
         <div className="lg:hidden px-2 pt-3 flex justify-center">
           <button
             type="button"
-            onClick={onOpenConnectModal}
-            aria-label={isConnected ? 'Connected to Home Server' : 'Standalone Mode — Connect Power of Simple'}
+            onClick={handleAccountAction}
+            aria-label={isSignedIn ? `Account: ${accountLabel}` : 'Sign In'}
             className={`w-11 h-11 rounded-xl border flex items-center justify-center cursor-pointer ${
               isConnected
                 ? 'bg-emerald-500/15 border-[#00E676]/60 text-[#00E676]'
+                : isSignedIn
+                ? 'bg-violet-500/15 border-[#A855F7]/60 text-[#D8B4FE]'
                 : 'bg-cyan-500/12 border-[#00F2FE]/50 text-[#00F2FE]'
             }`}
           >
-            <span
-              className={`w-2.5 h-2.5 rounded-full ${
-                isConnected ? 'bg-[#00E676]' : 'bg-[#00F2FE]'
-              }`}
-            />
+            {isSignedIn ? <User className="w-4 h-4" /> : <LogIn className="w-4 h-4" />}
           </button>
         </div>
 
-        {/* 5-Tab Navigation Links */}
+        {/* 4-Tab Navigation Links */}
         <nav
           className="flex-1 px-2.5 lg:px-3 py-4 space-y-1.5 overflow-y-auto"
           aria-label="Primary navigation"
@@ -253,6 +245,9 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
+            const showSettingsQueueBadge = item.id === 'settings' && activeQueueCount > 0;
+            const showSettingsUpdateDot =
+              item.id === 'settings' && hasAppUpdate && !showSettingsQueueBadge;
             return (
               <button
                 key={item.id}
@@ -273,12 +268,15 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
                   <Icon
                     className={`w-5 h-5 ${isActive ? item.accentClass : 'text-current'}`}
                   />
-                  {item.id === 'queue' && activeQueueCount > 0 && (
-                    <span className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#00F2FE] text-slate-950 text-[9px] font-mono-tech font-bold flex items-center justify-center">
+                  {showSettingsQueueBadge && (
+                    <span
+                      title={`${activeQueueCount} active download${activeQueueCount === 1 ? '' : 's'} in Settings → Queue`}
+                      className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#00F2FE] text-slate-950 text-[9px] font-mono-tech font-bold flex items-center justify-center shadow-[0_0_8px_rgba(0,242,254,0.75)]"
+                    >
                       {activeQueueCount}
                     </span>
                   )}
-                  {item.id === 'settings' && hasAppUpdate && (
+                  {showSettingsUpdateDot && (
                     <span
                       title="App update available"
                       className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-[#00F2FE] shadow-[0_0_8px_#00F2FE]"
@@ -344,19 +342,19 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
               : 'bg-[#F4F6FB]/80 dark:bg-[#0B0D17]/80 backdrop-blur-xl border-b border-slate-900/[0.06] dark:border-white/[0.06]'
           }`}
         >
-          <div className="h-[56px] px-4 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
+          <div className="h-[52px] px-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0 shrink-0">
               <img
                 src="/nocturne-logo.png"
                 alt="Nocturne"
                 className="w-8 h-8 object-contain shrink-0 drop-shadow-[0_0_10px_rgba(0,242,254,0.45)]"
               />
-              <span className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+              <span className="text-base font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
                 Nocturne
               </span>
             </div>
 
-            {renderStatusPill(false)}
+            {renderAccountButton(false)}
           </div>
         </header>
 
@@ -370,33 +368,38 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
         </main>
       </div>
 
-      {/* GLOBAL FLOATING MINI-PLAYER & EXPANDABLE MODAL (ALL 5 TABS) */}
+      {/* GLOBAL FLOATING MINI-PLAYER & EXPANDABLE MODAL (ALL 4 TABS) */}
       {showFloatingMiniPlayer && activeAudioTrack && (
         <FloatingAudioPlayer
           track={activeAudioTrack}
           player={audioPlayer}
           connectionMode={connectionMode}
+          liveAudioDurationSec={audioLiveDurationSec}
           onTogglePlay={onToggleAudioPlay}
           onSeek={onAudioSeek}
           onSkip={onAudioSkip}
           onChangeRate={onAudioChangeRate}
           onSetSleepTimer={onAudioSetSleepTimer}
           onSelectChapter={onAudioSelectChapter}
+          onStepChapter={onAudioStepChapter}
           onTogglePinOffline={onTogglePinOffline}
           onDownloadForOffline={onDownloadForOffline}
           onRemoveDownloadKeepInLibrary={onRemoveDownloadKeepInLibrary}
         />
       )}
 
-      {/* MOBILE FLOATING 5-TAB TRANSLUCENT GLASS BOTTOM BAR (< 768px) */}
+      {/* MOBILE EDGE-TO-EDGE 4-TAB GLASS BOTTOM BAR (< 768px) */}
       <nav
-        className="md:hidden fixed bottom-nav-safe left-2.5 right-2.5 z-40 rounded-2xl bg-white/92 dark:bg-[#161B36]/92 backdrop-blur-xl border border-slate-200 dark:border-[#2D3359] shadow-[0_12px_36px_rgba(0,0,0,0.45)] px-1"
+        className="md:hidden fixed bottom-nav-safe z-40 bg-white/95 dark:bg-[#101428]/95 backdrop-blur-xl border-t border-slate-200/90 dark:border-[#242B4D] shadow-[0_-8px_28px_rgba(0,0,0,0.32)]"
         aria-label="Mobile bottom navigation"
       >
-        <div className="grid grid-cols-5 items-center h-[60px]">
+        <div className="grid grid-cols-4 items-center h-[54px] pt-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
+            const showSettingsQueueBadge = item.id === 'settings' && activeQueueCount > 0;
+            const showSettingsUpdateDot =
+              item.id === 'settings' && hasAppUpdate && !showSettingsQueueBadge;
             return (
               <button
                 key={item.id}
@@ -417,12 +420,13 @@ export const NavigationShell: React.FC<NavigationShellProps> = ({
                         : 'text-slate-500 dark:text-slate-400'
                     }`}
                   />
-                  {item.id === 'queue' && activeQueueCount > 0 && (
-                    <span className="absolute -top-1.5 -right-2 min-w-[15px] h-[15px] px-0.5 rounded-full bg-[#00F2FE] text-slate-950 text-[9px] font-mono-tech font-bold flex items-center justify-center">
-                      {activeQueueCount}
-                    </span>
+                  {showSettingsQueueBadge && (
+                    <span
+                      title={`${activeQueueCount} active download${activeQueueCount === 1 ? '' : 's'} in Settings → Queue`}
+                      className="absolute -top-1 -right-1.5 w-2.5 h-2.5 rounded-full bg-[#00F2FE] shadow-[0_0_8px_#00F2FE] animate-pulse"
+                    />
                   )}
-                  {item.id === 'settings' && hasAppUpdate && (
+                  {showSettingsUpdateDot && (
                     <span
                       title="App update available"
                       className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-[#00F2FE] shadow-[0_0_8px_#00F2FE]"
