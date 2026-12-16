@@ -16,7 +16,7 @@ export const GITHUB_REPO = 'ryandezall-afk/nocturne';
 export const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
 export const RELEASE_DOWNLOAD_PREFIX = `https://github.com/${GITHUB_REPO}/releases/download/`;
 export const CURRENT_APP_VERSION: string =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.11';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.12';
 
 const AUTO_CHECK_STORAGE_KEY = 'nocturne_last_update_check_v1';
 const AUTO_CHECK_THROTTLE_MS = 6 * 60 * 60 * 1000; // 6 hours

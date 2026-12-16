@@ -169,6 +169,54 @@ export async function getVaultBlob(id: string): Promise<Blob | null> {
   }
 }
 
+export function audioChapterBlobKey(bookId: string, chapterIndex: number): string {
+  return `${bookId}::ch::${chapterIndex}`;
+}
+
+export async function saveAudioChapterBlobs(
+  bookId: string,
+  tracks: Array<{ chapterIndex: number; blob: Blob; format: FileFormat }>
+): Promise<void> {
+  if (tracks.length === 0) return;
+  const db = await openVaultDb();
+  const tx = db.transaction(STORE_BLOBS, 'readwrite');
+  const store = tx.objectStore(STORE_BLOBS);
+  const now = Date.now();
+  for (const t of tracks) {
+    store.put({
+      id: audioChapterBlobKey(bookId, t.chapterIndex),
+      blob: t.blob,
+      mimeType: t.blob.type || 'audio/mpeg',
+      sizeBytes: t.blob.size,
+      format: t.format,
+      kind: 'audiobook',
+      updatedAt: now,
+    } satisfies VaultBlobRecord);
+  }
+  await txDone(tx);
+}
+
+export async function getAudioChapterBlob(
+  bookId: string,
+  chapterIndex: number
+): Promise<Blob | null> {
+  const chBlob = await getVaultBlob(audioChapterBlobKey(bookId, chapterIndex));
+  if (chBlob) return chBlob;
+  if (chapterIndex === 0) {
+    return getVaultBlob(bookId);
+  }
+  return null;
+}
+
+async function listChapterBlobKeysForBook(db: IDBDatabase, bookId: string): Promise<string[]> {
+  const prefix = `${bookId}::ch::`;
+  const readTx = db.transaction(STORE_BLOBS, 'readonly');
+  const keys = await reqPromise<IDBValidKey[]>(readTx.objectStore(STORE_BLOBS).getAllKeys());
+  return (keys || [])
+    .map((k) => String(k))
+    .filter((k) => k.startsWith(prefix));
+}
+
 export async function getVaultCoverUrl(id: string): Promise<string | null> {
   try {
     const db = await openVaultDb();
@@ -183,9 +231,13 @@ export async function getVaultCoverUrl(id: string): Promise<string | null> {
 export async function deleteVaultBook(id: string): Promise<void> {
   try {
     const db = await openVaultDb();
+    const chapterKeys = await listChapterBlobKeysForBook(db, id);
     const tx = db.transaction([STORE_BOOKS, STORE_BLOBS, STORE_COVERS], 'readwrite');
     tx.objectStore(STORE_BOOKS).delete(id);
     tx.objectStore(STORE_BLOBS).delete(id);
+    for (const ck of chapterKeys) {
+      tx.objectStore(STORE_BLOBS).delete(ck);
+    }
     tx.objectStore(STORE_COVERS).delete(id);
     await txDone(tx);
   } catch {
@@ -200,11 +252,15 @@ export async function deleteVaultBook(id: string): Promise<void> {
 export async function deleteVaultBlobOnly(id: string): Promise<void> {
   try {
     const db = await openVaultDb();
+    const chapterKeys = await listChapterBlobKeysForBook(db, id);
     const readTx = db.transaction(STORE_BOOKS, 'readonly');
     const existing = await reqPromise<LibraryBook | undefined>(readTx.objectStore(STORE_BOOKS).get(id));
 
     const tx = db.transaction([STORE_BLOBS, STORE_BOOKS], 'readwrite');
     tx.objectStore(STORE_BLOBS).delete(id);
+    for (const ck of chapterKeys) {
+      tx.objectStore(STORE_BLOBS).delete(ck);
+    }
     if (existing) {
       tx.objectStore(STORE_BOOKS).put({
         ...existing,

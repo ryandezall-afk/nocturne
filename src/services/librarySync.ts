@@ -58,11 +58,20 @@ export function createStreamLibraryBook(
     !isAudio &&
     (item.kind === 'manga' || chosenFormat === 'CBZ' || chosenFormat === 'CBR');
   const sourceId = release?.sourceId ?? item.sourceId;
-  const sourceUrl =
+  const rawSourceUrl =
     release?.downloadUrl ||
     release?.audioRssUrl ||
     item.downloadUrl ||
     undefined;
+  const isUnplayableAudioPage =
+    isAudio &&
+    Boolean(
+      rawSourceUrl &&
+        (/archive\.org\/details\//i.test(rawSourceUrl) ||
+          /librivox\.org\/rss\//i.test(rawSourceUrl))
+    );
+  const sourceUrl = isUnplayableAudioPage ? release?.audioRssUrl : rawSourceUrl;
+  const streamUrl = isUnplayableAudioPage ? undefined : rawSourceUrl;
   const now = Date.now();
 
   return {
@@ -92,7 +101,7 @@ export function createStreamLibraryBook(
     updatedAt: now,
     sourceId,
     sourceUrl,
-    streamUrl: sourceUrl,
+    streamUrl,
     serviceSource:
       sourceId === 'mangadex' || item.mangadexMangaId ? 'mangadex' : 'direct',
     mangadexMangaId: item.mangadexMangaId,

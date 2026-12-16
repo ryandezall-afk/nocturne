@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { BookmarkItem, ChapterProgressEntry, HighlightItem, LibraryBook } from '../types/nocturne';
 import { OFFLINE_DICTIONARY } from '../data/mockData';
-import { getVaultBlob } from '../services/localVault';
+import { getBookBlobWithDeviceFallback } from '../services/deviceFolder';
 import { parseEpubBlob } from '../services/archiveParser';
 import {
   fetchAdapterChapterHtml,
@@ -268,8 +268,8 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
     setPdfBlobUrl(null);
     void (async () => {
       try {
-        // 1. Prefer locally downloaded vault file if present
-        const blob = await getVaultBlob(book.id);
+        // 1. Prefer locally downloaded vault file (or Documents/Nocturne fallback) if present
+        const blob = await getBookBlobWithDeviceFallback(book);
         if (blob) {
           const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
           const isPdf =

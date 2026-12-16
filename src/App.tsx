@@ -30,6 +30,7 @@ import {
   discoverService,
   executeDirectDownload,
   executeServerDownload,
+  fetchAdapterChapters,
   fetchAudiobookshelfPlayback,
   libraryService,
   loadPersistedLocalSources,
@@ -42,8 +43,9 @@ import {
   clearVaultCategory,
   deleteVaultBlobOnly,
   deleteVaultBook,
-  getVaultBlob,
+  getAudioChapterBlob,
 } from './services/localVault';
+import { readDeviceFileAsBlob } from './services/deviceFolder';
 import {
   createStreamLibraryBook,
   deleteLibraryItemCompletely,
@@ -658,13 +660,15 @@ export default function App() {
       return;
     }
 
-    if (loadedAudioIdRef.current === activeAudioTrack.id) {
+    const chIdx = Math.max(0, (activeAudioTrack.currentChapter ?? 1) - 1);
+    const trackLoadKey = `${activeAudioTrack.id}::${chIdx + 1}`;
+    if (loadedAudioIdRef.current === trackLoadKey) {
       return;
     }
 
     let cancelled = false;
     let createdObjUrl: string | null = null;
-    loadedAudioIdRef.current = activeAudioTrack.id;
+    loadedAudioIdRef.current = trackLoadKey;
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -672,21 +676,31 @@ export default function App() {
     }
 
     void (async () => {
-      let srcUrl: string | null = activeAudioTrack.streamUrl ?? null;
+      const isUnplayablePageUrl = (u?: string | null) =>
+        Boolean(u && (/archive\.org\/details\//i.test(u) || /librivox\.org\/rss\//i.test(u)));
+      const chapterStreamUrl = activeAudioTrack.audioChapters?.[chIdx]?.streamUrl;
+      let srcUrl: string | null =
+        chapterStreamUrl ||
+        (!isUnplayablePageUrl(activeAudioTrack.streamUrl) ? activeAudioTrack.streamUrl ?? null : null);
 
-      // 1. Prefer local IndexedDB blob if cached locally (writes 0 bytes when streaming)
-      const vaultBlob = await getVaultBlob(activeAudioTrack.id);
+      // 1. Prefer local IndexedDB chapter blob (or Documents/Nocturne fallback for track 0)
+      let vaultBlob = await getAudioChapterBlob(activeAudioTrack.id, chIdx);
+      if (!vaultBlob && chIdx === 0 && activeAudioTrack.localFilePath) {
+        vaultBlob = await readDeviceFileAsBlob(
+          activeAudioTrack.localFilePath,
+          activeAudioTrack.format
+        );
+      }
       if (vaultBlob) {
         createdObjUrl = URL.createObjectURL(vaultBlob);
         srcUrl = createdObjUrl;
       } else if (
         activeAudioTrack.audioRssUrl &&
-        (!srcUrl || srcUrl === activeAudioTrack.audioRssUrl || srcUrl.includes('/rss/'))
+        (!srcUrl || !activeAudioTrack.audioChapters?.length)
       ) {
         // 2. Direct zero-storage LibriVox RSS chapter stream
         const lv = await resolveLibriVoxTracks(activeAudioTrack.audioRssUrl);
         if (lv && !cancelled) {
-          const chIdx = Math.max(0, (activeAudioTrack.currentChapter ?? 1) - 1);
           srcUrl = lv.tracks[chIdx]?.streamUrl || lv.firstUrl;
           const patchTrack = (b: LibraryBook): LibraryBook =>
             b.id === activeAudioTrack.id
@@ -700,37 +714,79 @@ export default function App() {
           setLibrary((prev) => prev.map(patchTrack));
           setEphemeralAudioBook((prev) => (prev ? patchTrack(prev) : null));
         }
-      } else if (!srcUrl && activeAudioTrack.archiveIdentifier) {
-        // 3. Direct zero-storage Internet Archive audio stream
-        const archiveUrl = await resolveArchiveDownloadUrl(
-          activeAudioTrack.archiveIdentifier,
-          activeAudioTrack.format
-        );
-        if (archiveUrl && !cancelled) {
-          srcUrl = archiveUrl;
+      } else if (
+        !srcUrl &&
+        (activeAudioTrack.archiveIdentifier ||
+          activeAudioTrack.sourceId === 'internet-archive-audio' ||
+          activeAudioTrack.sourceId === 'librivox')
+      ) {
+        // 3. Direct zero-storage Internet Archive / LibriVox-IA audio chapter stream
+        const adapterChapters = await fetchAdapterChapters(activeAudioTrack).catch(() => []);
+        if (adapterChapters.length > 0 && !cancelled) {
+          const mappedTracks = adapterChapters
+            .filter((c) => Boolean(c.audioUrl || c.url))
+            .map((c, idx) => ({
+              id: c.id || `ia-ch-${idx + 1}`,
+              title: c.title || `Chapter ${idx + 1}`,
+              start: 0,
+              end: 0,
+              streamUrl: (c.audioUrl || c.url)!,
+            }));
+          if (mappedTracks.length > 0) {
+            srcUrl = mappedTracks[chIdx]?.streamUrl || mappedTracks[0].streamUrl;
+            const patchTrack = (b: LibraryBook): LibraryBook =>
+              b.id === activeAudioTrack.id
+                ? {
+                    ...b,
+                    streamUrl: srcUrl ?? b.streamUrl,
+                    audioChapters: mappedTracks,
+                    totalChapters: mappedTracks.length,
+                  }
+                : b;
+            setLibrary((prev) => prev.map(patchTrack));
+            setEphemeralAudioBook((prev) => (prev ? patchTrack(prev) : null));
+          }
+        }
+        if (!srcUrl && activeAudioTrack.archiveIdentifier) {
+          const archiveUrl = await resolveArchiveDownloadUrl(
+            activeAudioTrack.archiveIdentifier,
+            activeAudioTrack.format
+          );
+          if (archiveUrl && !cancelled) {
+            srcUrl = archiveUrl;
+          }
         }
       } else if (!srcUrl && activeAudioTrack.audiobookshelfItemId) {
         // 4. Fetch Audiobookshelf stream URL (with stream_token & HTTP Range seeking)
         const playback = await fetchAudiobookshelfPlayback(activeAudioTrack.audiobookshelfItemId);
         srcUrl = playback.streamUrl;
         if (!cancelled && (playback.chapters.length > 0 || playback.durationSeconds)) {
-          setLibrary((prev) =>
-            prev.map((b) =>
-              b.id === activeAudioTrack.id
-                ? {
-                    ...b,
-                    streamUrl: srcUrl ?? b.streamUrl,
-                    audioChapters: playback.chapters.length > 0 ? playback.chapters : b.audioChapters,
-                    totalChapters: playback.chapters.length > 0 ? playback.chapters.length : b.totalChapters,
-                    durationSeconds: playback.durationSeconds ?? b.durationSeconds,
-                  }
-                : b
-            )
-          );
+          const patchAbs = (b: LibraryBook): LibraryBook =>
+            b.id === activeAudioTrack.id
+              ? {
+                  ...b,
+                  streamUrl: srcUrl ?? b.streamUrl,
+                  audioChapters: playback.chapters.length > 0 ? playback.chapters : b.audioChapters,
+                  totalChapters: playback.chapters.length > 0 ? playback.chapters.length : b.totalChapters,
+                  durationSeconds: playback.durationSeconds ?? b.durationSeconds,
+                }
+              : b;
+          setLibrary((prev) => prev.map(patchAbs));
+          setEphemeralAudioBook((prev) => (prev ? patchAbs(prev) : null));
         }
       }
 
-      if (cancelled || !srcUrl) return;
+      if (cancelled || !srcUrl) {
+        if (!cancelled && audioPlayerRef.current.isPlaying) {
+          setAudioPlayer((p) => ({ ...p, isPlaying: false }));
+          pushToast({
+            message: 'Audio stream unavailable',
+            detail: 'Could not resolve a playable audio track for this title.',
+            tone: 'amber',
+          });
+        }
+        return;
+      }
 
       if (srcUrl.includes('.m3u8') && Hls.isSupported()) {
         const hls = new Hls();
@@ -771,7 +827,7 @@ export default function App() {
         URL.revokeObjectURL(createdObjUrl);
       }
     };
-  }, [activeAudioTrack?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeAudioTrack?.id, activeAudioTrack?.currentChapter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Sync play/pause & playbackRate with real <audio>
   useEffect(() => {
@@ -945,25 +1001,43 @@ export default function App() {
       }
 
       if (transition.nextStreamUrl) {
+        const nextChNum = transition.updatedBook.currentChapter ?? 1;
+        loadedAudioIdRef.current = `${bookId}::${nextChNum}`;
         setAudioLiveDurationSec(undefined);
-        audio.src = transition.nextStreamUrl;
-        audio.currentTime = 0;
-        audio.playbackRate = audioPlayerRef.current.playbackRate;
-        void audio.play().catch(() => {
-          setAudioPlayer((p) => ({ ...p, isPlaying: false }));
+        void getAudioChapterBlob(bookId, Math.max(0, nextChNum - 1)).then((nextBlob) => {
+          if (audioPlayerRef.current.activeBookId !== bookId) return;
+          audio.src = nextBlob ? URL.createObjectURL(nextBlob) : transition.nextStreamUrl!;
+          audio.currentTime = 0;
+          audio.playbackRate = audioPlayerRef.current.playbackRate;
+          void audio.play().catch(() => {
+            setAudioPlayer((p) => ({ ...p, isPlaying: false }));
+          });
         });
       } else {
         setAudioPlayer((p) => ({ ...p, isPlaying: false }));
       }
     };
 
+    const onError = () => {
+      if (audioPlayerRef.current.isPlaying) {
+        setAudioPlayer((p) => ({ ...p, isPlaying: false }));
+        pushToast({
+          message: 'Audio playback failed',
+          detail: 'Unable to load audio stream.',
+          tone: 'amber',
+        });
+      }
+    };
+
     audio.addEventListener('durationchange', onDurationChange);
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('ended', onEnded);
+    audio.addEventListener('error', onError);
     return () => {
       audio.removeEventListener('durationchange', onDurationChange);
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('error', onError);
     };
   }, [audioPlayer.activeBookId, scheduleProgressCloudSync, pushToast]);
 
@@ -1956,6 +2030,16 @@ export default function App() {
 
   // Flip an ☁️ Online Library/Audio item to 📱 Offline by downloading it locally
   const handleDownloadForOffline = (book: LibraryBook) => {
+    const rawUrl = book.sourceUrl || book.streamUrl;
+    const cleanDownloadUrl =
+      rawUrl && /archive\.org\/details\//i.test(rawUrl) ? undefined : rawUrl;
+    const resolvedForeignId =
+      book.archiveIdentifier ||
+      book.mangadexMangaId ||
+      book.id.replace(
+        /^(?:vault-|stream-)?(?:ia-audio-|ia-text-|librivox-ia-|librivox-|gutenberg-|ol-|se-|ws-)?/,
+        ''
+      );
     const syntheticRelease: SourceReleaseOption = {
       id: `rel-offline-${book.id}`,
       sourceId: book.sourceId || book.serviceSource || 'direct',
@@ -1966,7 +2050,7 @@ export default function App() {
       sizeMb: book.sizeMb,
       durationLabel: book.durationLabel,
       isDirect: true,
-      downloadUrl: book.sourceUrl || book.streamUrl,
+      downloadUrl: cleanDownloadUrl,
       mangadexChapterId: book.mangadexChapterId,
       audioRssUrl: book.audioRssUrl,
       archiveIdentifier: book.archiveIdentifier,
@@ -1987,8 +2071,9 @@ export default function App() {
       seeds: 0,
       coverTheme: book.coverTheme,
       coverImageUrl: book.coverImageUrl,
-      downloadUrl: book.sourceUrl || book.streamUrl,
+      downloadUrl: cleanDownloadUrl,
       mangadexMangaId: book.mangadexMangaId,
+      foreignBookId: resolvedForeignId,
       synopsis: book.synopsis,
       year: book.year,
       releases: [syntheticRelease],
@@ -2031,10 +2116,13 @@ export default function App() {
           prev.map((b) =>
             b.id === book.id
               ? toggleBookToOffline(b, {
+                  format: savedBook.format,
                   sizeMb: savedBook.sizeMb,
                   sizeLabel: savedBook.sizeLabel,
                   coverImageUrl: savedBook.coverImageUrl || b.coverImageUrl,
                   durationSeconds: savedBook.durationSeconds ?? b.durationSeconds,
+                  totalChapters: savedBook.totalChapters ?? b.totalChapters,
+                  audioChapters: savedBook.audioChapters ?? b.audioChapters,
                   localFilePath: savedBook.localFilePath,
                 })
               : b

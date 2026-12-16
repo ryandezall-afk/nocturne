@@ -26,6 +26,7 @@ import {
 import {
   backfillVaultCovers,
   listVaultBooks,
+  saveAudioChapterBlobs,
   saveVaultBook,
   getVaultStorageBreakdown,
 } from './localVault';
@@ -1912,7 +1913,13 @@ function buildPseudoSourceResultFromBook(book: LibraryBook): SourceSearchResult 
     coverUrl: book.coverImageUrl,
     pageUrl: book.sourceUrl || book.streamUrl,
     downloadUrl: book.streamUrl || book.sourceUrl,
-    externalId: book.mangadexMangaId || book.archiveIdentifier || book.id.replace(/^(?:vault-|stream-)?[a-z0-9-]+?-/, ''),
+    externalId:
+      book.mangadexMangaId ||
+      book.archiveIdentifier ||
+      book.id.replace(
+        /^(?:vault-|stream-)?(?:ia-audio-|ia-text-|librivox-ia-|librivox-|gutenberg-|ol-|se-|ws-)?/,
+        ''
+      ),
     audioRssUrl: book.audioRssUrl,
   };
 }
@@ -2723,6 +2730,9 @@ export async function executeDirectDownload(
   let resolvedStreamUrl: string | undefined;
   let resolvedDurationSec: number | undefined;
   let resolvedTotalChapters: number | undefined;
+  let resolvedAudioChapters: LibraryBook['audioChapters'];
+  let downloadedChapterBlobs: Array<{ chapterIndex: number; blob: Blob; format: FileFormat }> = [];
+  let totalDownloadedBytes = 0;
 
   const activeSourceId = release?.sourceId || item.sourceId;
   const builtinAdapter = getBuiltinAdapter(activeSourceId);
@@ -2882,13 +2892,106 @@ export async function executeDirectDownload(
     const errors: string[] = [];
     for (const candidate of candidates) {
       if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const candFormat = candidate.format;
+      let candFormat = candidate.format;
       let url = candidate.downloadUrl;
       let downloadHeaders: Record<string, string> | undefined;
 
       try {
-        // Resolve direct binary URL via dedicated built-in adapter (Standard Ebooks token, Wikisource UA, IA/OpenLibrary metadata, LibriVox RSS)
+        // Resolve multi-chapter audiobook tracks when available
         const candAdapter = getBuiltinAdapter(candidate.sourceId);
+        if (item.kind === 'audiobook' && (candidate.audioRssUrl || candAdapter?.getChapters)) {
+          options.onProgress(4, 0.2, 'Resolving audiobook chapters...');
+          let audioTracks: Array<{ id: string; title: string; start: number; end: number; streamUrl: string }> = [];
+          if (candidate.audioRssUrl) {
+            const rss = await resolveLibriVoxTracks(candidate.audioRssUrl, options.signal);
+            if (rss?.tracks.length) audioTracks = rss.tracks;
+          }
+          if (audioTracks.length === 0 && candAdapter?.getChapters) {
+            const chs = await candAdapter
+              .getChapters(
+                {
+                  id: item.id,
+                  sourceId: candAdapter.id,
+                  sourceName: candAdapter.name,
+                  title: item.title,
+                  author: item.author,
+                  category: 'audiobooks',
+                  kind: 'audiobook',
+                  format: candFormat,
+                  downloadUrl: url,
+                  pageUrl: url,
+                  externalId:
+                    candidate.archiveIdentifier ||
+                    item.foreignBookId ||
+                    item.id.replace(/^(?:vault-|stream-)?(?:ia-audio-|librivox-ia-|librivox-)?/, ''),
+                  audioRssUrl: candidate.audioRssUrl,
+                },
+                options.signal
+              )
+              .catch(() => []);
+            audioTracks = chs
+              .filter((c) => Boolean(c.audioUrl || c.url))
+              .map((c, idx) => ({
+                id: c.id || `ch-${idx + 1}`,
+                title: c.title || `Chapter ${idx + 1}`,
+                start: 0,
+                end: 0,
+                streamUrl: (c.audioUrl || c.url)!,
+              }));
+          }
+
+          if (audioTracks.length > 1) {
+            const cappedTracks = audioTracks.slice(0, 60);
+            const chapterBlobs: Array<{ chapterIndex: number; blob: Blob; format: FileFormat }> = [];
+            const started = performance.now();
+            let bytesSum = 0;
+
+            for (let ti = 0; ti < cappedTracks.length; ti += 1) {
+              if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+              const tr = cappedTracks[ti];
+              const trFmt: FileFormat = tr.streamUrl.toLowerCase().endsWith('.m4b') ? 'M4B' : 'MP3';
+              let trRef: string | undefined;
+              try {
+                trRef = `${new URL(tr.streamUrl).origin}/`;
+              } catch {
+                trRef = undefined;
+              }
+              const trRes = await sourceFetch(tr.streamUrl, {
+                signal: options.signal,
+                referer: trRef,
+                accept: '*/*',
+                timeoutMs: 60000,
+              });
+              if (!trRes.ok) {
+                throw new Error(`${candidate.sourceName} (Ch. ${ti + 1}): HTTP ${trRes.status}`);
+              }
+              const trCt = trRes.headers.get('content-type') || 'audio/mpeg';
+              const trBlob = await trRes.blob();
+              const trVal = await validateDownloadedBlob(trBlob, trCt, trFmt);
+              if (!trVal.valid) {
+                throw new Error(`${candidate.sourceName} (Ch. ${ti + 1}): ${trVal.reason}`);
+              }
+              bytesSum += trBlob.size;
+              chapterBlobs.push({ chapterIndex: ti, blob: trBlob, format: trFmt });
+              const pct = Math.min(98, Math.round(((ti + 1) / cappedTracks.length) * 90) + 5);
+              const elapsedSec = Math.max(0.2, (performance.now() - started) / 1000);
+              const speedMbps = +((bytesSum / (1024 * 1024)) / elapsedSec).toFixed(2);
+              options.onProgress(pct, speedMbps, `Track ${ti + 1}/${cappedTracks.length}`);
+            }
+
+            downloadedChapterBlobs = chapterBlobs;
+            resolvedAudioChapters = cappedTracks;
+            resolvedTotalChapters = cappedTracks.length;
+            resolvedStreamUrl = cappedTracks[0].streamUrl;
+            totalDownloadedBytes = bytesSum;
+            blob = chapterBlobs[0].blob;
+            format = chapterBlobs[0].format;
+            options.onProgress(100, 0, 'Saved');
+            break;
+          }
+        }
+
+        // Resolve direct binary URL via dedicated built-in adapter (Standard Ebooks token, Wikisource UA, IA/OpenLibrary metadata, LibriVox RSS)
         if (candAdapter?.getDownloadUrl) {
           options.onProgress(5, 0.2, `Resolving ${candAdapter.name} download...`);
           const resolved = await candAdapter.getDownloadUrl(
@@ -2903,7 +3006,10 @@ export async function executeDirectDownload(
               format: candFormat,
               downloadUrl: url,
               pageUrl: url,
-              externalId: candidate.archiveIdentifier || item.foreignBookId,
+              externalId:
+                candidate.archiveIdentifier ||
+                item.foreignBookId ||
+                item.id.replace(/^(?:vault-|stream-)?(?:ia-audio-|ia-text-|librivox-ia-|librivox-|gutenberg-|ol-|se-|ws-)?/, ''),
               audioRssUrl: candidate.audioRssUrl,
             },
             options.signal
@@ -2911,6 +3017,19 @@ export async function executeDirectDownload(
           if (resolved.url) {
             url = resolved.url;
             downloadHeaders = resolved.headers;
+            if (resolved.format) {
+              const upperFmt = resolved.format.toUpperCase();
+              if (
+                upperFmt === 'EPUB' ||
+                upperFmt === 'PDF' ||
+                upperFmt === 'M4B' ||
+                upperFmt === 'MP3' ||
+                upperFmt === 'CBZ' ||
+                upperFmt === 'CBR'
+              ) {
+                candFormat = upperFmt;
+              }
+            }
             if (item.kind === 'audiobook') resolvedStreamUrl = resolved.url;
           }
         }
@@ -3040,7 +3159,7 @@ export async function executeDirectDownload(
     }
   }
 
-  const sizeMb = +(blob.size / (1024 * 1024)).toFixed(2);
+  const sizeMb = +((totalDownloadedBytes > 0 ? totalDownloadedBytes : blob.size) / (1024 * 1024)).toFixed(2);
   let chapters: LibraryBook['chapters'];
   let totalChapters: number | undefined = resolvedTotalChapters;
   let title = item.title;
@@ -3111,6 +3230,7 @@ export async function executeDirectDownload(
     addedAt: Date.now(),
     updatedAt: Date.now(),
     chapters,
+    audioChapters: resolvedAudioChapters,
     mangadexMangaId: item.mangadexMangaId,
     mangadexChapterId: release?.mangadexChapterId,
     serviceSource: item.sourceId === 'mangadex' ? 'mangadex' : 'local',
@@ -3122,6 +3242,9 @@ export async function executeDirectDownload(
   }
 
   await saveVaultBook(savedBook, blob, coverDataUrl?.startsWith('data:') ? coverDataUrl : undefined);
+  if (downloadedChapterBlobs.length > 0) {
+    await saveAudioChapterBlobs(savedBook.id, downloadedChapterBlobs);
+  }
   return savedBook;
 }
 

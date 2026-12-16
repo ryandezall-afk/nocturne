@@ -65,6 +65,25 @@ export function mapSourceResultToDiscoverItem(
     r.sizeLabel ||
     (isManga ? 'Stream / CBZ' : `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb} MB`);
 
+  const isHtmlDetailsUrl = (u?: string) =>
+    Boolean(u && /archive\.org\/details\//i.test(u));
+  const resolvedDownloadUrl = isAudio
+    ? r.downloadUrl && !isHtmlDetailsUrl(r.downloadUrl)
+      ? r.downloadUrl
+      : undefined
+    : r.downloadUrl || r.pageUrl;
+  const resolvedArchiveId =
+    r.sourceId === 'internet-archive-texts' ||
+    r.sourceId === 'internet-archive-audio' ||
+    r.sourceId === 'open-library' ||
+    (r.sourceId === 'librivox' &&
+      Boolean(r.externalId) &&
+      (r.id.startsWith('librivox-ia-') ||
+        isHtmlDetailsUrl(r.pageUrl) ||
+        !/^\d+$/.test(r.externalId!)))
+      ? r.externalId
+      : undefined;
+
   const primaryRelease: SourceReleaseOption = {
     id: `rel-${r.id}-0`,
     sourceId: source.id,
@@ -81,14 +100,9 @@ export function mapSourceResultToDiscoverItem(
         : isManga
           ? 'Live Manga Stream / CBZ'
           : `${source.protocol} Direct`,
-    downloadUrl: r.downloadUrl || r.pageUrl,
+    downloadUrl: resolvedDownloadUrl,
     audioRssUrl: r.audioRssUrl,
-    archiveIdentifier:
-      r.sourceId === 'internet-archive-texts' ||
-      r.sourceId === 'internet-archive-audio' ||
-      r.sourceId === 'open-library'
-        ? r.externalId
-        : undefined,
+    archiveIdentifier: resolvedArchiveId,
   };
 
   const releases: SourceReleaseOption[] = [primaryRelease];
@@ -125,7 +139,7 @@ export function mapSourceResultToDiscoverItem(
     seeds: 0,
     coverTheme: pickCoverTheme(r.title),
     coverImageUrl: r.coverUrl,
-    downloadUrl: r.downloadUrl || r.pageUrl,
+    downloadUrl: resolvedDownloadUrl,
     mangadexMangaId: r.sourceId === 'mangadex' ? r.externalId : undefined,
     foreignBookId: r.externalId,
     synopsis: r.synopsis || `Available via ${source.name}.`,

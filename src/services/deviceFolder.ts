@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isNativeTauriApp } from '../lib/platform';
 import type { FileFormat, LibraryBook } from '../types/nocturne';
-import { saveVaultBook } from './localVault';
+import { getVaultBlob, saveVaultBook } from './localVault';
 import { toggleBookToOffline } from './librarySync';
 
 export interface ScannedDeviceFile {
@@ -171,4 +171,19 @@ export async function relinkDeviceFolderFiles(
   }
 
   return { updatedLibrary: nextLib, relinkedCount, importedCount };
+}
+
+/**
+ * Loads a book's local binary Blob from IndexedDB, falling back to `Documents/Nocturne`
+ * on Tauri native if `localFilePath` is set and IndexedDB was evicted.
+ */
+export async function getBookBlobWithDeviceFallback(
+  book: Pick<LibraryBook, 'id' | 'localFilePath' | 'format'>
+): Promise<Blob | null> {
+  const vaultBlob = await getVaultBlob(book.id);
+  if (vaultBlob) return vaultBlob;
+  if (book.localFilePath) {
+    return await readDeviceFileAsBlob(book.localFilePath, book.format);
+  }
+  return null;
 }

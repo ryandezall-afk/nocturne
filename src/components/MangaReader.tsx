@@ -20,7 +20,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { BookmarkItem, ChapterProgressEntry, LibraryBook, MangaPageSpec } from '../types/nocturne';
-import { getVaultBlob } from '../services/localVault';
+import { getBookBlobWithDeviceFallback } from '../services/deviceFolder';
 import { extractCbzPageUrls } from '../services/archiveParser';
 import { fetchImageAsBlobUrl, SourceHttpError } from '../services/sources/http';
 import {
@@ -568,7 +568,7 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
 
     void (async () => {
       try {
-        const blob = await getVaultBlob(book.id);
+        const blob = await getBookBlobWithDeviceFallback(book);
         if (blob) {
           const urls = await extractCbzPageUrls(blob);
           createdCbzObjectUrls.push(...urls);

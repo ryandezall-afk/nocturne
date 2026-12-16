@@ -1,7 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type { DiscoverItem, SourceReleaseOption } from '../types/nocturne';
+import type { DiscoverItem, SearchSource, SourceReleaseOption } from '../types/nocturne';
 import type { NocturneLibraryItem } from '../lib/ecosystem-core/types';
+import { mapSourceResultToDiscoverItem } from './directSearch';
 import {
   cloudRowToLibraryBook,
   createStreamLibraryBook,
@@ -234,5 +235,61 @@ describe('librarySync Delete from Library cleanup', () => {
     assert.deepEqual(cloudDeletedIds, []);
     assert.equal(res.vaultDeleted, true);
     assert.equal(res.cloudDeleted, false);
+  });
+});
+
+describe('audiobook streaming metadata resolution', () => {
+  it('omits HTML archive.org/details and RSS URLs from streamUrl while keeping archiveIdentifier & audioRssUrl', () => {
+    const lvSource: SearchSource = {
+      id: 'librivox',
+      name: 'LibriVox',
+      subtitle: 'Public Domain Audiobooks',
+      tier: 'direct',
+      priority: 1,
+      protocol: 'API',
+      url: 'https://librivox.org/api/feed/audiobooks',
+      enabled: true,
+      mediaTypes: ['audiobooks'],
+      status: 'online',
+      latencyMs: 120,
+    };
+
+    const lvDiscover = mapSourceResultToDiscoverItem(
+      {
+        id: 'librivox-ia-sherlock_holmes',
+        sourceId: 'librivox',
+        sourceName: 'LibriVox',
+        title: 'The Adventures of Sherlock Holmes',
+        author: 'Arthur Conan Doyle',
+        category: 'audiobooks',
+        kind: 'audiobook',
+        format: 'MP3',
+        externalId: 'sherlock_holmes_librivox',
+        pageUrl: 'https://archive.org/details/sherlock_holmes_librivox',
+        audioRssUrl: 'https://librivox.org/rss/456',
+      },
+      lvSource
+    );
+
+    assert.equal(lvDiscover.releases?.[0]?.archiveIdentifier, 'sherlock_holmes_librivox');
+    assert.equal(lvDiscover.releases?.[0]?.downloadUrl, undefined);
+
+    const streamBook = createStreamLibraryBook(lvDiscover, lvDiscover.releases?.[0]);
+    assert.equal(streamBook.kind, 'audiobook');
+    assert.equal(streamBook.streamUrl, undefined);
+    assert.equal(streamBook.audioRssUrl, 'https://librivox.org/rss/456');
+    assert.equal(streamBook.archiveIdentifier, 'sherlock_holmes_librivox');
+
+    const rawHtmlAudioBook = createStreamLibraryBook(
+      {
+        ...lvDiscover,
+        downloadUrl: 'https://archive.org/details/sherlock_holmes_librivox',
+      },
+      {
+        ...lvDiscover.releases![0],
+        downloadUrl: 'https://archive.org/details/sherlock_holmes_librivox',
+      }
+    );
+    assert.equal(rawHtmlAudioBook.streamUrl, undefined);
   });
 });
