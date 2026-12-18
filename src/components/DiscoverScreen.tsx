@@ -37,10 +37,15 @@ import {
   SourceCoverageBreakdown,
   SourceCoverageItem,
   SourceReleaseOption,
+  SourceResolutionSnapshot,
   SourceSearchStatus,
 } from '../types/nocturne';
 import { fetchMangaDexChapterList } from '../services/api';
 import { formatNumberRanges } from '../services/searchGrouping';
+import {
+  evaluateDiscoverItemSmartPick,
+  type DiscoverSmartPickEvaluation,
+} from '../services/smartPick';
 import { BookCover } from './BookCover';
 import { SeriesDetailModal } from './SeriesDetailModal';
 
@@ -75,6 +80,11 @@ interface DiscoverScreenProps {
     entries: Array<{ item: DiscoverItem; release: SourceReleaseOption }>,
     seriesTitle: string
   ) => void;
+  onSmartImportSeries?: (
+    item: DiscoverItem,
+    cachedSnapshot?: SourceResolutionSnapshot
+  ) => Promise<void>;
+  onAddSmartImportedBook?: (book: LibraryBook, summaryToast?: string) => void;
   onOpenConnectModal: () => void;
   onManageSources: () => void;
   onNavigateTab: (target: 'settings:queue' | 'library') => void;
@@ -134,194 +144,6 @@ function getMediaTypeMeta(item: DiscoverItem) {
   };
 }
 
-interface SmartPickEvaluation {
-  bestRelease: SourceReleaseOption;
-  bestSourceId: string;
-  allOptions: SourceReleaseOption[];
-  visibleBreakdowns: SourceCoverageBreakdown[];
-  routedTarget: QueueOrigin;
-  requiresServerConnect: boolean;
-  reasonSummary: string;
-}
-
-function evaluateSmartPick(
-  item: DiscoverItem,
-  sourcesById: Map<string, SearchSource>,
-  isConnected: boolean,
-  rules: SmartRoutingRules
-): SmartPickEvaluation | null {
-  const baseReleases: SourceReleaseOption[] =
-    item.releases && item.releases.length > 0
-      ? item.releases
-      : [
-          {
-            id: `fallback-${item.id}`,
-            sourceId: item.sourceId,
-            sourceName: item.sourceName,
-            sourceTier: item.sourceTier,
-            format: item.format,
-            sizeLabel: item.sizeLabel,
-            sizeMb: item.sizeMb,
-            durationLabel: item.durationLabel,
-            seeds: item.sourceTier === 'server' ? item.seeds : undefined,
-            isDirect: item.sourceTier === 'direct',
-            vpnProtected: item.sourceTier === 'server',
-          },
-        ];
-
-  // Filter releases against enabled sources (keep server options visible in standalone so users can connect)
-  const visibleOptions = baseReleases.filter((rel) => {
-    const src = sourcesById.get(rel.sourceId);
-    if (!src) return true;
-    if (rel.sourceTier === 'direct') return src.enabled;
-    return isConnected ? src.enabled : true;
-  });
-
-  if (visibleOptions.length === 0) return null;
-
-  const rawBreakdowns: SourceCoverageBreakdown[] =
-    item.sourceBreakdowns && item.sourceBreakdowns.length > 0
-      ? item.sourceBreakdowns
-      : [
-          {
-            sourceId: item.sourceId,
-            sourceName: item.sourceName,
-            sourceTier: item.sourceTier,
-            protocolBadge: item.sourceTier === 'server' ? 'VPN Torrent' : 'Direct',
-            itemCount: 1,
-            unit: item.kind === 'manga' ? 'chapters' : 'books',
-            coverageLabel:
-              item.kind === 'manga'
-                ? 'Live Chapters'
-                : item.kind === 'audiobook'
-                  ? '1 Audiobook'
-                  : '1 Book',
-            bestFormat: item.format,
-            items: [
-              {
-                id: item.id,
-                title: item.title,
-                format: item.format,
-                sizeLabel: item.sizeLabel,
-                sizeMb: item.sizeMb,
-                durationLabel: item.durationLabel,
-                release: visibleOptions[0],
-                discoverItem: item,
-              },
-            ],
-            mangadexMangaId: item.mangadexMangaId,
-            chaptersLoaded: !item.mangadexMangaId,
-          },
-        ];
-
-  const visibleBreakdowns = rawBreakdowns.filter((bd) => {
-    const src = sourcesById.get(bd.sourceId);
-    if (!src) return true;
-    if (bd.sourceTier === 'direct') return src.enabled;
-    return isConnected ? src.enabled : true;
-  });
-
-  const completenessBySource = new Map(
-    visibleBreakdowns.map((bd) => [bd.sourceId, bd.itemCount])
-  );
-
-  // Actionable options for Smart Pick right now
-  const actionable = isConnected
-    ? visibleOptions
-    : visibleOptions.filter((r) => r.sourceTier === 'direct');
-
-  const pool = actionable.length > 0 ? actionable : visibleOptions;
-  const requiresServerConnect = !isConnected && actionable.length === 0;
-
-  // Respect minimum torrent seeds if at least one candidate satisfies it
-  const healthyPool = pool.filter(
-    (r) => r.isDirect || (r.seeds ?? 0) >= rules.minTorrentSeeds
-  );
-  const candidates = healthyPool.length > 0 ? healthyPool : pool;
-
-  const scoreRelease = (rel: SourceReleaseOption): number => {
-    let score = 0;
-    const src = sourcesById.get(rel.sourceId);
-
-    // 0. Completeness weight (highest book/chapter count wins)
-    const count = completenessBySource.get(rel.sourceId) ?? 1;
-    score += Math.min(180, count * 18);
-
-    // 1. Format preference weight
-    if (item.kind === 'audiobook') {
-      if (rel.format === rules.preferredAudioFormat) score += 120;
-    } else if (item.kind === 'book' || item.kind === 'series') {
-      if (
-        rules.preferredBookFormat !== 'ANY' &&
-        rel.format === rules.preferredBookFormat
-      ) {
-        score += 120;
-      }
-    } else if (item.kind === 'manga') {
-      if (rel.format === 'CBZ') score += 60;
-    }
-
-    // 2. Mode & connected preference weight
-    if (isConnected) {
-      if (rules.connectedPreference === 'server-torrents') {
-        score += rel.sourceTier === 'server' ? 95 : 25;
-      } else {
-        score += rel.sourceTier === 'direct' ? 95 : 25;
-      }
-    } else {
-      score += rel.sourceTier === 'direct' ? 140 : 0;
-    }
-
-    // 3. Source priority tie-breaker (priority 1 gets highest boost)
-    const prio = src?.priority ?? 10;
-    score += Math.max(0, 45 - prio * 6);
-
-    // 4. Seed / VPN quality bonus
-    if (rel.vpnProtected) score += 10;
-    if (rel.seeds) score += Math.min(25, Math.round(rel.seeds / 10));
-
-    return score;
-  };
-
-  const sortedAll = [...visibleOptions].sort(
-    (a, b) => scoreRelease(b) - scoreRelease(a)
-  );
-  const bestRelease = [...candidates].sort(
-    (a, b) => scoreRelease(b) - scoreRelease(a)
-  )[0];
-
-  const routedTarget: QueueOrigin =
-    bestRelease.sourceTier === 'server' ? 'server' : 'device';
-
-  const bestBd = visibleBreakdowns.find((b) => b.sourceId === bestRelease.sourceId);
-  const reasonParts: string[] = [];
-  if (bestBd && bestBd.itemCount > 1) {
-    reasonParts.push(bestBd.coverageLabel);
-  }
-  if (bestRelease.isDirect) {
-    reasonParts.push(`Direct ${bestRelease.format}`);
-    if (!bestBd || bestBd.itemCount <= 1) reasonParts.push(bestRelease.sizeLabel);
-  } else {
-    reasonParts.push(bestRelease.format);
-    if (bestRelease.seeds !== undefined) {
-      reasonParts.push(`${bestRelease.seeds} Seeds`);
-    }
-    if (bestRelease.vpnProtected) {
-      reasonParts.push('VPN');
-    }
-  }
-
-  return {
-    bestRelease,
-    bestSourceId: bestRelease.sourceId,
-    allOptions: sortedAll,
-    visibleBreakdowns,
-    routedTarget,
-    requiresServerConnect,
-    reasonSummary: `${bestRelease.sourceName} (${reasonParts.join(' · ')})`,
-  };
-}
-
 export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   connectionMode,
   isLoading,
@@ -342,6 +164,8 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   onStreamItem,
   onAddToLibrary,
   onAddSeriesToLibrary,
+  onSmartImportSeries,
+  onAddSmartImportedBook,
   onOpenConnectModal,
   onManageSources,
   onNavigateTab,
@@ -356,6 +180,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   const [secondaryOpen, setSecondaryOpen] = useState(false);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [expandedSourceRows, setExpandedSourceRows] = useState<Record<string, boolean>>({});
+  const [smartImportingIds, setSmartImportingIds] = useState<Record<string, boolean>>({});
   const [lazyMangaMap, setLazyMangaMap] = useState<
     Record<
       string,
@@ -456,7 +281,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
             if (!isAudioLike) return null;
           }
         }
-        const evaluation = evaluateSmartPick(
+        const evaluation = evaluateDiscoverItemSmartPick(
           item,
           sourcesById,
           isConnected,
@@ -466,7 +291,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         return { item, evaluation };
       })
       .filter(
-        (entry): entry is { item: DiscoverItem; evaluation: SmartPickEvaluation } =>
+        (entry): entry is { item: DiscoverItem; evaluation: DiscoverSmartPickEvaluation } =>
           entry !== null
       );
   }, [catalog, isConnected, kindFilter, smartRouting, sourcesById]);
@@ -763,25 +588,6 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
           <p className="text-sm text-slate-600 dark:text-slate-400">
             Unified smart search across direct mirrors and VPN-protected indexers
           </p>
-        </div>
-        <div className="flex items-center gap-2 text-xs font-mono-tech text-cyan-600 dark:text-[#00F2FE]">
-          {isSearching && pendingSourcesCount > 0 ? (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-500/12 dark:bg-[#00F2FE]/12 border border-cyan-500/35 dark:border-[#00F2FE]/35">
-              <Loader2 className="w-3 h-3 animate-spin" />
-              <span>
-                {evaluatedResults.length > 0
-                  ? `${evaluatedResults.length} found · Searching ${pendingSourcesCount} more source${pendingSourcesCount === 1 ? '' : 's'}...`
-                  : `Searching ${pendingSourcesCount} source${pendingSourcesCount === 1 ? '' : 's'}...`}
-              </span>
-            </span>
-          ) : isSearching ? (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-500/12 dark:bg-[#00F2FE]/12 border border-cyan-500/35 dark:border-[#00F2FE]/35">
-              <Loader2 className="w-3 h-3 animate-spin" />
-              <span>Searching live sources...</span>
-            </span>
-          ) : (
-            <span>{evaluatedResults.length} live matches</span>
-          )}
         </div>
       </div>
 
@@ -1278,24 +1084,61 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                 </div>
 
                 {item.isCatalogOnly ? (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedDetailItem(item)}
-                    className={`w-full min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-[13px] font-bold flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition-transform ${
-                      isSeries
-                        ? 'grad-violet text-white shadow-[0_6px_20px_rgba(127,0,255,0.28)]'
-                        : 'grad-cyan text-slate-950 shadow-[0_6px_20px_rgba(0,242,254,0.22)]'
-                    }`}
-                  >
-                    <Zap className="w-4 h-4" />
-                    <span>
-                      {isSeries
-                        ? `Find Sources (${item.seriesBooks?.length ?? item.bestItemCount ?? ''} Books)`
-                        : item.kind === 'manga'
-                          ? 'View Platforms & Chapters'
-                          : 'Find Sources & Formats'}
-                    </span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDetailItem(item)}
+                      className={`flex-1 min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-[13px] font-bold flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.985] transition-transform ${
+                        isSeries
+                          ? 'grad-violet text-white shadow-[0_6px_20px_rgba(127,0,255,0.28)]'
+                          : 'grad-cyan text-slate-950 shadow-[0_6px_20px_rgba(0,242,254,0.22)]'
+                      }`}
+                    >
+                      <Search className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {isSeries
+                          ? `Sources (${item.seriesBooks?.length ?? item.bestItemCount ?? ''} Books)`
+                          : item.kind === 'manga'
+                            ? 'Sources & Chapters'
+                            : 'Find Sources'}
+                      </span>
+                    </button>
+
+                    {onSmartImportSeries && (isSeries || item.kind === 'manga' || item.isLightNovel) && (
+                      status.state === 'library' ? (
+                        <button
+                          type="button"
+                          onClick={() => onNavigateTab('library')}
+                          className="min-h-[42px] px-3 py-2 rounded-xl border border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-[#00E676] text-xs font-bold flex items-center justify-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>In Library</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={Boolean(smartImportingIds[item.id])}
+                          onClick={async () => {
+                            setSmartImportingIds((prev) => ({ ...prev, [item.id]: true }));
+                            try {
+                              await onSmartImportSeries(item);
+                            } finally {
+                              setSmartImportingIds((prev) => ({ ...prev, [item.id]: false }));
+                            }
+                          }}
+                          title="Resolve best source, fill missing chapters automatically, and add Online to Library"
+                          className="min-h-[42px] px-3 py-2 rounded-xl border border-cyan-500/60 bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/22 text-xs font-bold flex items-center justify-center gap-1 shrink-0 cursor-pointer disabled:opacity-60"
+                        >
+                          {smartImportingIds[item.id] ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Zap className="w-3.5 h-3.5 fill-current" />
+                          )}
+                          <span>{smartImportingIds[item.id] ? 'Importing...' : 'Smart Import'}</span>
+                        </button>
+                      )
+                    )}
+                  </div>
                 ) : (
                   <>
                 {/* Smart Pick Attribution Strip */}
@@ -1761,6 +1604,8 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         onStreamItem={onStreamItem}
         onAddToLibrary={onAddToLibrary}
         onAddSeriesToLibrary={onAddSeriesToLibrary}
+        onSmartImportSeries={onSmartImportSeries}
+        onAddSmartImportedBook={onAddSmartImportedBook}
         onOpenConnectModal={onOpenConnectModal}
       />
     </div>

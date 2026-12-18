@@ -10,6 +10,10 @@
     {
       "identifier": "http:default",
       "allow": [
+        { "url": "https://www.googleapis.com/**" },
+        { "url": "https://books.google.com/**" },
+        { "url": "https://itunes.apple.com/**" },
+        { "url": "https://*.mzstatic.com/**" },
         { "url": "https://**" },
         { "url": "http://**" },
         { "url": "https://*:*/*" },

@@ -20,6 +20,7 @@ import {
 import { BookmarkItem, ChapterProgressEntry, HighlightItem, LibraryBook } from '../types/nocturne';
 import { OFFLINE_DICTIONARY } from '../data/mockData';
 import { getBookBlobWithDeviceFallback } from '../services/deviceFolder';
+import { getChapterBlob } from '../services/localVault';
 import { parseEpubBlob } from '../services/archiveParser';
 import {
   fetchAdapterChapterHtml,
@@ -307,18 +308,26 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
           return;
         }
 
-        // 2. Built-in Web Novel adapter streaming (ReadNovelFull, Tapas Novels, Syosetu)
+        // 2. Built-in Web Novel adapter streaming (supports multi-source seriesChapters & per-chapter offline blobs)
+        const hasSeriesChapters = Boolean(book.seriesChapters && book.seriesChapters.length > 0);
         const novelAdapter = book.sourceId ? getBuiltinAdapter(book.sourceId) : undefined;
         if (
-          novelAdapter &&
-          novelAdapter.category === 'novels' &&
-          novelAdapter.getChapterHtml
+          hasSeriesChapters ||
+          (novelAdapter && novelAdapter.category === 'novels' && novelAdapter.getChapterHtml)
         ) {
           const requestedUrl = (activeStreamUrl || '').trim();
-          const chs =
-            remoteNovelChapters.length > 0
+          const chs: SourceChapter[] = hasSeriesChapters
+            ? book.seriesChapters!.map((sc) => ({
+                id: sc.id,
+                sourceId: sc.sourceId || book.sourceId || 'direct',
+                title: sc.title,
+                chapterNumber:
+                  sc.chapterNumber !== undefined ? String(sc.chapterNumber) : undefined,
+                url: sc.chapterUrl || '',
+              }))
+            : remoteNovelChapters.length > 0
               ? remoteNovelChapters
-              : novelAdapter.getChapters
+              : novelAdapter?.getChapters
                 ? await fetchAdapterChapters(book).catch(() => [])
                 : [];
           if (chs.length > 0) {
@@ -326,7 +335,7 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
               ? chs.findIndex(
                   (c) =>
                     c.url === requestedUrl ||
-                    c.url.replace(/\/+$/, '') === requestedUrl.replace(/\/+$/, '') ||
+                    (c.url && c.url.replace(/\/+$/, '') === requestedUrl.replace(/\/+$/, '')) ||
                     (book.lastReadChapterId && c.id === book.lastReadChapterId)
                 )
               : book.lastReadChapterId
@@ -334,8 +343,39 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                 : -1;
             const activeChIdx = matchedIdx >= 0 ? matchedIdx : 0;
             const activeCh = chs[activeChIdx] ?? chs[0];
-            const loaded = await fetchAdapterChapterHtml(novelAdapter.id, activeCh);
-            if (!cancelled) {
+
+            // Prefer offline chapter blob from localVault if downloaded
+            const offlineChBlob = await getChapterBlob(book.id, activeCh.id);
+            let loaded: { title: string; paragraphs: string[]; html?: string } | null = null;
+            if (offlineChBlob) {
+              try {
+                const parsedJson = JSON.parse(await offlineChBlob.text()) as {
+                  title?: string;
+                  paragraphs?: string[];
+                  html?: string;
+                };
+                loaded = {
+                  title: parsedJson.title || activeCh.title,
+                  paragraphs: parsedJson.paragraphs ?? [],
+                  html: parsedJson.html,
+                };
+              } catch {
+                loaded = null;
+              }
+            }
+
+            if (!loaded) {
+              const chapterAdapterId = activeCh.sourceId || novelAdapter?.id || book.sourceId;
+              const chapterAdapter = chapterAdapterId ? getBuiltinAdapter(chapterAdapterId) : undefined;
+              if (chapterAdapter?.getChapterHtml && activeCh.url) {
+                loaded = await fetchAdapterChapterHtml(chapterAdapter.id, activeCh);
+              } else if (activeCh.url) {
+                const live = await streamHtmlChapter(activeCh.url);
+                loaded = { title: live.title, paragraphs: live.paragraphs };
+              }
+            }
+
+            if (loaded && !cancelled) {
               setRemoteNovelChapters(chs);
               setActiveRemoteChapterIdx(activeChIdx);
               setActiveChapterIdx(0);
@@ -355,11 +395,11 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
                     }
                   : null
               );
+              return;
             }
-            return;
           }
 
-          if (requestedUrl && /^https?:\/\//i.test(requestedUrl)) {
+          if (novelAdapter && requestedUrl && /^https?:\/\//i.test(requestedUrl)) {
             const loaded = await fetchAdapterChapterHtml(novelAdapter.id, {
               id: book.id,
               sourceId: novelAdapter.id,

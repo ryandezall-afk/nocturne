@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Clock,
   Download,
+  Filter,
   Layers,
   Loader2,
   Lock,
@@ -15,9 +16,11 @@ import {
   Shield,
   Star,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   BookSourceMatch,
+  ChapterItemClassification,
   ConnectionMode,
   DiscoverItem,
   LibraryBook,
@@ -25,13 +28,59 @@ import type {
   QueueOrigin,
   ResolvedSourceEntry,
   SearchSource,
+  SeriesChapterEntry,
   SmartRoutingRules,
+  SourceDiagnosticBadge,
   SourceReleaseOption,
   SourceResolutionSnapshot,
 } from '../types/nocturne';
 import { normalizeKey } from '../services/searchGrouping';
-import { pickSmartSource, resolveSourcesForItem } from '../services/sourceResolver';
+import {
+  applyOfficialSeriesMetadata,
+  enrichBookSeriesMetadata,
+} from '../services/seriesMetadata';
+import {
+  buildSmartImportedLibraryBook,
+  detectMissingChapters,
+  smartCompleteSeriesChapters,
+  sortSeriesChaptersNaturally,
+  sourceEntryToSeriesChapters,
+  type MissingChaptersReport,
+} from '../services/seriesCompletion';
+import { evaluateResolvedSources } from '../services/smartPick';
+import { resolveSourcesForItem } from '../services/sourceResolver';
 import { BookCover } from './BookCover';
+import { MissingChaptersModal } from './MissingChaptersModal';
+
+function getDiagnosticBadgeClass(tone: SourceDiagnosticBadge['tone']): string {
+  switch (tone) {
+    case 'positive':
+      return 'bg-emerald-500/12 dark:bg-[#00E676]/12 text-emerald-700 dark:text-[#00E676] border-emerald-500/35';
+    case 'warning':
+      return 'bg-amber-500/12 dark:bg-amber-400/12 text-amber-700 dark:text-amber-300 border-amber-500/40';
+    case 'danger':
+      return 'bg-rose-500/12 dark:bg-rose-400/15 text-rose-700 dark:text-rose-300 border-rose-500/40';
+    default:
+      return 'bg-slate-200/70 dark:bg-[#192040] text-slate-700 dark:text-slate-300 border-slate-300/70 dark:border-[#2C3560]';
+  }
+}
+
+function getChapterRoleBadgeClass(role: ChapterItemClassification['role'], skipRecommended: boolean): string {
+  switch (role) {
+    case 'main':
+      return 'bg-emerald-500/10 text-emerald-700 dark:text-[#00E676] border-emerald-500/35';
+    case 'split-part':
+      return skipRecommended
+        ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/35'
+        : 'bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] border-cyan-500/35';
+    case 'duplicate':
+      return 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/40';
+    case 'extra':
+      return 'bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] border-violet-500/40';
+    case 'spinoff':
+      return 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/40';
+  }
+}
 
 interface SeriesDetailModalProps {
   item: DiscoverItem | null;
@@ -57,6 +106,11 @@ interface SeriesDetailModalProps {
     entries: Array<{ item: DiscoverItem; release: SourceReleaseOption }>,
     seriesTitle: string
   ) => void;
+  onSmartImportSeries?: (
+    item: DiscoverItem,
+    cachedSnapshot?: SourceResolutionSnapshot
+  ) => Promise<void>;
+  onAddSmartImportedBook?: (book: LibraryBook, summaryToast?: string) => void;
   onOpenConnectModal: () => void;
 }
 
@@ -73,31 +127,63 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
   onStreamItem,
   onAddToLibrary,
   onAddSeriesToLibrary,
+  onSmartImportSeries,
+  onAddSmartImportedBook,
   onOpenConnectModal,
 }) => {
   const isConnected = connectionMode === 'connected';
   const [snapshot, setSnapshot] = useState<SourceResolutionSnapshot | null>(null);
+  const [enrichedItem, setEnrichedItem] = useState<DiscoverItem | null>(item);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
   const [expandedBookKey, setExpandedBookKey] = useState<string | null>(null);
   const [showUnavailable, setShowUnavailable] = useState(false);
+  const [hideBloat, setHideBloat] = useState(false);
+  const [isSmartImporting, setIsSmartImporting] = useState(false);
+  const [missingPromptState, setMissingPromptState] = useState<{
+    open: boolean;
+    report: MissingChaptersReport | null;
+    primarySource: ResolvedSourceEntry | null;
+    primaryChapters: SeriesChapterEntry[];
+  }>({
+    open: false,
+    report: null,
+    primarySource: null,
+    primaryChapters: [],
+  });
+
+  const sourcesById = useMemo(
+    () => new Map(sources.map((s) => [s.id, s])),
+    [sources]
+  );
 
   useEffect(() => {
     if (!item) {
       setSnapshot(null);
+      setEnrichedItem(null);
       setSelectedSourceId(null);
       setExpandedBookKey(null);
       setShowUnavailable(false);
+      setHideBloat(false);
       return;
     }
 
     const controller = new AbortController();
+    setEnrichedItem(item);
     setSelectedSourceId(null);
     setShowUnavailable(false);
+    setHideBloat(false);
     if (item.seriesBooks && item.seriesBooks.length > 0) {
       setExpandedBookKey(normalizeKey(item.seriesBooks[0].title));
     } else {
       setExpandedBookKey(null);
     }
+
+    // Non-blocking official book-series count enrichment (Wikidata / Hardcover / Open Library)
+    void enrichBookSeriesMetadata(item, { signal: controller.signal }).then((meta) => {
+      if (meta && !controller.signal.aborted) {
+        setEnrichedItem((prev) => (prev ? applyOfficialSeriesMetadata(prev, meta) : prev));
+      }
+    });
 
     void resolveSourcesForItem(item, {
       sources,
@@ -115,31 +201,59 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
     };
   }, [item, sources, isConnected]);
 
+  const activeItem = enrichedItem ?? item;
   const resolvedSources = snapshot?.sources ?? [];
 
-  const smartPick = useMemo(
+  const smartPickResult = useMemo(
     () =>
-      item
-        ? pickSmartSource(resolvedSources, smartRouting, isConnected, item.kind)
+      activeItem
+        ? evaluateResolvedSources(resolvedSources, {
+            rules: smartRouting,
+            isConnected,
+            itemKind: activeItem.kind,
+            item: activeItem,
+            sourcesById,
+          })
         : null,
-    [item, resolvedSources, smartRouting, isConnected]
+    [activeItem, resolvedSources, smartRouting, isConnected, sourcesById]
   );
+
+  const smartPick = smartPickResult?.winner ?? null;
+  const displaySources = smartPickResult?.rankedSources ?? resolvedSources;
 
   // Auto-select Smart Pick source as soon as it appears, unless user picked another
   const activeSource: ResolvedSourceEntry | null = useMemo(() => {
     if (selectedSourceId) {
-      const found = resolvedSources.find((s) => s.sourceId === selectedSourceId);
+      const found = displaySources.find((s) => s.sourceId === selectedSourceId);
       if (found) return found;
     }
-    return smartPick ?? resolvedSources[0] ?? null;
-  }, [selectedSourceId, resolvedSources, smartPick]);
+    return smartPick ?? displaySources[0] ?? null;
+  }, [selectedSourceId, displaySources, smartPick]);
 
-  if (!item) return null;
+  if (!item || !activeItem) return null;
+
+  const activeEvaluation = activeSource
+    ? smartPickResult?.evaluationsBySourceId[activeSource.sourceId]
+    : undefined;
+  const activeSkippableCount = activeSource
+    ? activeSource.items.filter(
+        (ci) => activeEvaluation?.itemClassifications[ci.id]?.skipRecommended
+      ).length
+    : 0;
+  const activeHasMessiness =
+    activeSkippableCount > 0 || (activeEvaluation?.health.splitPartCount ?? 0) > 0;
+  const displayedChapterItems = activeSource
+    ? hideBloat
+      ? activeSource.items.filter(
+          (ci) => !activeEvaluation?.itemClassifications[ci.id]?.skipRecommended
+        )
+      : activeSource.items
+    : [];
 
   const isChapterBased =
-    item.kind === 'manga' || Boolean(item.isLightNovel);
+    activeItem.kind === 'manga' || Boolean(activeItem.isLightNovel);
   const isBookSeries =
-    !isChapterBased && Boolean(item.seriesBooks && item.seriesBooks.length > 1);
+    !isChapterBased && Boolean(activeItem.seriesBooks && activeItem.seriesBooks.length > 1);
 
   const isInLibrary = (title: string) =>
     library.some((b) => b.title.trim().toLowerCase() === title.trim().toLowerCase());
@@ -240,9 +354,26 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                     <span>Series</span>
                   </span>
                 )}
-                {item.status && (
+                {activeItem.status && (
                   <span className="px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] border border-cyan-500/35">
-                    {item.status}
+                    {activeItem.status}
+                  </span>
+                )}
+                {smartPickResult?.officialTargetCount && (
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold bg-emerald-500/12 text-emerald-700 dark:text-[#00E676] border border-emerald-500/35"
+                    title={
+                      activeItem.officialCountSource
+                        ? `Verified via ${activeItem.officialCountSource}`
+                        : 'Official canonical count'
+                    }
+                  >
+                    Official: {smartPickResult.officialTargetCount}{' '}
+                    {smartPickResult.officialTargetUnit === 'chapters'
+                      ? 'Ch.'
+                      : smartPickResult.officialTargetUnit === 'volumes'
+                        ? 'Vols'
+                        : 'Books'}
                   </span>
                 )}
                 {item.year > 0 && (
@@ -267,40 +398,110 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                 {item.synopsis}
               </p>
 
-              {/* Quick Top-Level Library Action */}
+              {/* Quick Top-Level Library Action + One-Tap Smart Import */}
               <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                {isInLibrary(item.title) ? (
+                {isInLibrary(activeItem.title) ? (
                   <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/12 border border-emerald-500/40 text-emerald-700 dark:text-[#00E676] text-[11px] font-semibold">
                     <CheckCircle2 className="w-3 h-3" />
                     <span>In Library</span>
                   </span>
-                ) : onAddToLibrary && activeSource ? (
-                  <button
-                    type="button"
-                    onClick={() => onAddToLibrary(item, activeSource.bestRelease)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-violet-500/45 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/20 text-[11px] font-semibold cursor-pointer"
-                  >
-                    <BookmarkPlus className="w-3 h-3" />
-                    <span>Add to Library</span>
-                  </button>
-                ) : null}
+                ) : (
+                  <>
+                    {onSmartImportSeries && (isChapterBased || activeItem.isSeriesGroup) && (
+                      <button
+                        type="button"
+                        disabled={isSmartImporting}
+                        onClick={async () => {
+                          setIsSmartImporting(true);
+                          try {
+                            await onSmartImportSeries(
+                              activeItem,
+                              snapshot?.status === 'done' ? snapshot : undefined
+                            );
+                          } finally {
+                            setIsSmartImporting(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg grad-cyan text-slate-950 text-[11px] font-bold cursor-pointer disabled:opacity-60 shadow-[0_4px_14px_rgba(0,242,254,0.25)]"
+                      >
+                        {isSmartImporting ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Zap className="w-3 h-3 fill-current" />
+                        )}
+                        <span>{isSmartImporting ? 'Importing...' : 'Smart Import'}</span>
+                      </button>
+                    )}
+                    {onAddToLibrary && activeSource && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isChapterBased && onAddSmartImportedBook) {
+                            const evalInfo = smartPickResult?.evaluationsBySourceId[activeSource.sourceId];
+                            const primaryChs = sourceEntryToSeriesChapters(activeSource, {
+                              classifications: evalInfo?.itemClassifications,
+                              seriesTitle: activeItem.title,
+                            });
+                            const missingReport = detectMissingChapters({
+                              primaryChapters: primaryChs,
+                              officialTotalChapters:
+                                smartPickResult?.officialTargetCount ??
+                                activeItem.officialChapterCount ??
+                                activeItem.totalChapters,
+                              allResolvedSources: displaySources,
+                              smartPickResult,
+                            });
+                            if (missingReport.missingCount > 0) {
+                              setMissingPromptState({
+                                open: true,
+                                report: missingReport,
+                                primarySource: activeSource,
+                                primaryChapters: primaryChs,
+                              });
+                              return;
+                            }
+                            const onlineBook = buildSmartImportedLibraryBook({
+                              item: activeItem,
+                              primarySource: activeSource,
+                              mergedChapters: primaryChs,
+                              officialTotalChapters:
+                                smartPickResult?.officialTargetCount ?? activeItem.totalChapters,
+                            });
+                            onAddSmartImportedBook(
+                              onlineBook,
+                              `Added ${activeItem.title} (${primaryChs.length} ch) from ${activeSource.sourceName}`
+                            );
+                            return;
+                          }
+                          onAddToLibrary(activeItem, activeSource.bestRelease);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-violet-500/45 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/20 text-[11px] font-semibold cursor-pointer"
+                      >
+                        <BookmarkPlus className="w-3 h-3" />
+                        <span>Add to Library</span>
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
             </div>
           </div>
 
           {/* Series Coverage Summary Bar (for Multi-Book & Audiobook Series) */}
-          {isBookSeries && item.seriesBooks && (
+          {isBookSeries && activeItem.seriesBooks && (
             <section className="space-y-2.5">
               <div className="glass-panel rounded-xl p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
-                    Series Coverage ({item.seriesBooks.length} Books)
+                    Series Coverage ({activeItem.officialBookCount ?? activeItem.seriesBooks.length} Books
+                    {activeItem.officialCountVerified ? ' · Verified' : ''})
                   </span>
-                  {onAddSeriesToLibrary && resolvedSources.length > 0 && (
+                  {onAddSeriesToLibrary && displaySources.length > 0 && (
                     <button
                       type="button"
                       onClick={() => {
-                        const entries = item.seriesBooks!
+                        const entries = activeItem.seriesBooks!
+                          .filter((b) => b.isMainLine !== false)
                           .map((b) => {
                             const matches =
                               snapshot?.bookMatchesByTitle[normalizeKey(b.title)] ?? [];
@@ -314,7 +515,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                               e !== null
                           );
                         if (entries.length > 0) {
-                          onAddSeriesToLibrary(entries, item.title);
+                          onAddSeriesToLibrary(entries, activeItem.title);
                         }
                       }}
                       className="px-2 py-0.5 rounded-lg border border-violet-500/45 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] text-[10px] font-semibold cursor-pointer"
@@ -324,15 +525,16 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                   )}
                 </div>
 
-                {resolvedSources.length > 0 ? (
+                {displaySources.length > 0 ? (
                   <div className="flex flex-wrap gap-1">
-                    {resolvedSources.map((src) => {
-                      const matchedCount = item.seriesBooks!.filter((b) =>
+                    {displaySources.map((src) => {
+                      const totalBooks = activeItem.officialBookCount ?? activeItem.seriesBooks!.length;
+                      const matchedCount = activeItem.seriesBooks!.filter((b) =>
                         (snapshot?.bookMatchesByTitle[normalizeKey(b.title)] ?? []).some(
                           (m) => m.sourceId === src.sourceId
                         )
                       ).length;
-                      const displayCount = Math.max(matchedCount, Math.min(src.itemCount, item.seriesBooks!.length));
+                      const displayCount = Math.max(matchedCount, Math.min(src.itemCount, totalBooks));
                       return (
                         <span
                           key={src.sourceId}
@@ -345,7 +547,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-[#00E676]" />
                           <span className="font-semibold">{src.sourceName}:</span>
                           <span>
-                            {displayCount}/{item.seriesBooks!.length} {src.bestFormat}
+                            {displayCount}/{totalBooks} {src.bestFormat}
                           </span>
                         </span>
                       );
@@ -365,7 +567,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                 <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
                   Books in Series
                 </h3>
-                {item.seriesBooks.map((book, idx) => {
+                {activeItem.seriesBooks.map((book, idx) => {
                   const bKey = normalizeKey(book.title);
                   const matches = snapshot?.bookMatchesByTitle[bKey] ?? [];
                   const bestMatch = pickBestBookMatch(matches);
@@ -388,6 +590,11 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                           <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                             {book.title}
                           </span>
+                          {book.role && book.role !== 'main' && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold border border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300 shrink-0 capitalize">
+                              {book.role} · Optional
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span
@@ -534,7 +741,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                 </h3>
               </div>
 
-              {resolvedSources.length === 0 ? (
+              {displaySources.length === 0 ? (
                 <div className="glass-panel rounded-xl p-4 text-center space-y-1.5">
                   {snapshot?.status === 'resolving' ? (
                     <>
@@ -545,20 +752,29 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                     </>
                   ) : (
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      No enabled sources actively have chapters or files for &ldquo;{item.title}&rdquo;.
+                      No enabled sources actively have chapters or files for &ldquo;{activeItem.title}&rdquo;.
                     </p>
                   )}
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  {resolvedSources.map((src) => {
+                  {smartPickResult?.smartPickReason && (
+                    <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-cyan-500/10 dark:bg-[#00F2FE]/10 border border-cyan-500/35 text-[11px] font-mono-tech text-cyan-800 dark:text-[#00F2FE]">
+                      <Star className="w-3 h-3 fill-current shrink-0" />
+                      <span className="truncate">
+                        Smart Pick: {smartPickResult.smartPickReason}
+                      </span>
+                    </div>
+                  )}
+                  {displaySources.map((src) => {
                     const isSmart = smartPick?.sourceId === src.sourceId;
                     const isSelected = activeSource?.sourceId === src.sourceId;
                     const locked = !isConnected && src.sourceTier === 'server';
                     const target = getTarget(src.sourceTier);
+                    const evalInfo = smartPickResult?.evaluationsBySourceId[src.sourceId];
                     const showMatchedTitle =
                       src.matchedTitle &&
-                      normalizeKey(src.matchedTitle) !== normalizeKey(item.title);
+                      normalizeKey(src.matchedTitle) !== normalizeKey(activeItem.title);
 
                     return (
                       <div
@@ -696,6 +912,22 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                             </>
                           )}
                         </div>
+
+                        {/* Row 3: Transparent Content-Health & Quality Diagnostic Badges */}
+                        {evalInfo && evalInfo.reasonBadges.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 pl-3.5 pt-0.5">
+                            {evalInfo.reasonBadges.map((badge, bIdx) => (
+                              <span
+                                key={`${src.sourceId}-badge-${bIdx}`}
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold border ${getDiagnosticBadgeClass(
+                                  badge.tone
+                                )}`}
+                              >
+                                {badge.label}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -705,29 +937,58 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
               {/* Chapter / Track / Release List for Selected Source */}
               {activeSource && activeSource.items.length > 0 && (
                 <div className="space-y-1.5 pt-1">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 font-mono-tech">
                       {activeSource.sourceName} ·{' '}
-                      {item.kind === 'audiobook'
+                      {activeItem.kind === 'audiobook'
                         ? 'Tracks'
                         : isChapterBased
                           ? 'Chapters'
                           : 'Editions'}{' '}
-                      ({activeSource.items.length})
+                      ({displayedChapterItems.length}
+                      {hideBloat && activeSkippableCount > 0
+                        ? ` of ${activeSource.items.length}`
+                        : ''}
+                      )
                     </h4>
+
+                    {activeSkippableCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setHideBloat((prev) => !prev)}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-mono-tech font-semibold border cursor-pointer transition-colors ${
+                          hideBloat
+                            ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-700 dark:text-[#00F2FE]'
+                            : 'bg-white/60 dark:bg-[#12162B] border-slate-200 dark:border-[#22263F] text-slate-600 dark:text-slate-300 hover:border-cyan-500/40'
+                        }`}
+                      >
+                        <Filter className="w-2.5 h-2.5" />
+                        <span>
+                          {hideBloat
+                            ? `Main story only (${activeSkippableCount} hidden)`
+                            : `Hide duplicates & bloat (${activeSkippableCount})`}
+                        </span>
+                      </button>
+                    )}
                   </div>
 
                   <div className="rounded-xl border border-slate-200/80 dark:border-[#22263F] bg-slate-50/70 dark:bg-[#080B19]/80 divide-y divide-slate-200/60 dark:divide-[#1B203A] max-h-64 overflow-y-auto">
-                    {activeSource.items.map((ci) => {
+                    {displayedChapterItems.map((ci) => {
                       const saved = isInLibrary(ci.discoverItem.title);
                       const queued = isInQueue(ci.discoverItem.title);
                       const locked = !isConnected && activeSource.sourceTier === 'server';
                       const target = getTarget(activeSource.sourceTier);
+                      const cls =
+                        activeEvaluation?.itemClassifications[ci.id] ?? ci.classification;
+                      const showRoleBadge =
+                        cls && (cls.role !== 'main' || activeHasMessiness);
 
                       return (
                         <div
                           key={ci.id}
-                          className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                          className={`px-3 py-1.5 flex items-center justify-between gap-2 text-xs ${
+                            cls?.skipRecommended ? 'opacity-70' : ''
+                          }`}
                         >
                           <div className="min-w-0 flex-1 flex items-center gap-1.5">
                             {ci.numberLabel && (
@@ -738,6 +999,21 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                             <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
                               {ci.title}
                             </span>
+                            {showRoleBadge && (
+                              <span
+                                title={cls.label}
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold border shrink-0 ${getChapterRoleBadgeClass(
+                                  cls.role,
+                                  cls.skipRecommended
+                                )}`}
+                              >
+                                {cls.skipRecommended && cls.role === 'duplicate'
+                                  ? 'Duplicate · Skip'
+                                  : cls.skipRecommended && (cls.role === 'extra' || cls.role === 'spinoff')
+                                    ? `${cls.shortBadge} · Optional`
+                                    : cls.shortBadge}
+                              </span>
+                            )}
                             <span className="text-[10px] font-mono-tech text-slate-400 shrink-0 hidden sm:inline">
                               · {ci.format}
                               {ci.durationLabel
@@ -844,6 +1120,76 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
           )}
         </div>
       </div>
+
+      {/* Missing Chapters Prompt when importing an incomplete primary source */}
+      {missingPromptState.open &&
+        missingPromptState.report &&
+        missingPromptState.primarySource && (
+          <MissingChaptersModal
+            open={missingPromptState.open}
+            seriesTitle={activeItem.title}
+            primarySourceId={missingPromptState.primarySource.sourceId}
+            primarySourceName={missingPromptState.primarySource.sourceName}
+            missingReport={missingPromptState.report}
+            secondarySources={displaySources}
+            smartPickResult={smartPickResult}
+            isLoadingSources={snapshot?.status === 'resolving'}
+            onSmartImportMissing={() => {
+              const primary = missingPromptState.primarySource!;
+              const completed = smartCompleteSeriesChapters({
+                primaryChapters: missingPromptState.primaryChapters,
+                primarySourceId: primary.sourceId,
+                missingNumbers: missingPromptState.report!.missingNumbers,
+                secondarySources: displaySources,
+                smartPickResult,
+              });
+              const onlineBook = buildSmartImportedLibraryBook({
+                item: activeItem,
+                primarySource: primary,
+                mergedChapters: completed.mergedChapters,
+                officialTotalChapters: missingPromptState.report!.targetTotalChapters,
+              });
+              onAddSmartImportedBook?.(onlineBook, completed.summaryText);
+              setMissingPromptState((prev) => ({ ...prev, open: false }));
+            }}
+            onManualImportChapters={(chosen) => {
+              const primary = missingPromptState.primarySource!;
+              const merged = sortSeriesChaptersNaturally([
+                ...missingPromptState.primaryChapters,
+                ...chosen,
+              ]);
+              const onlineBook = buildSmartImportedLibraryBook({
+                item: activeItem,
+                primarySource: primary,
+                mergedChapters: merged,
+                officialTotalChapters: missingPromptState.report!.targetTotalChapters,
+              });
+              const srcNames = Array.from(new Set(chosen.map((c) => c.sourceName))).join(' & ');
+              onAddSmartImportedBook?.(
+                onlineBook,
+                `Added ${chosen.length} missing ${chosen.length === 1 ? 'chapter' : 'chapters'}${
+                  srcNames ? ` from ${srcNames}` : ''
+                }`
+              );
+              setMissingPromptState((prev) => ({ ...prev, open: false }));
+            }}
+            onKeepAsIs={() => {
+              const primary = missingPromptState.primarySource!;
+              const onlineBook = buildSmartImportedLibraryBook({
+                item: activeItem,
+                primarySource: primary,
+                mergedChapters: missingPromptState.primaryChapters,
+                officialTotalChapters: missingPromptState.report!.targetTotalChapters,
+              });
+              onAddSmartImportedBook?.(
+                onlineBook,
+                `Added ${activeItem.title} (${missingPromptState.primaryChapters.length} ch) from ${primary.sourceName}`
+              );
+              setMissingPromptState((prev) => ({ ...prev, open: false }));
+            }}
+            onClose={() => setMissingPromptState((prev) => ({ ...prev, open: false }))}
+          />
+        )}
     </div>
   );
 };

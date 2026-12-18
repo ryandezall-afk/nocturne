@@ -18,6 +18,13 @@ import { formatNumberRanges, normalizeKey, parseSeriesTitle } from './searchGrou
 import { CloudflareBlockedError } from './sources/http';
 import { getAdapterForSource } from './sources/registry';
 import type { SourceChapter, SourceSearchResult } from './sources/types';
+import {
+  classifySourceItems,
+  evaluateResolvedSources,
+  type SmartPickTargetItem,
+} from './smartPick';
+
+export { classifySourceItems, evaluateResolvedSources } from './smartPick';
 
 export const STAGE2_SOURCE_TIMEOUT_MS = 7500;
 
@@ -234,72 +241,22 @@ export function sortResolvedSources(entries: ResolvedSourceEntry[]): ResolvedSou
 }
 
 /**
- * Evaluates SmartRoutingRules against resolved sources to pick the `★ Smart Pick` source.
+ * Evaluates SmartRoutingRules and content-health metrics against resolved sources
+ * to pick the `★ Smart Pick` source. Delegates to the unified `evaluateResolvedSources` engine.
  */
 export function pickSmartSource(
   entries: ResolvedSourceEntry[],
   rules: SmartRoutingRules,
   isConnected: boolean,
-  itemKind: MediaKind
+  itemKind: MediaKind,
+  item?: SmartPickTargetItem
 ): ResolvedSourceEntry | null {
-  if (entries.length === 0) return null;
-
-  const actionable = isConnected
-    ? entries
-    : entries.filter((e) => e.sourceTier === 'direct');
-  const pool = actionable.length > 0 ? actionable : entries;
-
-  const healthyPool = pool.filter(
-    (e) => e.sourceTier === 'direct' || (e.bestRelease.seeds ?? 0) >= rules.minTorrentSeeds
-  );
-  const candidates = healthyPool.length > 0 ? healthyPool : pool;
-
-  const maxItemCount = Math.max(1, ...candidates.map((c) => c.itemCount));
-
-  const scoreEntry = (entry: ResolvedSourceEntry): number => {
-    let score = 0;
-    // 1. Coverage completeness (most chapters / books wins)
-    score += Math.round((entry.itemCount / maxItemCount) * 300);
-    if (entry.itemCount === maxItemCount && maxItemCount > 1) {
-      score += 80;
-    }
-
-    // 2. Format & quality preference (EPUB > PDF, M4B > MP3, CBZ for manga)
-    if (itemKind === 'audiobook') {
-      if (entry.bestFormat === rules.preferredAudioFormat) score += 110;
-      if (entry.bestFormat === 'M4B') score += 20;
-    } else if (itemKind === 'book' || itemKind === 'series') {
-      if (rules.preferredBookFormat !== 'ANY' && entry.bestFormat === rules.preferredBookFormat) {
-        score += 110;
-      }
-      if (entry.bestFormat === 'EPUB') score += 20;
-    } else if (itemKind === 'manga') {
-      if (entry.bestFormat === 'CBZ') score += 50;
-      // Never let a "Novel" / "Anthology" entry beat the actual manga/manhwa just for having more chapters
-      if (entry.matchedTitle && NOVEL_OR_ANTHOLOGY_RE.test(entry.matchedTitle)) {
-        score -= 250;
-      }
-    }
-
-    // 3. Connected vs Standalone preference
-    if (isConnected) {
-      if (rules.connectedPreference === 'server-torrents') {
-        score += entry.sourceTier === 'server' ? 90 : 20;
-      } else {
-        score += entry.sourceTier === 'direct' ? 90 : 20;
-      }
-    } else {
-      score += entry.sourceTier === 'direct' ? 120 : 0;
-    }
-
-    // 4. Seeds / VPN bonus
-    if (entry.bestRelease.vpnProtected) score += 12;
-    if (entry.bestRelease.seeds) score += Math.min(30, Math.round(entry.bestRelease.seeds / 10));
-
-    return score;
-  };
-
-  return [...candidates].sort((a, b) => scoreEntry(b) - scoreEntry(a))[0] ?? null;
+  return evaluateResolvedSources(entries, {
+    rules,
+    isConnected,
+    itemKind,
+    item,
+  }).winner;
 }
 
 function attachBookMatches(
@@ -427,7 +384,15 @@ async function resolveDirectAdapterSource(
     }
 
     const mappedTop = mapSourceResultToDiscoverItem(top, source);
-    const covItems = buildChapterCoverageItems(mappedTop, source, chapters, top);
+    const rawCovItems = buildChapterCoverageItems(mappedTop, source, chapters, top);
+    const classifications = classifySourceItems(rawCovItems, {
+      unit: 'chapters',
+      seriesTitle: item.title,
+    });
+    const covItems = rawCovItems.map((ci) => ({
+      ...ci,
+      classification: classifications[ci.id],
+    }));
 
     const nums = covItems
       .map((c) => c.number)

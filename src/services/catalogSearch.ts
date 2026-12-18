@@ -11,9 +11,82 @@ import type {
 } from '../types/nocturne';
 import { getAdapterForSource } from './sources/registry';
 import { normalizeKey, parseSeriesTitle, stripTitleNoise } from './searchGrouping';
+import { classifySeriesBookRole } from './seriesMetadata';
 
 const CATALOG_TIMEOUT_MS = 6000;
 const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+const GOOGLE_BOOKS_COOLDOWN_MS = 5 * 60 * 1000;
+export const GOOGLE_BOOKS_API_KEY_STORAGE_KEY = 'nocturne_google_books_api_key';
+
+let googleBooksCooldownUntil = 0;
+
+export function isGoogleBooksInCooldown(now = Date.now()): boolean {
+  return googleBooksCooldownUntil > now;
+}
+
+export function resetGoogleBooksCooldown(): void {
+  googleBooksCooldownUntil = 0;
+}
+
+export function getGoogleBooksApiKey(explicitKey?: string): string | undefined {
+  if (explicitKey && explicitKey.trim()) return explicitKey.trim();
+  try {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis && globalThis.localStorage) {
+      const saved = globalThis.localStorage.getItem(GOOGLE_BOOKS_API_KEY_STORAGE_KEY);
+      if (saved && saved.trim()) return saved.trim();
+    }
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+  try {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    const viteKey = env?.VITE_GOOGLE_BOOKS_API_KEY;
+    if (viteKey && viteKey.trim()) return viteKey.trim();
+  } catch {
+    // ignore
+  }
+  try {
+    const nodeEnv = (globalThis as unknown as { process?: { env?: Record<string, string | undefined> } })
+      .process?.env;
+    const procKey = nodeEnv?.VITE_GOOGLE_BOOKS_API_KEY;
+    if (procKey && procKey.trim()) return procKey.trim();
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+export function setGoogleBooksApiKeyOverride(apiKey?: string): void {
+  try {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis && globalThis.localStorage) {
+      const trimmed = apiKey?.trim();
+      if (trimmed) {
+        globalThis.localStorage.setItem(GOOGLE_BOOKS_API_KEY_STORAGE_KEY, trimmed);
+      } else {
+        globalThis.localStorage.removeItem(GOOGLE_BOOKS_API_KEY_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function buildGoogleBooksUrl(query: string, apiKey?: string): string {
+  const effectiveQuery = query.trim() || 'bestselling fiction';
+  const params = new URLSearchParams();
+  params.set('q', effectiveQuery);
+  params.set('printType', 'books');
+  params.set('maxResults', '20');
+  // Apply English language restriction when the query uses Latin characters
+  if (/^[\x20-\x7E\u00C0-\u024F]+$/.test(effectiveQuery)) {
+    params.set('langRestrict', 'en');
+  }
+  const resolvedKey = getGoogleBooksApiKey(apiKey);
+  if (resolvedKey) {
+    params.set('key', resolvedKey);
+  }
+  return `https://www.googleapis.com/books/v1/volumes?${params.toString()}`;
+}
 
 const COVER_THEMES: CoverTheme[] = [
   'dune',
@@ -55,7 +128,7 @@ export interface CatalogHit {
   author: string;
   kind: MediaKind;
   format: FileFormat;
-  catalogSource: 'open-library' | 'google-books' | 'anilist' | 'mangadex' | 'web-novel';
+  catalogSource: 'open-library' | 'google-books' | 'apple-books' | 'anilist' | 'mangadex' | 'web-novel';
   isLightNovel?: boolean;
   aliases: string[];
   isbn?: string;
@@ -109,16 +182,39 @@ function isJunkCatalogEntry(title: string, subjects: string[] = []): boolean {
   return false;
 }
 
-function upgradeGoogleBooksCover(url?: string): string | undefined {
-  if (!url) return undefined;
-  let upgraded = url.replace(/^http:\/\//i, 'https://');
-  upgraded = upgraded.replace(/&edge=curl/gi, '');
-  if (/zoom=\d+/i.test(upgraded)) {
-    upgraded = upgraded.replace(/zoom=\d+/i, 'zoom=2');
-  } else {
-    upgraded += (upgraded.includes('?') ? '&' : '?') + 'zoom=2';
-  }
-  return upgraded;
+export interface GoogleBooksImageLinks {
+  extraLarge?: string;
+  large?: string;
+  medium?: string;
+  thumbnail?: string;
+  smallThumbnail?: string;
+}
+
+/**
+ * Picks the highest available Google Books cover URL, forces HTTPS (required on Android WebView),
+ * and strips `&edge=curl` without blindly mutating `zoom=` parameters.
+ */
+export function normalizeGoogleBooksCover(
+  imageLinks?: GoogleBooksImageLinks | string
+): string | undefined {
+  const raw =
+    typeof imageLinks === 'string'
+      ? imageLinks
+      : imageLinks?.extraLarge ||
+        imageLinks?.large ||
+        imageLinks?.medium ||
+        imageLinks?.thumbnail ||
+        imageLinks?.smallThumbnail;
+
+  if (!raw || !raw.trim()) return undefined;
+  let normalized = raw.trim().replace(/^http:\/\//i, 'https://');
+  normalized = normalized.replace(/([?&])edge=curl(&?)/gi, (_m, sep: string, trailing: string) => {
+    if (sep === '?' && trailing === '&') return '?';
+    if (sep === '&' && trailing === '&') return '&';
+    return '';
+  });
+  normalized = normalized.replace(/[?&]+$/, '');
+  return normalized;
 }
 
 function dedupeStrings(values: Array<string | undefined | null>): string[] {
@@ -324,6 +420,13 @@ export function processCatalogHits(
             ? 'Light Novel'
             : undefined;
 
+    const isCanonicalAuthority =
+      hit.catalogSource === 'anilist' || hit.catalogSource === 'mangadex';
+    const hasOfficialCount =
+      isCanonicalAuthority &&
+      ((hit.totalChapters !== undefined && hit.totalChapters > 0) ||
+        (hit.totalVolumes !== undefined && hit.totalVolumes > 0));
+
     return {
       id: hit.id,
       title: hit.title,
@@ -340,9 +443,11 @@ export function processCatalogHits(
             ? 'MangaDex'
             : hit.catalogSource === 'google-books'
               ? 'Google Books'
-              : hit.catalogSource === 'open-library'
-                ? 'Open Library'
-                : hit.directSourceName || 'Web Novel',
+              : hit.catalogSource === 'apple-books'
+                ? 'Apple Books'
+                : hit.catalogSource === 'open-library'
+                  ? 'Open Library'
+                  : hit.directSourceName || 'Web Novel',
       sourceTier: 'direct',
       sourcesCount: 0,
       seeds: 0,
@@ -370,6 +475,14 @@ export function processCatalogHits(
       status: hit.status,
       totalChapters: hit.totalChapters,
       totalVolumes: hit.totalVolumes,
+      officialChapterCount: isCanonicalAuthority ? hit.totalChapters : undefined,
+      officialVolumeCount: isCanonicalAuthority ? hit.totalVolumes : undefined,
+      seriesStatus: hit.status,
+      officialCountSource:
+        hasOfficialCount && (hit.catalogSource === 'anilist' || hit.catalogSource === 'mangadex')
+          ? hit.catalogSource
+          : 'inferred',
+      officialCountVerified: hasOfficialCount,
       popularityScore: score,
     };
   };
@@ -396,16 +509,24 @@ export function processCatalogHits(
 
     const lead = sortedMembers[0];
     const seriesTitle = lead.seriesName || stripTitleNoise(lead.title);
-    const seriesBooks: CatalogSeriesBook[] = sortedMembers.map((m, idx) => ({
-      id: m.id,
-      title: m.title,
-      author: m.author,
-      seriesPosition: m.seriesPosition ?? idx + 1,
-      year: m.year || undefined,
-      isbn: m.isbn,
-      coverImageUrl: m.coverImageUrl,
-      synopsis: m.synopsis,
-    }));
+    const seriesBooks: CatalogSeriesBook[] = sortedMembers.map((m, idx) => {
+      const pos = m.seriesPosition ?? idx + 1;
+      const cls = classifySeriesBookRole(m.title, m.seriesPosition);
+      return {
+        id: m.id,
+        title: m.title,
+        author: m.author,
+        seriesPosition: pos,
+        year: m.year || undefined,
+        isbn: m.isbn,
+        coverImageUrl: m.coverImageUrl,
+        synopsis: m.synopsis,
+        role: cls.role,
+        isMainLine: cls.isMainLine,
+      };
+    });
+    const mainLineBookCount =
+      seriesBooks.filter((b) => b.isMainLine !== false).length || seriesBooks.length;
 
     const bestCover = sortedMembers.find((m) => m.coverImageUrl)?.coverImageUrl;
     const bestSynopsis =
@@ -458,6 +579,10 @@ export function processCatalogHits(
         aliases: allAliases,
         isbn: lead.isbn,
         seriesBooks,
+        officialBookCount: mainLineBookCount,
+        officialCountSource: 'inferred',
+        officialCountVerified: false,
+        seriesStatus: lead.status,
         popularityScore: seriesScore,
       },
     });
@@ -539,15 +664,26 @@ async function queryOpenLibraryCatalog(
 
 async function queryGoogleBooksCatalog(
   query: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  apiKey?: string
 ): Promise<CatalogHit[]> {
-  const effectiveQuery = query.trim() || 'bestselling fiction';
-  const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(effectiveQuery)}&maxResults=16&printType=books`;
+  if (isGoogleBooksInCooldown()) {
+    return [];
+  }
+
+  const url = buildGoogleBooksUrl(query, apiKey);
   const res = await nativeFetchWithTimeout(
     url,
     { method: 'GET', headers: { Accept: 'application/json' }, signal },
     CATALOG_TIMEOUT_MS
   );
+  if (res.status === 429 || res.status === 403) {
+    googleBooksCooldownUntil = Date.now() + GOOGLE_BOOKS_COOLDOWN_MS;
+    console.warn(
+      `[Nocturne] Google Books returned HTTP ${res.status}; pausing Google Books requests for 5 minutes and falling back to Open Library & Apple Books.`
+    );
+    return [];
+  }
   if (!res.ok) throw new Error(`Google Books HTTP ${res.status}`);
   const data = (await res.json()) as {
     items?: Array<{
@@ -561,7 +697,7 @@ async function queryGoogleBooksCatalog(
         categories?: string[];
         ratingsCount?: number;
         industryIdentifiers?: Array<{ type?: string; identifier?: string }>;
-        imageLinks?: { thumbnail?: string; smallThumbnail?: string };
+        imageLinks?: GoogleBooksImageLinks;
       };
     }>;
   };
@@ -584,9 +720,7 @@ async function queryGoogleBooksCatalog(
         vi.industryIdentifiers?.find((i) => i.type === 'ISBN_10')?.identifier;
       const yearMatch = vi.publishedDate?.match(/\d{4}/);
       const year = yearMatch ? Number(yearMatch[0]) : 0;
-      const coverUrl = upgradeGoogleBooksCover(
-        vi.imageLinks?.thumbnail || vi.imageLinks?.smallThumbnail
-      );
+      const coverUrl = normalizeGoogleBooksCover(vi.imageLinks);
       const parsed = parseSeriesTitle(vi.subtitle ? `${title}: ${vi.subtitle}` : title);
 
       return {
@@ -604,6 +738,90 @@ async function queryGoogleBooksCatalog(
         seriesName: parsed.number !== undefined ? parsed.seriesTitle : undefined,
         seriesPosition: parsed.number,
         popularityScore: Math.min(150, 40 + (vi.ratingsCount ?? 0) / 20),
+      };
+    });
+}
+
+async function queryAppleBooksCatalog(
+  query: string,
+  filter: DiscoverFilter,
+  signal?: AbortSignal
+): Promise<CatalogHit[]> {
+  const effectiveQuery = query.trim() || 'bestselling fiction';
+  const isAudioFilter = filter === 'audiobook';
+  const media = isAudioFilter ? 'audiobook' : 'ebook';
+  const params = new URLSearchParams();
+  params.set('term', effectiveQuery);
+  params.set('media', media);
+  params.set('limit', '20');
+  params.set('country', 'US');
+
+  const url = `https://itunes.apple.com/search?${params.toString()}`;
+  const res = await nativeFetchWithTimeout(
+    url,
+    { method: 'GET', headers: { Accept: 'application/json' }, signal },
+    CATALOG_TIMEOUT_MS
+  );
+  if (!res.ok) throw new Error(`Apple Books HTTP ${res.status}`);
+
+  const data = (await res.json()) as {
+    results?: Array<{
+      trackId?: number;
+      collectionId?: number;
+      trackName?: string;
+      collectionName?: string;
+      artistName?: string;
+      description?: string;
+      releaseDate?: string;
+      artworkUrl100?: string;
+      artworkUrl60?: string;
+      genres?: string[];
+      primaryGenreName?: string;
+      averageUserRating?: number;
+      userRatingCount?: number;
+    }>;
+  };
+
+  const results = data.results ?? [];
+  return results
+    .filter((entry) => {
+      const rawTitle = (entry.trackName || entry.collectionName || '').trim();
+      if (!rawTitle) return false;
+      const genres = [
+        ...(entry.genres ?? []),
+        ...(entry.primaryGenreName ? [entry.primaryGenreName] : []),
+      ];
+      return !isJunkCatalogEntry(rawTitle, genres);
+    })
+    .map((entry, idx) => {
+      const rawTitle = (entry.trackName || entry.collectionName || '').trim();
+      const author = entry.artistName?.trim() || 'Unknown Author';
+      const rawArtwork = (entry.artworkUrl100 || entry.artworkUrl60 || '')
+        .trim()
+        .replace(/^http:\/\//i, 'https://');
+      const coverUrl = rawArtwork
+        ? rawArtwork.replace(/\/\d+x\d+bb\.(jpg|png|webp)$/i, '/600x600bb.$1')
+        : undefined;
+      const yearMatch = entry.releaseDate?.match(/\d{4}/);
+      const year = yearMatch ? Number(yearMatch[0]) : 0;
+      const parsed = parseSeriesTitle(rawTitle);
+      const cleanTitle = parsed.cleanTitle || rawTitle;
+      const ratingBoost = Math.min(90, Math.round((entry.userRatingCount ?? 0) / 15));
+
+      return {
+        id: `ab-${entry.trackId ?? entry.collectionId ?? idx}`,
+        title: cleanTitle,
+        author,
+        kind: isAudioFilter ? ('audiobook' as const) : ('book' as const),
+        format: isAudioFilter ? ('M4B' as const) : ('EPUB' as const),
+        catalogSource: 'apple-books' as const,
+        aliases: dedupeStrings([rawTitle, cleanTitle]),
+        coverImageUrl: coverUrl,
+        synopsis: cleanSynopsis(entry.description),
+        year,
+        seriesName: parsed.number !== undefined ? parsed.seriesTitle : undefined,
+        seriesPosition: parsed.number,
+        popularityScore: 55 + ratingBoost,
       };
     });
 }
@@ -938,6 +1156,11 @@ export async function searchMetadataCatalog(
       id: 'catalog-google-books',
       name: 'Google Books',
       run: () => queryGoogleBooksCatalog(trimmedQuery, options.signal),
+    });
+    jobs.push({
+      id: 'catalog-apple-books',
+      name: 'Apple Books',
+      run: () => queryAppleBooksCatalog(trimmedQuery, filter, options.signal),
     });
   }
 

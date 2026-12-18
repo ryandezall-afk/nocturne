@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Check,
   CheckCircle2,
+  CheckSquare,
   ChevronRight,
   Clock,
+  Cloud,
   CloudDownload,
   Download,
   FileUp,
@@ -16,17 +19,25 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Smartphone,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   ConnectionMode,
   CoverTheme,
+  DiscoverItem,
   FileFormat,
   LibraryBook,
   QueueItem,
+  ResolvedSourceEntry,
+  SearchSource,
+  SeriesChapterEntry,
   SeriesCollection,
+  SmartPickResult,
+  SmartRoutingRules,
 } from '../types/nocturne';
 import {
   fetchAdapterChapters,
@@ -38,15 +49,28 @@ import { getVaultBlob } from '../services/localVault';
 import { inspectCbzBlob, parseEpubBlob } from '../services/archiveParser';
 import { getBuiltinAdapter } from '../services/sources/registry';
 import { getChapterReadStatus, getLibraryReadButtonLabel } from '../services/readerUtils';
+import {
+  detectMissingChapters,
+  smartCompleteSeriesChapters,
+  type MissingChaptersReport,
+} from '../services/seriesCompletion';
+import { evaluateResolvedSources } from '../services/smartPick';
+import { resolveSourcesForItem } from '../services/sourceResolver';
 import { BookCover } from './BookCover';
 import { DeleteLibraryConfirmModal } from './DeleteLibraryConfirmModal';
+import { MissingChaptersModal } from './MissingChaptersModal';
 
 interface LibraryChapterRow {
   id: string;
   title: string;
   chapterNumber?: string;
+  numericChapter?: number;
   url?: string;
   mangadexChapterId?: string;
+  sourceId?: string;
+  sourceName?: string;
+  format?: FileFormat;
+  sizeMb?: number;
 }
 
 interface LibraryScreenProps {
@@ -71,6 +95,15 @@ interface LibraryScreenProps {
   }) => Promise<void>;
   onTogglePinOffline: (bookId: string) => void;
   onDownloadForOffline?: (book: LibraryBook) => void;
+  onDownloadChapters?: (book: LibraryBook, chapters: SeriesChapterEntry[]) => void;
+  onRemoveChaptersOffline?: (bookId: string, chapterIds: string[]) => void;
+  onMergeMissingChapters?: (
+    bookId: string,
+    addedChapters: SeriesChapterEntry[],
+    summaryText: string
+  ) => void;
+  sources?: SearchSource[];
+  smartRouting?: SmartRoutingRules;
   onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
   onDeleteFromLibrary?: (bookId: string) => void | Promise<void>;
   isSignedIn?: boolean;
@@ -94,6 +127,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onImportFile,
   onTogglePinOffline,
   onDownloadForOffline,
+  onDownloadChapters,
+  onRemoveChaptersOffline,
+  onMergeMissingChapters,
+  sources = [],
+  smartRouting,
   onRemoveDownloadKeepInLibrary,
   onDeleteFromLibrary,
   isSignedIn = false,
@@ -117,6 +155,25 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   >({});
   const [confirmRemoveOfflineId, setConfirmRemoveOfflineId] = useState<string | null>(null);
   const [pendingDeleteBook, setPendingDeleteBook] = useState<LibraryBook | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedChapterIds, setSelectedChapterIds] = useState<Set<string>>(new Set());
+  const [downloadChoiceBookId, setDownloadChoiceBookId] = useState<string | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const [missingModalState, setMissingModalState] = useState<{
+    open: boolean;
+    book: LibraryBook | null;
+    report: MissingChaptersReport | null;
+    loadingSources: boolean;
+    resolvedSources: ResolvedSourceEntry[];
+    smartPickResult: SmartPickResult | null;
+  }>({
+    open: false,
+    book: null,
+    report: null,
+    loadingSources: false,
+    resolvedSources: [],
+    smartPickResult: null,
+  });
 
   // Import File form state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -176,10 +233,35 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     [modeVisibleBooks, selectedBookId, filteredBooks]
   );
 
-  // Hydrate chapter list for the currently selected library book (Manga, Light Novels, or EPUB TOC)
+  // Hydrate chapter list for the currently selected library book (Multi-source manifest, Manga, Light Novels, or EPUB TOC)
   useEffect(() => {
     if (!selectedBook) return;
     const book = selectedBook;
+
+    // Always prefer explicit multi-source `seriesChapters` manifest when present
+    if (book.seriesChapters && book.seriesChapters.length > 0) {
+      setChaptersCache((prev) => ({
+        ...prev,
+        [book.id]: {
+          loading: false,
+          chapters: book.seriesChapters!.map((sc, idx) => ({
+            id: sc.id,
+            title: sc.title || `Chapter ${sc.chapterNumber ?? idx + 1}`,
+            chapterNumber:
+              sc.chapterNumber !== undefined ? String(sc.chapterNumber) : String(idx + 1),
+            numericChapter: sc.chapterNumber ?? idx + 1,
+            url: sc.chapterUrl,
+            mangadexChapterId: sc.mangadexChapterId,
+            sourceId: sc.sourceId,
+            sourceName: sc.sourceName,
+            format: sc.format ?? book.format,
+            sizeMb: sc.sizeMb,
+          })),
+        },
+      }));
+      return;
+    }
+
     if (chaptersCache[book.id]) return;
 
     if (book.chapters && book.chapters.length > 0) {
@@ -299,7 +381,99 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedBook?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedBook?.id, selectedBook?.seriesChapters]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Reset multi-select state when switching books
+  useEffect(() => {
+    setSelectMode(false);
+    setSelectedChapterIds(new Set());
+    setDownloadChoiceBookId(null);
+  }, [selectedBook?.id]);
+
+  const rowToSeriesChapter = (
+    book: LibraryBook,
+    ch: LibraryChapterRow,
+    idx: number
+  ): SeriesChapterEntry => {
+    const parsedNum =
+      ch.numericChapter ??
+      (ch.chapterNumber ? Number(ch.chapterNumber) : undefined);
+    const num = parsedNum !== undefined && Number.isFinite(parsedNum) ? parsedNum : idx + 1;
+    return {
+      id: ch.id,
+      title: ch.title,
+      chapterNumber: num,
+      numberLabel: ch.chapterNumber ? `Ch. ${ch.chapterNumber}` : `Ch. ${num}`,
+      sourceId: ch.sourceId || book.sourceId || (book.mangadexMangaId ? 'mangadex' : 'direct'),
+      sourceName: ch.sourceName || book.primarySourceName || book.sourceId || 'Primary Source',
+      chapterUrl: ch.url,
+      chapterId: ch.mangadexChapterId || ch.id,
+      mangadexChapterId: ch.mangadexChapterId,
+      format: ch.format ?? book.format,
+      sizeMb: ch.sizeMb,
+    };
+  };
+
+  const openFillMissingModal = (book: LibraryBook, report: MissingChaptersReport) => {
+    setMissingModalState({
+      open: true,
+      book,
+      report,
+      loadingSources: true,
+      resolvedSources: [],
+      smartPickResult: null,
+    });
+
+    const syntheticDiscover: DiscoverItem = {
+      id: book.id,
+      title: book.title,
+      author: book.author,
+      kind: book.kind,
+      format: book.format,
+      sizeLabel: book.sizeLabel,
+      sizeMb: book.sizeMb,
+      sourceId: book.sourceId || 'direct',
+      sourceName: book.primarySourceName || book.sourceId || 'Direct',
+      sourceTier: 'direct',
+      sourcesCount: 1,
+      seeds: 0,
+      coverTheme: book.coverTheme,
+      coverImageUrl: book.coverImageUrl,
+      mangadexMangaId: book.mangadexMangaId,
+      synopsis: book.synopsis,
+      year: book.year,
+      releases: [],
+      totalChapters: book.officialTotalChapters ?? book.totalChapters,
+      officialChapterCount: book.officialTotalChapters,
+      officialCountVerified: Boolean(book.officialTotalChapters),
+      aliases: book.aliases,
+    };
+
+    void resolveSourcesForItem(syntheticDiscover, {
+      sources,
+      isServerConnected: isConnected,
+      onUpdate: (snap) => {
+        const evalRes = smartRouting
+          ? evaluateResolvedSources(snap.sources, {
+              rules: smartRouting,
+              isConnected,
+              itemKind: book.kind,
+              item: syntheticDiscover,
+            })
+          : null;
+        setMissingModalState((prev) =>
+          prev.open && prev.book?.id === book.id
+            ? {
+                ...prev,
+                loadingSources: snap.status !== 'done',
+                resolvedSources: snap.sources,
+                smartPickResult: evalRes,
+              }
+            : prev
+        );
+      },
+    });
+  };
 
   const handleRefresh = () => {
     setIsRefreshing(true);
@@ -570,22 +744,58 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   )}
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmRemoveOfflineId(null);
-                    if (onDownloadForOffline) {
-                      onDownloadForOffline(book);
-                    } else {
-                      onTogglePinOffline(book.id);
-                    }
-                  }}
-                  title="Download to local vault for offline reading"
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/20 text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 transition-colors cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5 shrink-0" />
-                  <span>Download</span>
-                </button>
+                <div className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmRemoveOfflineId(null);
+                      if (chapterRows.length > 1 && onDownloadChapters) {
+                        setDownloadChoiceBookId((prev) => (prev === book.id ? null : book.id));
+                      } else if (onDownloadForOffline) {
+                        onDownloadForOffline(book);
+                      } else {
+                        onTogglePinOffline(book.id);
+                      }
+                    }}
+                    title="Download for offline reading or select specific chapters"
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-cyan-500/60 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/20 text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5 shrink-0" />
+                    <span>Download</span>
+                  </button>
+                  {downloadChoiceBookId === book.id && chapterRows.length > 1 && onDownloadChapters && (
+                    <div className="absolute right-0 mt-1.5 w-48 rounded-xl glass-panel-elevated border border-slate-300/70 dark:border-[#2D3359] shadow-2xl p-1.5 z-30 space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDownloadChoiceBookId(null);
+                          const downloadedSet = new Set(book.downloadedChapterIds ?? []);
+                          const remaining = chapterRows
+                            .map((ch, idx) => rowToSeriesChapter(book, ch, idx))
+                            .filter((sc) => !downloadedSet.has(sc.id));
+                          if (remaining.length > 0) {
+                            onDownloadChapters(book, remaining);
+                          }
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-cyan-500/15 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3 text-cyan-500" />
+                        <span>Download All Remaining</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDownloadChoiceBookId(null);
+                          setSelectMode(true);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-violet-500/15 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <CheckSquare className="w-3 h-3 text-violet-500" />
+                        <span>Select Chapters</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -599,128 +809,389 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         )}
 
         {/* Complete Chapters / Sections Breakdown directly after description */}
-        {(chState?.loading || chapterRows.length > 0) && (
-          <div className="rounded-xl border border-slate-200/80 dark:border-[#22263F] bg-slate-50/60 dark:bg-[#080B19]/75 overflow-hidden">
-            <div className="px-3 py-2 border-b border-slate-200/70 dark:border-[#1E2440] flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider font-mono-tech text-slate-600 dark:text-slate-300">
-                <List className="w-3.5 h-3.5 text-cyan-500 dark:text-[#00F2FE]" />
-                <span>
-                  {isManga ? 'Chapters' : 'Table of Contents'} ({chapterRows.length})
-                </span>
-              </span>
-              {chapterRows.length > 0 && (
-                <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
-                  <span className="text-emerald-600 dark:text-[#00E676] font-semibold">
-                    {readCount} finished
-                  </span>
-                  {inProgressCount > 0 && (
-                    <>
-                      {' · '}
-                      <span className="text-cyan-600 dark:text-[#00F2FE] font-semibold">
-                        {inProgressCount} in progress
-                      </span>
-                    </>
-                  )}
-                </span>
+        {(chState?.loading || chapterRows.length > 0) && (() => {
+          const downloadedSet = new Set(book.downloadedChapterIds ?? []);
+          const isBookFullyOffline =
+            book.storageMode === 'offline' || (book.storageMode !== 'stream' && book.cachedLocally);
+          const isChapterOffline = (chId: string) =>
+            isBookFullyOffline || downloadedSet.has(chId);
+          const getChapterQueueEntry = (chId: string) =>
+            queue.find(
+              (q) =>
+                q.status !== 'completed' &&
+                q.bookId === book.id &&
+                q.chapterId === chId
+            );
+          const downloadedCount = chapterRows.filter((c) => isChapterOffline(c.id)).length;
+          const missingReport =
+            chapterRows.length > 0 && (book.officialTotalChapters ?? 0) > chapterRows.length
+              ? detectMissingChapters({
+                  primaryChapters: chapterRows.map((c, idx) => rowToSeriesChapter(book, c, idx)),
+                  officialTotalChapters: book.officialTotalChapters,
+                })
+              : null;
+
+          const selectedOnlineChapters = chapterRows
+            .map((ch, idx) => ({ ch, idx }))
+            .filter(({ ch }) => selectedChapterIds.has(ch.id) && !isChapterOffline(ch.id))
+            .map(({ ch, idx }) => rowToSeriesChapter(book, ch, idx));
+
+          const selectedOfflineIds = chapterRows
+            .filter((ch) => selectedChapterIds.has(ch.id) && isChapterOffline(ch.id))
+            .map((ch) => ch.id);
+
+          const toggleChapterSelection = (chId: string) => {
+            setSelectedChapterIds((prev) => {
+              const next = new Set(prev);
+              if (next.has(chId)) next.delete(chId);
+              else next.add(chId);
+              return next;
+            });
+          };
+
+          const handleSelectUnread = () => {
+            const unreadIds = chapterRows
+              .filter((ch, idx) => getChapterReadStatus(getChapterEntry(ch, idx)).status !== 'finished')
+              .map((ch) => ch.id);
+            setSelectedChapterIds(new Set(unreadIds));
+          };
+
+          const handleSelectNext10 = () => {
+            const firstUnreadIdx = chapterRows.findIndex(
+              (ch, idx) => getChapterReadStatus(getChapterEntry(ch, idx)).status !== 'finished'
+            );
+            const start = firstUnreadIdx >= 0 ? firstUnreadIdx : 0;
+            const nextIds = chapterRows.slice(start, start + 10).map((ch) => ch.id);
+            setSelectedChapterIds(new Set(nextIds));
+          };
+
+          return (
+            <div className="space-y-2">
+              {/* Missing Chapters Banner inside Library Series Detail */}
+              {missingReport && missingReport.missingCount > 0 && onMergeMissingChapters && (
+                <div className="rounded-xl px-3 py-2 bg-amber-500/10 border border-amber-500/35 flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-500 dark:text-amber-300 shrink-0" />
+                    <span className="text-[11px] font-mono-tech text-amber-800 dark:text-amber-200 truncate">
+                      Missing {missingReport.missingCount} ch
+                      {missingReport.rangeSummary ? ` (${missingReport.rangeSummary})` : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openFillMissingModal(book, missingReport)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/45 text-amber-800 dark:text-amber-200 hover:bg-amber-500/30 text-[10px] font-mono-tech font-bold cursor-pointer shrink-0"
+                  >
+                    Fill {missingReport.missingCount} Missing Chapters
+                  </button>
+                </div>
               )}
-            </div>
 
-            {chState?.loading ? (
-              <div className="px-3 py-4 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-500" />
-                <span>Loading chapters...</span>
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-200/60 dark:divide-[#1B203A] max-h-64 overflow-y-auto">
-                {chapterRows.map((ch, idx) => {
-                  const entry = getChapterEntry(ch, idx);
-                  const statusInfo = getChapterReadStatus(entry);
-                  const isFinished = statusInfo.status === 'finished';
-                  const isInProgress = statusInfo.status === 'in-progress';
-                  const isCurrent =
-                    book.lastReadChapterId === ch.id ||
-                    (book.lastReadChapterUrl && ch.url && book.lastReadChapterUrl === ch.url) ||
-                    (!book.lastReadChapterId && (book.currentChapter ?? 1) - 1 === idx && book.progress > 0);
-
-                  return (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      onClick={() => {
-                        setMobileDetailOpen(false);
-                        if (onOpenBookAtChapter) {
-                          onOpenBookAtChapter(book, {
-                            id: ch.id,
-                            title: ch.title,
-                            url: ch.url,
-                            chapterIndex: idx,
-                            mangadexChapterId: ch.mangadexChapterId,
-                          });
-                        } else {
-                          onOpenBook(book);
-                        }
-                      }}
-                      className={`w-full px-3 py-2.5 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
-                        isCurrent
-                          ? 'bg-cyan-500/10 dark:bg-[#131C3A]'
-                          : 'hover:bg-slate-100/80 dark:hover:bg-[#111730]'
-                      } ${isFinished && !isCurrent ? 'opacity-75' : ''}`}
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          {isFinished ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-[#00E676] shrink-0" />
-                          ) : isInProgress ? (
-                            <Clock className="w-3.5 h-3.5 text-cyan-500 dark:text-[#00F2FE] shrink-0" />
-                          ) : (
-                            <span className="w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 mx-[3px] shrink-0" />
-                          )}
-                          <span
-                            className={`text-xs truncate ${
-                              isFinished
-                                ? 'text-slate-500 dark:text-slate-400'
-                                : 'font-semibold text-slate-800 dark:text-slate-100'
-                            }`}
-                          >
-                            {ch.title}
-                          </span>
-                        </div>
-                        {isInProgress && (
-                          <div className="pl-5 flex items-center gap-2">
-                            <div className="w-20 h-1 rounded-full bg-slate-200 dark:bg-[#1E2447] overflow-hidden shrink-0">
-                              <div
-                                className="h-full grad-cyan"
-                                style={{ width: `${Math.max(statusInfo.progress, 6)}%` }}
-                              />
-                            </div>
-                            <span className="text-[10px] font-mono-tech text-cyan-600 dark:text-[#00F2FE] truncate">
-                              {statusInfo.detailLabel}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold ${
-                            isFinished
-                              ? 'bg-emerald-500/12 text-emerald-700 dark:text-[#00E676]'
-                              : isInProgress
-                                ? 'bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE]'
-                                : 'bg-slate-200/70 dark:bg-[#192040] text-slate-500 dark:text-slate-400'
-                          }`}
-                        >
-                          {statusInfo.badgeLabel}
+              <div className="rounded-xl border border-slate-200/80 dark:border-[#22263F] bg-slate-50/60 dark:bg-[#080B19]/75 overflow-hidden">
+                <div className="px-3 py-2 border-b border-slate-200/70 dark:border-[#1E2440] flex items-center justify-between gap-2 flex-wrap">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider font-mono-tech text-slate-600 dark:text-slate-300">
+                    <List className="w-3.5 h-3.5 text-cyan-500 dark:text-[#00F2FE]" />
+                    <span>
+                      {isManga ? 'Chapters' : 'Table of Contents'} ({chapterRows.length})
+                    </span>
+                    {downloadedCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] text-[9px]">
+                        📱 {downloadedCount}/{chapterRows.length}
+                      </span>
+                    )}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {chapterRows.length > 0 && (
+                      <span className="text-[10px] font-mono-tech text-slate-500 dark:text-slate-400">
+                        <span className="text-emerald-600 dark:text-[#00E676] font-semibold">
+                          {readCount} read
                         </span>
-                        <Play className="w-3 h-3 text-slate-400" />
-                      </div>
-                    </button>
-                  );
-                })}
+                        {inProgressCount > 0 && (
+                          <>
+                            {' · '}
+                            <span className="text-cyan-600 dark:text-[#00F2FE] font-semibold">
+                              {inProgressCount} active
+                            </span>
+                          </>
+                        )}
+                      </span>
+                    )}
+                    {chapterRows.length > 0 && onDownloadChapters && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectMode((prev) => {
+                            if (prev) setSelectedChapterIds(new Set());
+                            return !prev;
+                          });
+                        }}
+                        className={`px-2 py-0.5 rounded-lg text-[10px] font-mono-tech font-semibold border cursor-pointer transition-colors ${
+                          selectMode
+                            ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-700 dark:text-[#00F2FE]'
+                            : 'bg-white/60 dark:bg-[#12162B] border-slate-200 dark:border-[#22263F] text-slate-600 dark:text-slate-300 hover:border-cyan-500/40'
+                        }`}
+                      >
+                        {selectMode ? 'Done' : 'Select Chapters'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {chState?.loading ? (
+                  <div className="px-3 py-4 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-500" />
+                    <span>Loading chapters...</span>
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-200/60 dark:divide-[#1B203A] max-h-64 overflow-y-auto">
+                    {chapterRows.map((ch, idx) => {
+                      const entry = getChapterEntry(ch, idx);
+                      const statusInfo = getChapterReadStatus(entry);
+                      const isFinished = statusInfo.status === 'finished';
+                      const isInProgress = statusInfo.status === 'in-progress';
+                      const isCurrent =
+                        book.lastReadChapterId === ch.id ||
+                        (book.lastReadChapterUrl && ch.url && book.lastReadChapterUrl === ch.url) ||
+                        (!book.lastReadChapterId && (book.currentChapter ?? 1) - 1 === idx && book.progress > 0);
+                      const chOffline = isChapterOffline(ch.id);
+                      const chQueue = getChapterQueueEntry(ch.id);
+                      const isSelectedRow = selectedChapterIds.has(ch.id);
+                      const showSecondarySourceTag =
+                        Boolean(ch.sourceName) &&
+                        Boolean(book.primarySourceName) &&
+                        ch.sourceName !== book.primarySourceName;
+
+                      return (
+                        <div
+                          key={ch.id}
+                          onPointerDown={() => {
+                            if (selectMode || !onDownloadChapters) return;
+                            longPressTimerRef.current = window.setTimeout(() => {
+                              setSelectMode(true);
+                              setSelectedChapterIds(new Set([ch.id]));
+                            }, 480);
+                          }}
+                          onPointerUp={() => {
+                            if (longPressTimerRef.current) {
+                              window.clearTimeout(longPressTimerRef.current);
+                              longPressTimerRef.current = null;
+                            }
+                          }}
+                          onPointerLeave={() => {
+                            if (longPressTimerRef.current) {
+                              window.clearTimeout(longPressTimerRef.current);
+                              longPressTimerRef.current = null;
+                            }
+                          }}
+                          className={`px-3 py-2 flex items-center justify-between gap-2 transition-colors ${
+                            isSelectedRow
+                              ? 'bg-cyan-500/15 dark:bg-[#142044]'
+                              : isCurrent
+                                ? 'bg-cyan-500/10 dark:bg-[#131C3A]'
+                                : 'hover:bg-slate-100/80 dark:hover:bg-[#111730]'
+                          } ${isFinished && !isCurrent && !isSelectedRow ? 'opacity-75' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (selectMode) {
+                                toggleChapterSelection(ch.id);
+                                return;
+                              }
+                              setMobileDetailOpen(false);
+                              if (onOpenBookAtChapter) {
+                                onOpenBookAtChapter(book, {
+                                  id: ch.id,
+                                  title: ch.title,
+                                  url: ch.url,
+                                  chapterIndex: idx,
+                                  mangadexChapterId: ch.mangadexChapterId,
+                                });
+                              } else {
+                                onOpenBook(book);
+                              }
+                            }}
+                            className="min-w-0 flex-1 text-left flex items-center gap-2 cursor-pointer"
+                          >
+                            {selectMode && (
+                              <span className="shrink-0 text-cyan-600 dark:text-[#00F2FE]">
+                                {isSelectedRow ? (
+                                  <CheckSquare className="w-4 h-4" />
+                                ) : (
+                                  <Square className="w-4 h-4 text-slate-400" />
+                                )}
+                              </span>
+                            )}
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {isFinished ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-[#00E676] shrink-0" />
+                                ) : isInProgress ? (
+                                  <Clock className="w-3.5 h-3.5 text-cyan-500 dark:text-[#00F2FE] shrink-0" />
+                                ) : (
+                                  <span className="w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 mx-[3px] shrink-0" />
+                                )}
+                                <span
+                                  className={`text-xs truncate ${
+                                    isFinished
+                                      ? 'text-slate-500 dark:text-slate-400'
+                                      : 'font-semibold text-slate-800 dark:text-slate-100'
+                                  }`}
+                                >
+                                  {ch.title}
+                                </span>
+                                {showSecondarySourceTag && (
+                                  <span className="px-1.5 py-0.5 rounded text-[8px] font-mono-tech font-semibold bg-violet-500/12 border border-violet-500/35 text-violet-700 dark:text-[#D8B4FE] shrink-0">
+                                    {ch.sourceName}
+                                  </span>
+                                )}
+                              </div>
+                              {isInProgress && (
+                                <div className="pl-5 flex items-center gap-2">
+                                  <div className="w-20 h-1 rounded-full bg-slate-200 dark:bg-[#1E2447] overflow-hidden shrink-0">
+                                    <div
+                                      className="h-full grad-cyan"
+                                      style={{ width: `${Math.max(statusInfo.progress, 6)}%` }}
+                                    />
+                                  </div>
+                                  <span className="text-[10px] font-mono-tech text-cyan-600 dark:text-[#00F2FE] truncate">
+                                    {statusInfo.detailLabel}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          </button>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono-tech font-semibold ${
+                                isFinished
+                                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-[#00E676]'
+                                  : isInProgress
+                                    ? 'bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE]'
+                                    : 'bg-slate-200/70 dark:bg-[#192040] text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {statusInfo.badgeLabel}
+                            </span>
+
+                            {/* Per-chapter Offline / Online / Downloading status & 1-tap button */}
+                            {chQueue ? (
+                              <span
+                                title="Downloading chapter..."
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/40 text-[9px] font-mono-tech text-cyan-700 dark:text-[#00F2FE]"
+                              >
+                                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                <span>{Math.round(chQueue.progress || 0)}%</span>
+                              </span>
+                            ) : chOffline ? (
+                              <button
+                                type="button"
+                                title="Downloaded offline — tap to remove offline copy"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onRemoveChaptersOffline?.(book.id, [ch.id]);
+                                }}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/40 text-emerald-700 dark:text-[#00E676] hover:bg-amber-500/15 hover:text-amber-600 hover:border-amber-500/45 text-[9px] font-mono-tech font-semibold cursor-pointer"
+                              >
+                                <Smartphone className="w-2.5 h-2.5" />
+                                <span className="hidden sm:inline">Offline</span>
+                              </button>
+                            ) : onDownloadChapters ? (
+                              <button
+                                type="button"
+                                title={`Download ${ch.title} for offline reading`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDownloadChapters(book, [rowToSeriesChapter(book, ch, idx)]);
+                                }}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/70 dark:bg-[#12162B] border border-slate-300/80 dark:border-[#262E54] text-slate-600 dark:text-slate-300 hover:border-cyan-500/50 hover:text-cyan-600 dark:hover:text-[#00F2FE] text-[9px] font-mono-tech cursor-pointer"
+                              >
+                                <Cloud className="w-2.5 h-2.5 text-violet-400" />
+                                <Download className="w-2.5 h-2.5" />
+                              </button>
+                            ) : (
+                              <Play className="w-3 h-3 text-slate-400" />
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Multi-Select Floating Action Bar */}
+                {selectMode && chapterRows.length > 0 && (
+                  <div className="border-t border-cyan-500/35 bg-white/90 dark:bg-[#0D132B]/95 p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleSelectUnread}
+                        className="px-2 py-1 rounded-lg text-[10px] font-mono-tech font-semibold bg-slate-200/80 dark:bg-[#182042] text-slate-700 dark:text-slate-200 hover:bg-cyan-500/15 cursor-pointer"
+                      >
+                        Select Unread
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSelectNext10}
+                        className="px-2 py-1 rounded-lg text-[10px] font-mono-tech font-semibold bg-slate-200/80 dark:bg-[#182042] text-slate-700 dark:text-slate-200 hover:bg-cyan-500/15 cursor-pointer"
+                      >
+                        Next 10
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedChapterIds(new Set(chapterRows.map((c) => c.id)))}
+                        className="px-2 py-1 rounded-lg text-[10px] font-mono-tech font-semibold bg-slate-200/80 dark:bg-[#182042] text-slate-700 dark:text-slate-200 hover:bg-cyan-500/15 cursor-pointer"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedChapterIds(new Set())}
+                        className="px-2 py-1 rounded-lg text-[10px] font-mono-tech font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={selectedOnlineChapters.length === 0 || !onDownloadChapters}
+                        onClick={() => {
+                          if (selectedOnlineChapters.length > 0 && onDownloadChapters) {
+                            onDownloadChapters(book, selectedOnlineChapters);
+                            setSelectMode(false);
+                            setSelectedChapterIds(new Set());
+                          }
+                        }}
+                        className="flex-1 min-h-[36px] px-3 py-1.5 rounded-xl grad-cyan text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download Selected ({selectedOnlineChapters.length})</span>
+                      </button>
+
+                      {selectedOfflineIds.length > 0 && onRemoveChaptersOffline && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onRemoveChaptersOffline(book.id, selectedOfflineIds);
+                            setSelectMode(false);
+                            setSelectedChapterIds(new Set());
+                          }}
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl border border-amber-500/50 bg-amber-500/12 text-amber-700 dark:text-amber-300 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Remove Offline Copies ({selectedOfflineIds.length})</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        )}
+            </div>
+          );
+        })()}
 
         {/* Secondary Utility Actions: Mark Finished + Delete from Library */}
         <div className="flex items-center gap-2 pt-1">
@@ -1353,6 +1824,53 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           void onDeleteFromLibrary?.(bookToDelete.id);
         }}
       />
+
+      {/* Multi-Source Missing Chapters Completion Dialog */}
+      {missingModalState.book && missingModalState.report && (
+        <MissingChaptersModal
+          open={missingModalState.open}
+          seriesTitle={missingModalState.book.title}
+          primarySourceId={missingModalState.book.sourceId}
+          primarySourceName={
+            missingModalState.book.primarySourceName || missingModalState.book.sourceId
+          }
+          missingReport={missingModalState.report}
+          secondarySources={missingModalState.resolvedSources}
+          smartPickResult={missingModalState.smartPickResult}
+          isLoadingSources={missingModalState.loadingSources}
+          onSmartImportMissing={() => {
+            const targetBook = missingModalState.book!;
+            const existingRows = chaptersCache[targetBook.id]?.chapters ?? [];
+            const primaryChs = existingRows.map((c, idx) =>
+              rowToSeriesChapter(targetBook, c, idx)
+            );
+            const completed = smartCompleteSeriesChapters({
+              primaryChapters: primaryChs,
+              primarySourceId: targetBook.sourceId,
+              missingNumbers: missingModalState.report!.missingNumbers,
+              secondarySources: missingModalState.resolvedSources,
+              smartPickResult: missingModalState.smartPickResult,
+            });
+            onMergeMissingChapters?.(
+              targetBook.id,
+              completed.addedChapters,
+              completed.summaryText
+            );
+            setMissingModalState((prev) => ({ ...prev, open: false }));
+          }}
+          onManualImportChapters={(chosen) => {
+            const targetBook = missingModalState.book!;
+            const srcNames = Array.from(new Set(chosen.map((c) => c.sourceName))).join(' & ');
+            const summary = `Added ${chosen.length} missing ${
+              chosen.length === 1 ? 'chapter' : 'chapters'
+            }${srcNames ? ` from ${srcNames}` : ''}`;
+            onMergeMissingChapters?.(targetBook.id, chosen, summary);
+            setMissingModalState((prev) => ({ ...prev, open: false }));
+          }}
+          onKeepAsIs={() => setMissingModalState((prev) => ({ ...prev, open: false }))}
+          onClose={() => setMissingModalState((prev) => ({ ...prev, open: false }))}
+        />
+      )}
     </div>
   );
 };

@@ -15,10 +15,12 @@ import {
   QueueItem,
   QueueOrigin,
   SearchSource,
+  SeriesChapterEntry,
   SeriesCollection,
   SmartRoutingRules,
   SourcePreset,
   SourceReleaseOption,
+  SourceResolutionSnapshot,
   SourceSearchStatus,
   StorageSnapshot,
   TabId,
@@ -41,16 +43,29 @@ import {
 } from './services/api';
 import {
   clearVaultCategory,
+  deleteChapterBlobs,
   deleteVaultBlobOnly,
   deleteVaultBook,
   getAudioChapterBlob,
 } from './services/localVault';
+import { downloadSeriesChapterToVault } from './services/chapterDownloader';
+import {
+  buildSmartImportedLibraryBook,
+  detectMissingChapters,
+  smartCompleteSeriesChapters,
+  sortSeriesChaptersNaturally,
+  sourceEntryToSeriesChapters,
+} from './services/seriesCompletion';
+import { evaluateResolvedSources } from './services/smartPick';
+import { resolveSourcesForItem } from './services/sourceResolver';
 import { readDeviceFileAsBlob } from './services/deviceFolder';
 import {
   createStreamLibraryBook,
   deleteLibraryItemCompletely,
   isBookOffline,
   libraryBookToCloudInput,
+  markChaptersDownloaded,
+  markChaptersRemovedOffline,
   mergeLibraryWithCloud,
   toggleBookToOffline,
   toggleBookToOnline,
@@ -903,12 +918,6 @@ export default function App() {
             isPlaying: false,
             sleepTimerEndOfChapter: false,
           }));
-          if (transition.pausedForSleepTimer) {
-            pushToast({
-              message: 'Sleep timer paused at end of chapter',
-              tone: 'violet',
-            });
-          }
         }
         return;
       }
@@ -991,12 +1000,6 @@ export default function App() {
           isPlaying: false,
           sleepTimerEndOfChapter: false,
         }));
-        if (transition.pausedForSleepTimer) {
-          pushToast({
-            message: 'Sleep timer paused at end of chapter',
-            tone: 'violet',
-          });
-        }
         return;
       }
 
@@ -1192,25 +1195,6 @@ export default function App() {
             })
           );
         }
-
-        // Surface explicit per-source error toast (never silent mock fallback)
-        const failed = result.sourceStatuses.filter(
-          (s) => s.status === 'error' && s.error !== 'Cancelled'
-        );
-        if (failed.length > 0 && (query.trim().length > 0 || result.items.length === 0)) {
-          const failedSummary = failed
-            .slice(0, 2)
-            .map((f) => `${f.sourceName}${f.error ? ` (${f.error})` : ''}`)
-            .join(', ');
-          pushToast({
-            message:
-              failed.length === result.sourceStatuses.length
-                ? 'All search sources offline'
-                : `${failed.length} source${failed.length > 1 ? 's' : ''} unavailable`,
-            detail: failedSummary,
-            tone: 'amber',
-          });
-        }
       } finally {
         if (reqId === searchRequestIdRef.current) {
           setIsSearching(false);
@@ -1219,7 +1203,7 @@ export default function App() {
         }
       }
     },
-    [ecosystemState, pushToast]
+    [ecosystemState]
   );
 
   const handleSearchCatalog = useCallback(
@@ -1270,19 +1254,6 @@ export default function App() {
     }
 
     setUnclaimedServer(null);
-    if (res.details.state === 'server_connected' && res.session) {
-      pushToast({
-        message: `Connected to ${res.session.serverName}`,
-        detail: 'Companion services, server storage & cloud sync active.',
-        tone: 'emerald',
-      });
-    } else {
-      pushToast({
-        message: 'Signed in · Cloud Sync active',
-        detail: 'Theme, text size, progress & bookmarks synced.',
-        tone: 'violet',
-      });
-    }
   };
 
   const handleSignUpCredentials = async (payload: {
@@ -1302,14 +1273,6 @@ export default function App() {
     setEcosystemState(res.details.state);
     setAccountEmail(res.details.session?.user?.email ?? payload.username);
     setSession(res.session);
-    pushToast({
-      message:
-        res.details.state === 'server_connected'
-          ? `Connected to ${res.session?.serverName ?? 'Home Server'}`
-          : 'Ecosystem account ready',
-      detail: 'Cloud preferences & reading progress sync enabled.',
-      tone: 'emerald',
-    });
   };
 
   const handleSignInQr = async (qrPayloadOrCode: string) => {
@@ -1318,13 +1281,6 @@ export default function App() {
     setAccountEmail(res.details.session?.user?.email ?? null);
     setSession(res.session);
     setUnclaimedServer(null);
-    pushToast({
-      message: 'Quick Phone Sign-In complete',
-      detail: res.session
-        ? `Paired with ${res.session.serverName} (${res.session.latencyMs}ms)`
-        : 'Ecosystem cloud sync active.',
-      tone: 'emerald',
-    });
   };
 
   const handleCreateQrSession = async () => {
@@ -1345,13 +1301,13 @@ export default function App() {
     setUnclaimedServer(null);
     setEcosystemState(res.details.state);
     setSession(res.session);
-    pushToast({
-      message: res.session ? `Connected to ${res.session.serverName}` : 'Server saved',
-      detail: res.session
-        ? `Health verified (${res.session.latencyMs}ms)`
-        : 'Server is currently unreachable — cloud sync remains active.',
-      tone: res.session ? 'emerald' : 'amber',
-    });
+    if (!res.session) {
+      pushToast({
+        message: 'Server unreachable',
+        detail: 'Cloud sync remains active.',
+        tone: 'amber',
+      });
+    }
   };
 
   const handleClaimServer = async (serverUrl: string) => {
@@ -1369,11 +1325,6 @@ export default function App() {
     setAccountEmail(null);
     setSession(null);
     setUnclaimedServer(null);
-    pushToast({
-      message: 'Switched to Standalone Mode',
-      detail: 'Using on-device vault & direct sources.',
-      tone: 'cyan',
-    });
   };
 
   const handleTestConnection = async () => {
@@ -1381,11 +1332,6 @@ export default function App() {
     const res = await authService.testConnection(session);
     if (res.ok) {
       setSession((prev) => (prev ? { ...prev, latencyMs: res.latencyMs } : prev));
-      pushToast({
-        message: `Home Server verified (${res.latencyMs}ms)`,
-        detail: 'Companion proxy & media telemetry reachable.',
-        tone: 'emerald',
-      });
     } else {
       setEcosystemState('cloud_synced');
       pushToast({
@@ -1490,17 +1436,6 @@ export default function App() {
       discoverService.saveSources(next);
       return next;
     });
-    pushToast({
-      message:
-        res.status === 'online'
-          ? `${source.name} Online (${res.latencyMs}ms)`
-          : `${source.name} Test Failed`,
-      detail:
-        res.status === 'online'
-          ? 'Verified reachable for Smart Search.'
-          : res.error || 'Check the source URL or network connection.',
-      tone: res.status === 'online' ? 'emerald' : 'amber',
-    });
   };
 
   const handleAddSource = async (input: CreateSourceInput) => {
@@ -1523,18 +1458,6 @@ export default function App() {
     setSources(finalSources);
     discoverService.saveSources(finalSources);
 
-    pushToast({
-      message:
-        probe.status === 'online'
-          ? `Added ${verified.name} (${probe.latencyMs}ms)`
-          : `Added ${verified.name} (Offline)`,
-      detail:
-        probe.status === 'online'
-          ? 'Reachability verified · Active immediately in Discover Smart Search.'
-          : probe.error || 'Saved, but live reachability test failed.',
-      tone: probe.status === 'online' ? 'emerald' : 'amber',
-    });
-
     void executeCatalogSearch(activeSearchQueryRef.current, {
       page: 1,
       append: false,
@@ -1547,10 +1470,6 @@ export default function App() {
     const next = sourcesRef.current.map((s) => (s.id === saved.id ? saved : s));
     sourcesRef.current = next;
     setSources(next);
-    pushToast({
-      message: `Updated ${saved.name}`,
-      tone: 'cyan',
-    });
     void executeCatalogSearch(activeSearchQueryRef.current, {
       page: 1,
       append: false,
@@ -1575,10 +1494,6 @@ export default function App() {
     sourcesRef.current = next;
     setSources(next);
     discoverService.saveSources(next);
-    pushToast({
-      message: target ? `Removed ${target.name}` : 'Source removed',
-      tone: 'amber',
-    });
     void executeCatalogSearch(activeSearchQueryRef.current, {
       page: 1,
       append: false,
@@ -1619,16 +1534,6 @@ export default function App() {
         sourcesRef.current = next;
         setSources(next);
         discoverService.saveSources(next);
-        pushToast({
-          message: `Synced ${additions.length} Prowlarr indexers`,
-          detail: additions.map((a) => a.name).join(', '),
-          tone: 'emerald',
-        });
-      } else {
-        pushToast({
-          message: 'All Prowlarr indexers already synced',
-          tone: 'cyan',
-        });
       }
       return;
     }
@@ -1651,11 +1556,6 @@ export default function App() {
       discoverService.saveSources(toggledList);
 
       if (!nextEnabled) {
-        pushToast({
-          message: `Disabled ${existing.name}`,
-          detail: 'Excluded from Discover Smart Search.',
-          tone: 'cyan',
-        });
         void executeCatalogSearch(activeSearchQueryRef.current, {
           page: 1,
           append: false,
@@ -1673,17 +1573,6 @@ export default function App() {
       sourcesRef.current = verifiedList;
       setSources(verifiedList);
       discoverService.saveSources(verifiedList);
-      pushToast({
-        message:
-          probe.status === 'online'
-            ? `Enabled ${existing.name} (${probe.latencyMs}ms)`
-            : `Enabled ${existing.name} (Offline)`,
-        detail:
-          probe.status === 'online'
-            ? 'Verified reachable · Included in Discover Smart Search.'
-            : probe.error || 'Enabled, but reachability check failed.',
-        tone: probe.status === 'online' ? 'emerald' : 'amber',
-      });
       void executeCatalogSearch(activeSearchQueryRef.current, {
         page: 1,
         append: false,
@@ -1727,18 +1616,6 @@ export default function App() {
     setSources(verifiedList);
     discoverService.saveSources(verifiedList);
 
-    pushToast({
-      message:
-        probe.status === 'online'
-          ? `Enabled ${created.name} (${probe.latencyMs}ms)`
-          : `Added ${created.name} (Reachability Error)`,
-      detail:
-        probe.status === 'online'
-          ? 'Live test passed · Active immediately in Discover Smart Search.'
-          : probe.error || 'Source added, but probe could not reach endpoint.',
-      tone: probe.status === 'online' ? 'emerald' : 'amber',
-    });
-
     void executeCatalogSearch(activeSearchQueryRef.current, {
       page: 1,
       append: false,
@@ -1757,13 +1634,6 @@ export default function App() {
     if (target === 'server') {
       const serverQueueItem = queueService.buildQueueItem(item, 'server', false, release);
       setQueue((prev) => [serverQueueItem, ...prev]);
-      pushToast({
-        message: 'Sending to Home Server...',
-        detail: `${item.title} (${formatLabel}) via ${sourceLabel}`,
-        tone: 'violet',
-        actionLabel: 'View Queue',
-        onAction: () => navigateTo('settings:queue'),
-      });
       void executeServerDownload(item, release).then(async (res) => {
         if (res.ok) {
           const refreshed = await queueService.getQueue(true);
@@ -1771,11 +1641,6 @@ export default function App() {
             const localOnly = prev.filter((q) => q.origin === 'device');
             const serverItems = refreshed.filter((q) => q.origin === 'server');
             return [...localOnly, ...serverItems];
-          });
-          pushToast({
-            message: 'Queued on Home Server',
-            detail: res.detail,
-            tone: 'emerald',
           });
         } else {
           setQueue((prev) =>
@@ -1797,13 +1662,6 @@ export default function App() {
 
     const newItem = queueService.buildQueueItem(item, 'device', false, release);
     setQueue((prev) => [newItem, ...prev]);
-    pushToast({
-      message: 'Downloading to Device',
-      detail: `${item.title} (${formatLabel}) via ${sourceLabel}`,
-      tone: 'cyan',
-      actionLabel: 'View Queue',
-      onAction: () => navigateTo('settings:queue'),
-    });
 
     const controller = new AbortController();
     downloadAbortRef.current.set(newItem.id, controller);
@@ -1838,13 +1696,6 @@ export default function App() {
         }
         const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
         setStorageSnapshot(snap);
-        pushToast({
-          message: 'Saved to Library',
-          detail: `${savedBook.title} (${savedBook.format}) ready offline`,
-          tone: 'emerald',
-          actionLabel: 'Open',
-          onAction: () => handleOpenBook(savedBook),
-        });
       })
       .catch((err) => {
         downloadAbortRef.current.delete(newItem.id);
@@ -1892,32 +1743,13 @@ export default function App() {
       return !libraryTitles.has(key) && !activeQueueTitles.has(key);
     });
 
-    const skippedCount = entries.length - toQueue.length;
     if (toQueue.length === 0) {
-      pushToast({
-        message: 'Already in Library or Queue',
-        detail: `All ${entries.length} items from ${seriesTitle} are already saved or queued.`,
-        tone: 'emerald',
-      });
       return;
     }
 
     for (const entry of toQueue) {
       handleDownloadDiscoverItem(entry.item, target, entry.release);
     }
-
-    pushToast({
-      message: `Queued ${toQueue.length} item${toQueue.length === 1 ? '' : 's'} from ${seriesTitle}`,
-      detail:
-        skippedCount > 0
-          ? `Skipped ${skippedCount} already in Library/Queue.`
-          : target === 'server'
-            ? 'Sent to Home Server queue.'
-            : 'Downloading to on-device vault.',
-      tone: target === 'server' ? 'violet' : 'cyan',
-      actionLabel: 'View Queue',
-      onAction: () => navigateTo('settings:queue'),
-    });
   };
 
   // Zero-storage immediate streaming ("Read Now" / "Listen Now") from Discover
@@ -1940,11 +1772,6 @@ export default function App() {
         activeBookId: streamBook.id,
         isPlaying: true,
       }));
-      pushToast({
-        message: 'Streaming Audiobook',
-        detail: `${streamBook.title} · Zero local storage used`,
-        tone: 'emerald',
-      });
       return;
     }
 
@@ -1966,11 +1793,6 @@ export default function App() {
         b.title.trim().toLowerCase() === item.title.trim().toLowerCase()
     );
     if (existing) {
-      pushToast({
-        message: 'Already in Library',
-        detail: existing.title,
-        tone: 'cyan',
-      });
       return;
     }
     const streamBook = createStreamLibraryBook(item, release);
@@ -1978,16 +1800,6 @@ export default function App() {
     if (ecosystemState !== 'standalone') {
       void upsertNocturneLibraryItem(libraryBookToCloudInput(streamBook)).catch(() => {});
     }
-    pushToast({
-      message:
-        streamBook.kind === 'audiobook'
-          ? 'Added to Audio (☁️ Online)'
-          : 'Added to Library (☁️ Online)',
-      detail: `${streamBook.title} · Stream anytime or download for offline`,
-      tone: 'emerald',
-      actionLabel: streamBook.kind === 'audiobook' ? 'Open Audio' : 'Open Library',
-      onAction: () => setActiveTab(streamBook.kind === 'audiobook' ? 'audio' : 'library'),
-    });
   };
 
   // Add all items in a grouped series as lightweight Online (`storageMode: 'stream'`) entries
@@ -2006,11 +1818,6 @@ export default function App() {
       additions.push(createStreamLibraryBook(entry.item, entry.release));
     }
     if (additions.length === 0) {
-      pushToast({
-        message: 'Series already in Library',
-        detail: seriesTitle,
-        tone: 'cyan',
-      });
       return;
     }
     setLibrary((prev) => [...additions, ...prev]);
@@ -2019,14 +1826,308 @@ export default function App() {
         void upsertNocturneLibraryItem(libraryBookToCloudInput(b)).catch(() => {});
       }
     }
-    pushToast({
-      message: `Added ${additions.length} titles from ${seriesTitle}`,
-      detail: 'Saved as ☁️ Online — stream anytime or download for offline',
-      tone: 'emerald',
-      actionLabel: 'Open Library',
-      onAction: () => setActiveTab('library'),
-    });
   };
+
+  // Save a pre-built Smart Imported (or manually gap-filled) Online LibraryBook and show summary toast
+  const handleAddSmartImportedBook = useCallback(
+    (book: LibraryBook, summaryToast?: string) => {
+      setLibrary((prev) => {
+        const existsIdx = prev.findIndex(
+          (b) =>
+            b.id === book.id ||
+            b.title.trim().toLowerCase() === book.title.trim().toLowerCase()
+        );
+        if (existsIdx >= 0) {
+          const next = [...prev];
+          next[existsIdx] = { ...prev[existsIdx], ...book };
+          return next;
+        }
+        return [book, ...prev];
+      });
+      if (ecosystemState !== 'standalone') {
+        void upsertNocturneLibraryItem(libraryBookToCloudInput(book)).catch(() => {});
+      }
+      if (summaryToast) {
+        pushToast({
+          message: summaryToast,
+          tone: 'emerald',
+          actionLabel: 'Library',
+          onAction: () => navigateTo('library'),
+        });
+      }
+    },
+    [ecosystemState, navigateTo, pushToast]
+  );
+
+  // One-Tap ⚡ Smart Import: resolves sources (reusing cached snapshot if available),
+  // picks cleanest primary source via Smart Pick, auto-fills any missing chapters from
+  // secondary sources, and saves the complete Online (0 MB) series to Library.
+  const handleSmartImportSeries = useCallback(
+    async (item: DiscoverItem, cachedSnapshot?: SourceResolutionSnapshot) => {
+      const existing = libraryRef.current.find(
+        (b) =>
+          b.id === item.id ||
+          b.title.trim().toLowerCase() === item.title.trim().toLowerCase()
+      );
+      if (existing) {
+        pushToast({
+          message: `${item.title} is already in your Library`,
+          tone: 'cyan',
+          actionLabel: 'Open Library',
+          onAction: () => navigateTo('library'),
+        });
+        return;
+      }
+
+      const isConn = connectionMode === 'connected';
+      const snap =
+        cachedSnapshot && cachedSnapshot.sources.length > 0
+          ? cachedSnapshot
+          : await resolveSourcesForItem(item, {
+              sources: sourcesRef.current,
+              isServerConnected: isConn,
+              onUpdate: () => {},
+            });
+
+      if (!snap || snap.sources.length === 0) {
+        pushToast({
+          message: `No active sources found for ${item.title}`,
+          detail: 'Try enabling more sources in Settings → Sources.',
+          tone: 'amber',
+        });
+        return;
+      }
+
+      const smartResult = evaluateResolvedSources(snap.sources, {
+        rules: settings.smartRouting,
+        isConnected: isConn,
+        itemKind: item.kind,
+        item,
+      });
+
+      const primary = smartResult.winner ?? snap.sources[0];
+      const primaryEval = smartResult.evaluationsBySourceId[primary.sourceId];
+      const primaryChapters = sourceEntryToSeriesChapters(primary, {
+        classifications: primaryEval?.itemClassifications,
+        seriesTitle: item.title,
+      });
+
+      const missingReport = detectMissingChapters({
+        primaryChapters,
+        officialTotalChapters:
+          smartResult.officialTargetCount ??
+          item.officialChapterCount ??
+          item.totalChapters,
+        allResolvedSources: snap.sources,
+        smartPickResult: smartResult,
+      });
+
+      let mergedChapters = primaryChapters;
+      let addedBreakdownText = '';
+
+      if (missingReport.missingCount > 0 && snap.sources.length > 1) {
+        const completed = smartCompleteSeriesChapters({
+          primaryChapters,
+          primarySourceId: primary.sourceId,
+          missingNumbers: missingReport.missingNumbers,
+          secondarySources: snap.sources,
+          smartPickResult: smartResult,
+          item,
+        });
+        mergedChapters = completed.mergedChapters;
+        if (completed.addedBySource.length > 0) {
+          addedBreakdownText = completed.addedBySource
+            .map((s) => `${s.count} from ${s.sourceName}`)
+            .join(' + ');
+        }
+      }
+
+      const targetCount =
+        missingReport.targetTotalChapters > 0
+          ? missingReport.targetTotalChapters
+          : mergedChapters.length;
+
+      const onlineBook = buildSmartImportedLibraryBook({
+        item,
+        primarySource: primary,
+        mergedChapters,
+        officialTotalChapters: targetCount,
+      });
+
+      const countSummary =
+        targetCount > 0 ? `${mergedChapters.length}/${targetCount} ch` : `${mergedChapters.length} ch`;
+      const sourceBreakdown = addedBreakdownText
+        ? `${primaryChapters.length} from ${primary.sourceName} + ${addedBreakdownText}`
+        : `${primaryChapters.length} from ${primary.sourceName}`;
+
+      handleAddSmartImportedBook(
+        onlineBook,
+        `Imported ${item.title} (${countSummary}) — ${sourceBreakdown}`
+      );
+    },
+    [connectionMode, handleAddSmartImportedBook, navigateTo, pushToast, settings.smartRouting]
+  );
+
+  // Selective Chapter Downloads: queues only the selected chapters into Settings -> Queue & localVault
+  const handleDownloadChaptersForOffline = useCallback(
+    (book: LibraryBook, chapters: SeriesChapterEntry[]) => {
+      if (chapters.length === 0) return;
+
+      // Ensure the book carries its chapter manifest so offline chapter state persists cleanly
+      setLibrary((prev) =>
+        prev.map((b) =>
+          b.id === book.id && (!b.seriesChapters || b.seriesChapters.length === 0)
+            ? { ...b, seriesChapters: chapters }
+            : b
+        )
+      );
+
+      for (const ch of chapters) {
+        const qId = `q-ch-${book.id}-${ch.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const queueEntry: QueueItem = {
+          id: qId,
+          bookId: book.id,
+          chapterId: ch.id,
+          title: `${book.title} — ${ch.title}`,
+          author: book.author,
+          kind: book.kind,
+          format: ch.format ?? book.format,
+          sizeLabel: ch.sizeMb ? `${ch.sizeMb} MB` : 'Chapter',
+          sizeMb: ch.sizeMb ?? 0,
+          sourceName: ch.sourceName || book.primarySourceName || book.sourceId || 'Direct',
+          origin: 'device',
+          seeds: 0,
+          status: 'downloading',
+          progress: 5,
+          speedMbps: 0,
+          etaLabel: 'Starting...',
+          coverTheme: book.coverTheme,
+          coverImageUrl: book.coverImageUrl,
+          sourceTier: 'direct',
+        };
+
+        setQueue((prev) => [queueEntry, ...prev]);
+
+        const controller = new AbortController();
+        downloadAbortRef.current.set(qId, controller);
+
+        void downloadSeriesChapterToVault(book, ch, {
+          signal: controller.signal,
+          onProgress: ({ progress, speedMbps, etaLabel }) => {
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === qId
+                  ? { ...q, status: 'downloading', progress, speedMbps, etaLabel }
+                  : q
+              )
+            );
+          },
+        })
+          .then(async (res) => {
+            downloadAbortRef.current.delete(qId);
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === qId
+                  ? { ...q, status: 'completed', progress: 100, speedMbps: 0, etaLabel: 'Saved' }
+                  : q
+              )
+            );
+            setLibrary((prev) =>
+              prev.map((b) =>
+                b.id === book.id
+                  ? markChaptersDownloaded(b, [
+                      { chapterId: res.chapterId, sizeBytes: res.sizeBytes },
+                    ])
+                  : b
+              )
+            );
+            const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
+            setStorageSnapshot(snap);
+          })
+          .catch((err) => {
+            downloadAbortRef.current.delete(qId);
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === qId
+                  ? {
+                      ...q,
+                      status: 'paused',
+                      speedMbps: 0,
+                      etaLabel: 'Error',
+                      errorMessage: err instanceof Error ? err.message : 'Download failed',
+                    }
+                  : q
+              )
+            );
+          });
+      }
+
+      pushToast({
+        message: `Queued ${chapters.length} ${chapters.length === 1 ? 'chapter' : 'chapters'} for offline`,
+        detail: book.title,
+        tone: 'cyan',
+        actionLabel: 'Queue',
+        onAction: () => navigateTo('settings:queue'),
+      });
+    },
+    [ecosystemState, navigateTo, pushToast]
+  );
+
+  // Remove offline copies for specific chapters while keeping them in Library as ☁️ Online
+  const handleRemoveChaptersOffline = useCallback(
+    (bookId: string, chapterIds: string[]) => {
+      if (chapterIds.length === 0) return;
+      void deleteChapterBlobs(bookId, chapterIds).then(async () => {
+        const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
+        setStorageSnapshot(snap);
+      });
+      setLibrary((prev) =>
+        prev.map((b) => (b.id === bookId ? markChaptersRemovedOffline(b, chapterIds) : b))
+      );
+      pushToast({
+        message: `Removed ${chapterIds.length} offline ${
+          chapterIds.length === 1 ? 'chapter' : 'chapters'
+        }`,
+        detail: 'Kept in Library as ☁️ Online',
+        tone: 'cyan',
+      });
+    },
+    [ecosystemState, pushToast]
+  );
+
+  // Merge newly found missing chapters from secondary sources into an existing Library series
+  const handleMergeMissingChaptersIntoLibrary = useCallback(
+    (bookId: string, addedChapters: SeriesChapterEntry[], summaryText: string) => {
+      if (addedChapters.length === 0) {
+        pushToast({ message: summaryText || 'No additional missing chapters found.', tone: 'amber' });
+        return;
+      }
+      setLibrary((prev) =>
+        prev.map((b) => {
+          if (b.id !== bookId) return b;
+          const existing = b.seriesChapters ?? [];
+          const existingIds = new Set(existing.map((c) => c.id));
+          const uniqueAdditions = addedChapters.filter((c) => !existingIds.has(c.id));
+          const merged = sortSeriesChaptersNaturally([...existing, ...uniqueAdditions]);
+          const updated: LibraryBook = {
+            ...b,
+            seriesChapters: merged,
+            totalChapters: Math.max(b.totalChapters ?? 0, merged.length),
+            updatedAt: Date.now(),
+          };
+          if (ecosystemState !== 'standalone') {
+            void upsertNocturneLibraryItem(libraryBookToCloudInput(updated)).catch(() => {});
+          }
+          return updated;
+        })
+      );
+      pushToast({
+        message: summaryText,
+        tone: 'emerald',
+      });
+    },
+    [ecosystemState, pushToast]
+  );
 
   // Flip an ☁️ Online Library/Audio item to 📱 Offline by downloading it locally
   const handleDownloadForOffline = (book: LibraryBook) => {
@@ -2081,11 +2182,6 @@ export default function App() {
 
     const queueItem = queueService.buildQueueItem(syntheticItem, 'device', false, syntheticRelease);
     setQueue((prev) => [queueItem, ...prev]);
-    pushToast({
-      message: 'Downloading for Offline',
-      detail: `${book.title} (${book.format})`,
-      tone: 'cyan',
-    });
 
     const controller = new AbortController();
     downloadAbortRef.current.set(queueItem.id, controller);
@@ -2130,11 +2226,6 @@ export default function App() {
         );
         const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
         setStorageSnapshot(snap);
-        pushToast({
-          message: 'Ready Offline (📱)',
-          detail: `${book.title} saved to device vault`,
-          tone: 'emerald',
-        });
       })
       .catch((err) => {
         downloadAbortRef.current.delete(queueItem.id);
@@ -2162,11 +2253,6 @@ export default function App() {
     setLibrary((prev) =>
       prev.map((b) => (b.id === bookId ? toggleBookToOnline(b) : b))
     );
-    pushToast({
-      message: 'Removed local download',
-      detail: 'Kept in Library as ☁️ Online with your progress intact.',
-      tone: 'cyan',
-    });
   };
 
   // Completely delete a book or audiobook from Library state, local IndexedDB vault, and Supabase when signed in
@@ -2201,18 +2287,8 @@ export default function App() {
       setSeries(nextSeries);
       const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
       setStorageSnapshot(snap);
-
-      pushToast({
-        message: 'Deleted from Library',
-        detail: target
-          ? wasOffline
-            ? `${target.title} & its offline files were removed.`
-            : `${target.title} was removed from your library.`
-          : 'Item removed from your library.',
-        tone: 'amber',
-      });
     },
-    [activeReaderBookId, ecosystemState, pushToast]
+    [activeReaderBookId, ecosystemState]
   );
 
   // Manual "Scan Device Folder" (Documents/Nocturne) handler for Settings -> Storage
@@ -2223,17 +2299,6 @@ export default function App() {
       setSeries(await libraryService.getSeries(res.updatedLibrary));
       const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
       setStorageSnapshot(snap);
-      pushToast({
-        message: 'Device folder scan complete',
-        detail: `Relinked ${res.relinkedCount} offline file${res.relinkedCount === 1 ? '' : 's'} · Imported ${res.importedCount} new`,
-        tone: 'emerald',
-      });
-    } else {
-      pushToast({
-        message: 'Documents/Nocturne scanned',
-        detail: 'All detected offline files are already linked in your Library.',
-        tone: 'cyan',
-      });
     }
   };
 
@@ -2402,10 +2467,6 @@ export default function App() {
         return { ...b, cachedLocally: nextCached, location: nextLocation };
       })
     );
-    pushToast({
-      message: 'Offline pin updated',
-      tone: 'cyan',
-    });
   };
 
   const handleReorderQueue = (fromId: string, toId: string) => {
@@ -2446,11 +2507,6 @@ export default function App() {
     a.download = `nocturne-vault-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    pushToast({
-      message: 'Local backup exported',
-      detail: 'Vault manifest & reading positions saved as JSON.',
-      tone: 'emerald',
-    });
   };
 
   const handleAudioSeek = useCallback(
@@ -2512,9 +2568,8 @@ export default function App() {
   const handleAudioChangeRate = useCallback(
     (rate: number) => {
       setAudioPlayer((p) => ({ ...p, playbackRate: rate }));
-      pushToast({ message: `Playback speed: ${rate}x`, tone: 'cyan' });
     },
-    [pushToast]
+    []
   );
 
   const handleAudioSetSleepTimer = useCallback(
@@ -2525,16 +2580,8 @@ export default function App() {
         sleepTimerRemainingSec: endOfChapter ? null : minutes ? minutes * 60 : null,
         sleepTimerEndOfChapter: endOfChapter,
       }));
-      pushToast({
-        message: endOfChapter
-          ? 'Sleep timer: End of Chapter'
-          : minutes
-          ? `Sleep timer set (${minutes}m)`
-          : 'Sleep timer off',
-        tone: 'violet',
-      });
     },
-    [pushToast]
+    []
   );
 
   const handleAudioSelectChapter = useCallback(
@@ -2626,12 +2673,10 @@ export default function App() {
         if (ecosystemState !== 'standalone' && existing.cloudId) {
           void deleteNocturneBookmark(existing.cloudId).catch(() => {});
         }
-        pushToast({ message: 'Bookmark removed', tone: 'amber' });
         return;
       }
 
       setBookmarks((prev) => [item, ...prev]);
-      pushToast({ message: 'Page bookmarked', tone: 'cyan' });
       if (ecosystemState !== 'standalone') {
         void addNocturneBookmark({
           item_key: item.bookId,
@@ -2646,7 +2691,7 @@ export default function App() {
           .catch(() => {});
       }
     },
-    [bookmarks, ecosystemState, pushToast]
+    [bookmarks, ecosystemState]
   );
 
   return (
@@ -2703,6 +2748,8 @@ export default function App() {
             onStreamItem={handleStreamDiscoverItem}
             onAddToLibrary={handleAddToLibrary}
             onAddSeriesToLibrary={handleAddSeriesToLibrary}
+            onSmartImportSeries={handleSmartImportSeries}
+            onAddSmartImportedBook={handleAddSmartImportedBook}
             onOpenConnectModal={() => setConnectModalOpen(true)}
             onManageSources={() => setSourceManagerModalOpen(true)}
             onNavigateTab={(target) => navigateTo(target)}
@@ -2730,14 +2777,14 @@ export default function App() {
               if (ecosystemState !== 'standalone') {
                 void upsertNocturneLibraryItem(libraryBookToCloudInput(created)).catch(() => {});
               }
-              pushToast({
-                message: 'Imported to On-Device Vault',
-                detail: `${created.title} (${created.format})`,
-                tone: 'cyan',
-              });
             }}
             onTogglePinOffline={handleTogglePinOffline}
             onDownloadForOffline={handleDownloadForOffline}
+            onDownloadChapters={handleDownloadChaptersForOffline}
+            onRemoveChaptersOffline={handleRemoveChaptersOffline}
+            onMergeMissingChapters={handleMergeMissingChaptersIntoLibrary}
+            sources={sources}
+            smartRouting={settings.smartRouting}
             onRemoveDownloadKeepInLibrary={handleRemoveDownloadKeepInLibrary}
             onDeleteFromLibrary={handleDeleteFromLibrary}
             isSignedIn={ecosystemState !== 'standalone'}
@@ -2778,13 +2825,6 @@ export default function App() {
               if (ecosystemState !== 'standalone') {
                 await syncCloudStateFromSupabase();
               }
-              pushToast({
-                message:
-                  connectionMode === 'connected'
-                    ? `Synced with ${session?.serverName ?? 'Home Server'}`
-                    : 'Local vault rescanned',
-                tone: 'emerald',
-              });
             }}
             onOpenConnectModal={() => setConnectModalOpen(true)}
           />
@@ -2853,11 +2893,6 @@ export default function App() {
                 void upsertNocturneLibraryItem(libraryBookToCloudInput(created)).catch(() => {});
               }
               setAudioPlayer((p) => ({ ...p, activeBookId: created.id, isPlaying: true }));
-              pushToast({
-                message: 'Audiobook imported locally',
-                detail: `${created.title} ready for offline playback`,
-                tone: 'emerald',
-              });
             }}
             onTogglePinOffline={handleTogglePinOffline}
             onDownloadForOffline={handleDownloadForOffline}
@@ -2911,7 +2946,6 @@ export default function App() {
                 downloadAbortRef.current.get(id)?.abort();
               }
               setQueue((prev) => prev.filter((item) => item.id !== id));
-              pushToast({ message: 'Removed from queue', tone: 'amber' });
             }}
             onPromoteQueueRequested={(id) => {
               setQueue((prev) =>
@@ -2930,25 +2964,15 @@ export default function App() {
                     : item
                 )
               );
-              pushToast({ message: 'Moved to active downloads', tone: 'cyan' });
             }}
             onReorderQueue={handleReorderQueue}
             onMoveQueueStep={handleMoveQueueStep}
             onCleanUpQueue={() => {
               setQueue((prev) => prev.filter((i) => i.status !== 'completed'));
-              pushToast({ message: 'Completed transfers cleared', tone: 'cyan' });
             }}
             onRefreshQueue={async () => {
               const refreshed = await queueService.getQueue(ecosystemState === 'server_connected');
               setQueue(refreshed);
-              pushToast({
-                message: 'Queue refreshed',
-                detail:
-                  connectionMode === 'connected'
-                    ? 'Synced device + Home Server transfers'
-                    : 'Refreshed direct on-device transfers',
-                tone: 'emerald',
-              });
             }}
             onUpdateSettings={handleUpdateSettings}
             onUpdateSmartRouting={handleUpdateSmartRouting}
@@ -2981,14 +3005,6 @@ export default function App() {
                     : b
                 )
               );
-              pushToast({
-                message: 'Removed local copy',
-                detail:
-                  connectionMode === 'connected'
-                    ? 'Archive remains stored safely on Home Server.'
-                    : 'Freed space from your device vault.',
-                tone: 'cyan',
-              });
             }}
             onCleanUpFiles={() => {
               void clearVaultCategory('cache').then(async () => {
@@ -3006,11 +3022,6 @@ export default function App() {
                     : b
                 )
               );
-              pushToast({
-                message: 'Finished cache cleaned up',
-                detail: 'Freed local storage from 100% completed titles.',
-                tone: 'emerald',
-              });
             }}
             onExportBackup={handleExportBackup}
             onScanDeviceFolder={handleScanDeviceFolder}
@@ -3031,11 +3042,6 @@ export default function App() {
               if (ecosystemState !== 'standalone') {
                 await syncCloudStateFromSupabase();
               }
-              pushToast({
-                message: 'Vault synchronized',
-                detail: `${session?.serverName ?? 'Home Server'} · ${snap.serverMountPath}`,
-                tone: 'emerald',
-              });
             }}
             onOpenBook={handleOpenBook}
           />
@@ -3103,7 +3109,6 @@ export default function App() {
           onUpdateProgress={handleUpdateBookProgress}
           onAddHighlight={(item) => {
             setHighlights((prev) => [item, ...prev]);
-            pushToast({ message: 'Highlight saved', tone: 'cyan' });
           }}
           onRemoveHighlight={(id) =>
             setHighlights((prev) => prev.filter((h) => h.id !== id))
@@ -3113,34 +3118,44 @@ export default function App() {
         />
       )}
 
-      {/* LIVE GLASS TOAST NOTIFICATION */}
+      {/* CRITICAL / ACTIONABLE TOAST NOTIFICATION */}
       {toast && (
         <div
           role="status"
-          className="fixed toast-safe-top right-4 z-[60] max-w-sm glass-panel-elevated rounded-2xl px-4 py-3 border border-cyan-500/55 shadow-[0_12px_34px_rgba(0,0,0,0.5)] flex items-center justify-between gap-3"
+          className="fixed toast-safe-top left-4 right-4 sm:left-auto sm:w-full sm:max-w-sm z-[60] glass-panel-elevated rounded-2xl px-4 py-3 border border-cyan-500/55 shadow-[0_12px_34px_rgba(0,0,0,0.5)] flex items-start justify-between gap-3"
         >
-          <div className="min-w-0">
-            <p className="text-xs font-bold text-slate-900 dark:text-white">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-bold text-slate-900 dark:text-white break-words">
               {toast.message}
             </p>
             {toast.detail && (
-              <p className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-300 truncate mt-0.5">
+              <p className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-300 break-words line-clamp-3 mt-0.5">
                 {toast.detail}
               </p>
             )}
           </div>
-          {toast.actionLabel && toast.onAction && (
+          <div className="flex items-center gap-1.5 shrink-0">
+            {toast.actionLabel && toast.onAction && (
+              <button
+                type="button"
+                onClick={() => {
+                  toast.onAction?.();
+                  setToast(null);
+                }}
+                className="min-h-[32px] px-3 py-1 rounded-lg grad-cyan text-slate-950 text-[11px] font-bold whitespace-nowrap cursor-pointer"
+              >
+                {toast.actionLabel}
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                toast.onAction?.();
-                setToast(null);
-              }}
-              className="min-h-[34px] px-3 py-1 rounded-lg grad-cyan text-slate-950 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
+              aria-label="Dismiss notification"
+              onClick={() => setToast(null)}
+              className="min-w-[28px] min-h-[28px] rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-500/15 text-xs font-bold cursor-pointer"
             >
-              {toast.actionLabel}
+              ×
             </button>
-          )}
+          </div>
         </div>
       )}
     </>

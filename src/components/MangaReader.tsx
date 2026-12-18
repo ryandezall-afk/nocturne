@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { BookmarkItem, ChapterProgressEntry, LibraryBook, MangaPageSpec } from '../types/nocturne';
 import { getBookBlobWithDeviceFallback } from '../services/deviceFolder';
+import { getChapterBlob } from '../services/localVault';
 import { extractCbzPageUrls } from '../services/archiveParser';
 import { fetchImageAsBlobUrl, SourceHttpError } from '../services/sources/http';
 import {
@@ -433,6 +434,8 @@ interface StreamChapterEntry {
   title: string;
   source: 'mangadex' | 'komga' | 'kavita' | 'adapter';
   sourceId?: string;
+  sourceName?: string;
+  mangadexChapterId?: string;
   pagesCount?: number;
   adapterChapter?: SourceChapter;
 }
@@ -579,6 +582,94 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
               pendingTargetPageRef.current = saved > 0 ? saved : 0;
               setImageUrls(urls);
             } else setPageError('No image pages found inside this CBZ archive.');
+          }
+          return;
+        }
+
+        // 0. Multi-source seriesChapters manifest (supports mixed-source series & per-chapter offline CBZ blobs)
+        if (book.seriesChapters && book.seriesChapters.length > 0) {
+          const entries: StreamChapterEntry[] = book.seriesChapters.map((sc) => {
+            const effSourceId = sc.sourceId || book.sourceId || 'direct';
+            const isMd = Boolean(sc.mangadexChapterId) || effSourceId === 'mangadex';
+            const adapter = !isMd ? getBuiltinAdapter(effSourceId) : undefined;
+            const referer =
+              adapter?.imageReferer ||
+              (sc.chapterUrl ? getImageRefererForUrl(sc.chapterUrl, effSourceId) : undefined);
+            return {
+              id: sc.id,
+              title: sc.title,
+              source: isMd ? 'mangadex' : 'adapter',
+              sourceId: effSourceId,
+              sourceName: sc.sourceName,
+              mangadexChapterId: sc.mangadexChapterId,
+              adapterChapter:
+                !isMd && sc.chapterUrl
+                  ? {
+                      id: sc.chapterId || sc.id,
+                      sourceId: effSourceId,
+                      title: sc.title,
+                      chapterNumber:
+                        sc.chapterNumber !== undefined ? String(sc.chapterNumber) : undefined,
+                      url: sc.chapterUrl,
+                      headers: referer ? { Referer: referer } : undefined,
+                    }
+                  : undefined,
+            };
+          });
+
+          const requestedUrl = (book.streamUrl || book.lastReadChapterUrl || '').trim();
+          const matchedIdx = book.lastReadChapterId
+            ? entries.findIndex(
+                (e) =>
+                  e.id === book.lastReadChapterId ||
+                  (e.mangadexChapterId && e.mangadexChapterId === book.lastReadChapterId)
+              )
+            : requestedUrl
+              ? entries.findIndex(
+                  (e) =>
+                    e.adapterChapter?.url === requestedUrl ||
+                    (e.adapterChapter?.url &&
+                      e.adapterChapter.url.replace(/\/+$/, '') === requestedUrl.replace(/\/+$/, ''))
+                )
+              : book.currentChapter && book.currentChapter > 1
+                ? Math.min(entries.length - 1, book.currentChapter - 1)
+                : 0;
+          const startIdx = matchedIdx >= 0 ? matchedIdx : 0;
+          const target = entries[startIdx];
+
+          if (!cancelled) {
+            setStreamChapters(entries);
+            setActiveChapterIdx(startIdx);
+            const saved = getSavedPageForChapter(target.id, startIdx);
+            pendingTargetPageRef.current = saved > 0 ? saved : 0;
+          }
+
+          // Prefer per-chapter offline CBZ blob in localVault if downloaded
+          const offlineChapterBlob = await getChapterBlob(book.id, target.id);
+          if (offlineChapterBlob) {
+            const urls = await extractCbzPageUrls(offlineChapterBlob);
+            createdCbzObjectUrls.push(...urls);
+            if (!cancelled) {
+              setIsStreamingRemote(false);
+              if (urls.length > 0) setImageUrls(urls);
+              else setPageError(`Offline chapter archive for ${target.title} had no pages.`);
+            }
+            return;
+          }
+
+          let urls: string[] = [];
+          if (target.source === 'mangadex') {
+            setSourceReferer('https://mangadex.org/');
+            urls = await fetchMangaDexChapterPages(target.mangadexChapterId || target.id);
+          } else if (target.source === 'adapter' && target.sourceId && target.adapterChapter) {
+            const adapter = getBuiltinAdapter(target.sourceId);
+            setSourceReferer(target.adapterChapter.headers?.Referer || adapter?.imageReferer);
+            urls = await fetchAdapterStreamPages(target.sourceId, target.adapterChapter);
+          }
+          if (!cancelled) {
+            setIsStreamingRemote(true);
+            if (urls.length > 0) setImageUrls(urls);
+            else setPageError(`No pages returned for ${target.title}.`);
           }
           return;
         }
@@ -942,10 +1033,22 @@ export const MangaReader: React.FC<MangaReaderProps> = ({
     setZoom(1);
     setPan({ x: 0, y: 0 });
     try {
+      // Check per-chapter offline CBZ blob in localVault first
+      const offlineChapterBlob = await getChapterBlob(book.id, target.id);
+      if (offlineChapterBlob) {
+        const localUrls = await extractCbzPageUrls(offlineChapterBlob);
+        if (localUrls.length > 0) {
+          setIsStreamingRemote(false);
+          setImageUrls(localUrls);
+          return;
+        }
+      }
+
+      setIsStreamingRemote(true);
       let urls: string[] = [];
       if (target.source === 'mangadex') {
         setSourceReferer('https://mangadex.org/');
-        urls = await fetchMangaDexChapterPages(target.id);
+        urls = await fetchMangaDexChapterPages(target.mangadexChapterId || target.id);
       } else if (target.source === 'adapter' && target.sourceId && target.adapterChapter) {
         const adapter = getBuiltinAdapter(target.sourceId);
         setSourceReferer(target.adapterChapter.headers?.Referer || adapter?.imageReferer);

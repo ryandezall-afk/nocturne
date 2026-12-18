@@ -102,6 +102,10 @@ export function createStreamLibraryBook(
     sourceId,
     sourceUrl,
     streamUrl,
+    primarySourceName: release?.sourceName || item.sourceName,
+    officialTotalChapters: item.officialChapterCount ?? item.totalChapters,
+    totalChapters: item.officialChapterCount ?? item.totalChapters,
+    aliases: item.aliases,
     serviceSource:
       sourceId === 'mangadex' || item.mangadexMangaId ? 'mangadex' : 'direct',
     mangadexMangaId: item.mangadexMangaId,
@@ -149,6 +153,77 @@ export function toggleBookToOnline(book: LibraryBook): LibraryBook {
     cachedLocally: false,
     location: nextLocation,
     localFilePath: undefined,
+    downloadedChapterIds: [],
+    seriesChapters: book.seriesChapters?.map((c) => ({
+      ...c,
+      offlineDownloaded: false,
+      offlineSizeBytes: undefined,
+    })),
+    updatedAt: Date.now(),
+  };
+}
+
+/**
+ * Marks a specific subset of chapters as 📱 Offline while keeping all other chapters ☁️ Online.
+ */
+export function markChaptersDownloaded(
+  book: LibraryBook,
+  chapterUpdates: Array<{ chapterId: string; sizeBytes?: number }>
+): LibraryBook {
+  if (chapterUpdates.length === 0) return book;
+  const sizeById = new Map(chapterUpdates.map((u) => [u.chapterId, u.sizeBytes]));
+  const nextIds = new Set(book.downloadedChapterIds ?? []);
+  for (const u of chapterUpdates) {
+    nextIds.add(u.chapterId);
+  }
+
+  const nextSeriesChapters = book.seriesChapters?.map((ch) =>
+    sizeById.has(ch.id)
+      ? {
+          ...ch,
+          offlineDownloaded: true,
+          offlineSizeBytes: sizeById.get(ch.id) ?? ch.offlineSizeBytes,
+        }
+      : ch
+  );
+
+  const allDownloaded =
+    Boolean(nextSeriesChapters && nextSeriesChapters.length > 0) &&
+    nextSeriesChapters!.every((ch) => nextIds.has(ch.id));
+
+  return {
+    ...book,
+    downloadedChapterIds: Array.from(nextIds),
+    seriesChapters: nextSeriesChapters,
+    cachedLocally: allDownloaded ? true : book.cachedLocally,
+    storageMode: allDownloaded ? 'offline' : book.storageMode ?? 'stream',
+    updatedAt: Date.now(),
+  };
+}
+
+/**
+ * Removes offline copies for a specific subset of chapters while keeping them in Library as ☁️ Online.
+ */
+export function markChaptersRemovedOffline(
+  book: LibraryBook,
+  chapterIds: string[]
+): LibraryBook {
+  if (chapterIds.length === 0) return book;
+  const removeSet = new Set(chapterIds);
+  const nextIds = (book.downloadedChapterIds ?? []).filter((id) => !removeSet.has(id));
+  const nextSeriesChapters = book.seriesChapters?.map((ch) =>
+    removeSet.has(ch.id)
+      ? { ...ch, offlineDownloaded: false, offlineSizeBytes: undefined }
+      : ch
+  );
+
+  return {
+    ...book,
+    downloadedChapterIds: nextIds,
+    seriesChapters: nextSeriesChapters,
+    cachedLocally: nextIds.length === 0 && book.seriesChapters?.length ? false : book.cachedLocally,
+    storageMode:
+      nextIds.length === 0 && book.seriesChapters?.length ? 'stream' : book.storageMode,
     updatedAt: Date.now(),
   };
 }
@@ -195,6 +270,9 @@ export function libraryBookToCloudInput(book: LibraryBook): UpsertNocturneLibrar
       lastReadChapterId: book.lastReadChapterId,
       lastReadChapterTitle: book.lastReadChapterTitle,
       lastReadChapterUrl: book.lastReadChapterUrl,
+      officialTotalChapters: book.officialTotalChapters,
+      primarySourceName: book.primarySourceName,
+      totalChapters: book.totalChapters,
     },
     added_at: book.addedAt ? new Date(book.addedAt).toISOString() : undefined,
   };

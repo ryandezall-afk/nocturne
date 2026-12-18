@@ -89,6 +89,62 @@ export interface SearchCatalogResult {
 
 export type CoverageUnit = 'books' | 'chapters' | 'volumes';
 
+export type ChapterItemRole = 'main' | 'duplicate' | 'split-part' | 'extra' | 'spinoff';
+
+export interface ChapterItemClassification {
+  role: ChapterItemRole;
+  canonicalNumber?: number;
+  partIndex?: number;
+  partTotal?: number;
+  label: string;
+  shortBadge: string;
+  skipRecommended: boolean;
+}
+
+export type DiagnosticTone = 'positive' | 'neutral' | 'warning' | 'danger';
+
+export interface SourceDiagnosticBadge {
+  label: string;
+  tone: DiagnosticTone;
+}
+
+export interface SourceHealthMetrics {
+  rawItemCount: number;
+  uniqueMainUnits: number;
+  duplicateCount: number;
+  splitPartCount: number;
+  extraCount: number;
+  spinoffItemCount: number;
+  gapCount: number;
+  missingCount: number | null;
+  overshootCount: number | null;
+  coverageRatio: number | null;
+  isSpinoffOrAnthologyMismatch: boolean;
+  isOmnibusOrBoxSet: boolean;
+  hasCleanNumbering: boolean;
+}
+
+export interface SourceSmartEvaluation {
+  sourceId: string;
+  score: number;
+  isActionable: boolean;
+  isHealthySeeds: boolean;
+  health: SourceHealthMetrics;
+  reasonBadges: SourceDiagnosticBadge[];
+  warnings: string[];
+  itemClassifications: Record<string, ChapterItemClassification>;
+}
+
+export interface SmartPickResult {
+  winner: ResolvedSourceEntry | null;
+  winnerEvaluation: SourceSmartEvaluation | null;
+  smartPickReason: string;
+  evaluationsBySourceId: Record<string, SourceSmartEvaluation>;
+  rankedSources: ResolvedSourceEntry[];
+  officialTargetCount: number | null;
+  officialTargetUnit: CoverageUnit | null;
+}
+
 export interface SourceCoverageItem {
   id: string;
   title: string;
@@ -100,6 +156,7 @@ export interface SourceCoverageItem {
   durationLabel?: string;
   release: SourceReleaseOption;
   discoverItem: DiscoverItem;
+  classification?: ChapterItemClassification;
 }
 
 export interface SourceCoverageBreakdown {
@@ -150,6 +207,16 @@ export interface SourceReleaseOption {
   archiveIdentifier?: string;
 }
 
+export type OfficialCountSource =
+  | 'anilist'
+  | 'mangadex'
+  | 'wikidata'
+  | 'hardcover'
+  | 'open-library'
+  | 'inferred';
+
+export type SeriesBookRole = 'main' | 'spinoff' | 'companion' | 'omnibus';
+
 export interface CatalogSeriesBook {
   id: string;
   title: string;
@@ -159,6 +226,8 @@ export interface CatalogSeriesBook {
   isbn?: string;
   coverImageUrl?: string;
   synopsis?: string;
+  role?: SeriesBookRole;
+  isMainLine?: boolean;
 }
 
 export interface DiscoverItem {
@@ -195,12 +264,19 @@ export interface DiscoverItem {
   // Stage 1 Canonical Metadata fields
   isCatalogOnly?: boolean;
   isLightNovel?: boolean;
-  catalogSource?: 'open-library' | 'google-books' | 'anilist' | 'mangadex' | 'web-novel';
+  catalogSource?: 'open-library' | 'google-books' | 'apple-books' | 'anilist' | 'mangadex' | 'web-novel';
   aliases?: string[];
   isbn?: string;
   status?: string;
   totalChapters?: number;
   totalVolumes?: number;
+  /** Canonical official counts when verified from a metadata authority */
+  officialChapterCount?: number;
+  officialVolumeCount?: number;
+  officialBookCount?: number;
+  seriesStatus?: string;
+  officialCountSource?: OfficialCountSource;
+  officialCountVerified?: boolean;
   popularityScore?: number;
   seriesBooks?: CatalogSeriesBook[];
 }
@@ -325,6 +401,22 @@ export interface ChapterProgressEntry {
   updatedAt: number;
 }
 
+export interface SeriesChapterEntry {
+  id: string;
+  title: string;
+  chapterNumber?: number;
+  numberLabel?: string;
+  sourceId: string;
+  sourceName: string;
+  chapterUrl?: string;
+  chapterId?: string;
+  mangadexChapterId?: string;
+  format?: FileFormat;
+  sizeMb?: number;
+  offlineDownloaded?: boolean;
+  offlineSizeBytes?: number;
+}
+
 export interface LibraryBook {
   id: string;
   title: string;
@@ -376,6 +468,14 @@ export interface LibraryBook {
   lastReadChapterId?: string;
   lastReadChapterTitle?: string;
   lastReadChapterUrl?: string;
+  /** Multi-source chapter manifest for series with per-chapter attribution & offline state */
+  seriesChapters?: SeriesChapterEntry[];
+  /** Compact set of chapter IDs currently stored offline in localVault */
+  downloadedChapterIds?: string[];
+  /** Canonical official series chapter count (for missing-chapter detection) */
+  officialTotalChapters?: number;
+  primarySourceName?: string;
+  aliases?: string[];
 }
 
 export interface SeriesCollection {
@@ -393,6 +493,8 @@ export interface SeriesCollection {
 export interface QueueItem {
   id: string;
   discoverId?: string;
+  bookId?: string;
+  chapterId?: string;
   title: string;
   author: string;
   kind: MediaKind;

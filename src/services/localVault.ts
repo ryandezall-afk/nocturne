@@ -173,6 +173,79 @@ export function audioChapterBlobKey(bookId: string, chapterIndex: number): strin
   return `${bookId}::ch::${chapterIndex}`;
 }
 
+export function chapterBlobKey(bookId: string, chapterId: string): string {
+  return `${bookId}::chap::${chapterId}`;
+}
+
+export async function saveChapterBlob(
+  bookId: string,
+  chapterId: string,
+  blob: Blob,
+  format: FileFormat,
+  kind: 'book' | 'audiobook' | 'manga'
+): Promise<void> {
+  const db = await openVaultDb();
+  const tx = db.transaction(STORE_BLOBS, 'readwrite');
+  tx.objectStore(STORE_BLOBS).put({
+    id: chapterBlobKey(bookId, chapterId),
+    blob,
+    mimeType: blob.type || 'application/octet-stream',
+    sizeBytes: blob.size,
+    format,
+    kind,
+    updatedAt: Date.now(),
+  } satisfies VaultBlobRecord);
+  await txDone(tx);
+}
+
+export async function getChapterBlob(
+  bookId: string,
+  chapterId: string
+): Promise<Blob | null> {
+  return getVaultBlob(chapterBlobKey(bookId, chapterId));
+}
+
+export async function deleteChapterBlob(bookId: string, chapterId: string): Promise<void> {
+  try {
+    const db = await openVaultDb();
+    const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    tx.objectStore(STORE_BLOBS).delete(chapterBlobKey(bookId, chapterId));
+    await txDone(tx);
+  } catch {
+    // ignore
+  }
+}
+
+export async function deleteChapterBlobs(bookId: string, chapterIds: string[]): Promise<void> {
+  if (chapterIds.length === 0) return;
+  try {
+    const db = await openVaultDb();
+    const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    const store = tx.objectStore(STORE_BLOBS);
+    for (const cid of chapterIds) {
+      store.delete(chapterBlobKey(bookId, cid));
+    }
+    await txDone(tx);
+  } catch {
+    // ignore
+  }
+}
+
+export async function listDownloadedChapterIds(bookId: string): Promise<string[]> {
+  try {
+    const db = await openVaultDb();
+    const prefix = `${bookId}::chap::`;
+    const tx = db.transaction(STORE_BLOBS, 'readonly');
+    const keys = await reqPromise<IDBValidKey[]>(tx.objectStore(STORE_BLOBS).getAllKeys());
+    return (keys || [])
+      .map((k) => String(k))
+      .filter((k) => k.startsWith(prefix))
+      .map((k) => k.slice(prefix.length));
+  } catch {
+    return [];
+  }
+}
+
 export async function saveAudioChapterBlobs(
   bookId: string,
   tracks: Array<{ chapterIndex: number; blob: Blob; format: FileFormat }>
@@ -209,12 +282,13 @@ export async function getAudioChapterBlob(
 }
 
 async function listChapterBlobKeysForBook(db: IDBDatabase, bookId: string): Promise<string[]> {
-  const prefix = `${bookId}::ch::`;
+  const audioPrefix = `${bookId}::ch::`;
+  const chapPrefix = `${bookId}::chap::`;
   const readTx = db.transaction(STORE_BLOBS, 'readonly');
   const keys = await reqPromise<IDBValidKey[]>(readTx.objectStore(STORE_BLOBS).getAllKeys());
   return (keys || [])
     .map((k) => String(k))
-    .filter((k) => k.startsWith(prefix));
+    .filter((k) => k.startsWith(audioPrefix) || k.startsWith(chapPrefix));
 }
 
 export async function getVaultCoverUrl(id: string): Promise<string | null> {
@@ -273,6 +347,12 @@ export async function deleteVaultBlobOnly(id: string): Promise<void> {
             ? 'stream'
             : existing.location,
         chapters: undefined,
+        downloadedChapterIds: [],
+        seriesChapters: existing.seriesChapters?.map((c) => ({
+          ...c,
+          offlineDownloaded: false,
+          offlineSizeBytes: undefined,
+        })),
       });
     }
     await txDone(tx);
