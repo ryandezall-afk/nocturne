@@ -56,10 +56,8 @@ let tokenSubscriptionInitialized = false;
 
 function ensureEcosystemInitialized(): void {
   if (!isEcosystemConfigured()) {
-    const envUrl = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env
-      ?.VITE_SUPABASE_URL;
-    const envKey = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env
-      ?.VITE_SUPABASE_ANON_KEY;
+    const envUrl = import.meta.env.VITE_SUPABASE_URL;
+    const envKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
     initEcosystem({
       supabaseUrl: envUrl?.trim() || DEFAULT_SUPABASE_URL,
       supabaseAnonKey: envKey?.trim() || DEFAULT_SUPABASE_PUBLISHABLE_KEY,
