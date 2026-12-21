@@ -288,6 +288,10 @@ function mapCompanionServicesToStatus(services: CompanionServiceEntry[]): Synced
       role: 'Books & Indexer Automation',
       detail: 'Proxied via /api/companion/proxy/readarr',
     },
+    shelfmark: {
+      role: 'Book & Audiobook Downloader',
+      detail: 'Proxied via /api/companion/proxy/shelfmark',
+    },
     prowlarr: {
       role: 'Indexer Manager (Torznab/Newznab)',
       detail: 'Proxied via /api/companion/proxy/prowlarr',
@@ -314,7 +318,7 @@ function mapCompanionServicesToStatus(services: CompanionServiceEntry[]): Synced
     },
   };
 
-  const allowedIds = new Set(['readarr', 'prowlarr', 'audiobookshelf', 'qbittorrent', 'kavita', 'komga', 'suwayomi']);
+  const allowedIds = new Set(['readarr', 'shelfmark', 'prowlarr', 'audiobookshelf', 'qbittorrent', 'kavita', 'komga', 'suwayomi']);
   return services
     .filter((s) => allowedIds.has(s.id))
     .map((s) => ({
@@ -764,6 +768,96 @@ function persistLocalAndCloudSources(sources: SearchSource[]): void {
   });
 }
 
+async function searchShelfmarkServer(query: string): Promise<DiscoverItem[]> {
+  if (!query.trim()) return [];
+  const resp = await companionProxy<unknown>('shelfmark', {
+    method: 'GET',
+    path: '/api/search',
+    params: { query: query.trim() },
+  });
+  if (!resp?.ok || !resp.data) return [];
+  const rawList: Array<Record<string, unknown>> = Array.isArray(resp.data)
+    ? (resp.data as Array<Record<string, unknown>>)
+    : Array.isArray((resp.data as Record<string, unknown>).books)
+      ? ((resp.data as Record<string, unknown>).books as Array<Record<string, unknown>>)
+      : Array.isArray((resp.data as Record<string, unknown>).results)
+        ? ((resp.data as Record<string, unknown>).results as Array<Record<string, unknown>>)
+        : Array.isArray((resp.data as Record<string, unknown>).releases)
+          ? ((resp.data as Record<string, unknown>).releases as Array<Record<string, unknown>>)
+          : [];
+
+  return rawList.slice(0, 12).map((r, idx) => {
+    const rawId = String(r.id ?? r.md5 ?? r.source_id ?? idx);
+    const title = String(r.title ?? 'Untitled');
+    const author = String(r.author ?? (Array.isArray(r.authors) ? r.authors[0] : '') ?? 'Unknown Author');
+    const fmtRaw = String(r.format ?? r.extension ?? '').toUpperCase();
+    const isAudio =
+      fmtRaw === 'M4B' ||
+      fmtRaw === 'MP3' ||
+      fmtRaw === 'M4A' ||
+      String(r.content_type ?? r.media_type ?? '').toLowerCase().includes('audio');
+    const format: FileFormat =
+      fmtRaw === 'M4B'
+        ? 'M4B'
+        : fmtRaw === 'MP3' || fmtRaw === 'M4A'
+          ? 'MP3'
+          : fmtRaw === 'PDF'
+            ? 'PDF'
+            : fmtRaw === 'CBZ'
+              ? 'CBZ'
+              : isAudio
+                ? 'M4B'
+                : 'EPUB';
+    const rawSize = r.size;
+    let sizeMb = isAudio ? 240 : 3.2;
+    let sizeLabel = isAudio ? '240 MB' : '3.2 MB';
+    if (typeof rawSize === 'number' && rawSize > 0) {
+      sizeMb = +(rawSize / (1024 * 1024)).toFixed(1);
+      sizeLabel = `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb} MB`;
+    } else if (typeof rawSize === 'string' && rawSize.trim()) {
+      sizeLabel = rawSize.trim();
+      const m = rawSize.match(/([\d.]+)\s*(kb|mb|gb)/i);
+      if (m) {
+        const val = parseFloat(m[1]);
+        const unit = m[2].toLowerCase();
+        sizeMb = unit === 'gb' ? +(val * 1024).toFixed(1) : unit === 'kb' ? +(val / 1024).toFixed(2) : val;
+      }
+    }
+    const id = `shelfmark-${rawId}`;
+    const release: SourceReleaseOption = {
+      id: `rel-${id}`,
+      sourceId: 'shelfmark-server',
+      sourceName: 'Shelfmark (Home Server)',
+      sourceTier: 'server',
+      format,
+      sizeLabel,
+      sizeMb,
+      vpnProtected: true,
+      qualityNote: String(r.source ?? r.publisher ?? 'Shelfmark Direct / Universal'),
+      shelfmarkId: rawId,
+    };
+    return {
+      id,
+      title,
+      author,
+      kind: isAudio ? 'audiobook' : 'book',
+      format,
+      sizeLabel,
+      sizeMb,
+      sourceId: 'shelfmark-server',
+      sourceName: 'Shelfmark (Home Server)',
+      sourceTier: 'server',
+      sourcesCount: 1,
+      seeds: 0,
+      coverTheme: pickCoverTheme(title),
+      coverUrl: typeof r.preview === 'string' ? r.preview : typeof r.cover === 'string' ? r.cover : undefined,
+      synopsis: String(r.description ?? r.info ?? 'Downloadable via your Power of Simple Shelfmark server.'),
+      year: Number(r.year) || 0,
+      releases: [release],
+    };
+  });
+}
+
 async function searchReadarrServer(query: string): Promise<DiscoverItem[]> {
   if (!query.trim()) return [];
   const resp = await companionProxy<
@@ -1069,12 +1163,15 @@ export const discoverService: DiscoverService = {
 
     const includeReadarr =
       browseBySourceId === 'readarr-server' && Boolean(query.trim()) && isServerConnected && page === 1;
+    const includeShelfmark =
+      browseBySourceId === 'shelfmark-server' && Boolean(query.trim()) && isServerConnected && page === 1;
     const includeProwlarr =
       browseBySourceId === 'prowlarr-server' && Boolean(query.trim()) && isServerConnected && page === 1;
 
     const activeSourceIds = [
       ...enabledDirect.map((s) => s.id),
       ...(includeReadarr ? ['readarr-server'] : []),
+      ...(includeShelfmark ? ['shelfmark-server'] : []),
       ...(includeProwlarr ? ['prowlarr-server'] : []),
     ];
 
@@ -1195,6 +1292,62 @@ export const discoverService: DiscoverService = {
               status: {
                 sourceId: 'readarr-server',
                 sourceName: 'Readarr (Home Server)',
+                status: 'error' as const,
+                count: 0,
+                hasMore: false,
+                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (5s)',
+                latencyMs: Math.max(1, Math.round(performance.now() - started)),
+              },
+            }),
+            externalSignal
+          );
+        },
+      });
+    }
+
+    if (includeShelfmark) {
+      jobs.push({
+        sourceId: 'shelfmark-server',
+        sourceName: 'Shelfmark (Home Server)',
+        run: () => {
+          const started = performance.now();
+          const inner = (async (): Promise<SourceSearchOutcome> => {
+            try {
+              const items = await searchShelfmarkServer(query);
+              return {
+                items,
+                status: {
+                  sourceId: 'shelfmark-server',
+                  sourceName: 'Shelfmark (Home Server)',
+                  status: items.length > 0 ? 'ok' : 'empty',
+                  count: items.length,
+                  hasMore: false,
+                  latencyMs: Math.max(1, Math.round(performance.now() - started)),
+                },
+              };
+            } catch (err) {
+              return {
+                items: [],
+                status: {
+                  sourceId: 'shelfmark-server',
+                  sourceName: 'Shelfmark (Home Server)',
+                  status: 'error',
+                  count: 0,
+                  hasMore: false,
+                  error: err instanceof Error ? err.message : 'Shelfmark unreachable',
+                  latencyMs: Math.max(1, Math.round(performance.now() - started)),
+                },
+              };
+            }
+          })();
+          return withHardTimeout(
+            inner,
+            SEARCH_SOURCE_TIMEOUT_MS,
+            () => ({
+              items: [],
+              status: {
+                sourceId: 'shelfmark-server',
+                sourceName: 'Shelfmark (Home Server)',
                 status: 'error' as const,
                 count: 0,
                 hasMore: false,
@@ -3439,6 +3592,36 @@ export async function executeServerDownload(
     });
     if (qbRes?.ok) {
       return { ok: true, detail: `Added to qBittorrent (${qbitCategory})` };
+    }
+  }
+
+  // 1b. If this is a Shelfmark release, queue download directly in Shelfmark
+  if (release?.sourceId === 'shelfmark-server' || release?.shelfmarkId) {
+    const shelfmarkId = release?.shelfmarkId || release?.foreignBookId || item.id.replace(/^shelfmark-/, '');
+    if (shelfmarkId) {
+      const smRes = await companionProxy('shelfmark', {
+        method: 'GET',
+        path: '/api/download',
+        params: { id: shelfmarkId },
+      });
+      if (smRes?.ok) {
+        return {
+          ok: true,
+          detail: `Queued in Shelfmark (${isAudio ? '/audiobooks' : '/books'})`,
+        };
+      }
+      const smPostRes = await companionProxy('shelfmark', {
+        method: 'POST',
+        path: '/api/download',
+        body: { id: shelfmarkId, title: item.title, author: item.author, content_type: isAudio ? 'audiobook' : 'ebook' },
+      });
+      if (smPostRes?.ok) {
+        return {
+          ok: true,
+          detail: `Queued in Shelfmark (${isAudio ? '/audiobooks' : '/books'})`,
+        };
+      }
+      return { ok: false, detail: 'Shelfmark failed to queue download.' };
     }
   }
 

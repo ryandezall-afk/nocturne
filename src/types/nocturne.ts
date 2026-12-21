@@ -202,6 +202,7 @@ export interface SourceReleaseOption {
   indexerId?: number;
   readarrBookId?: number;
   foreignBookId?: string;
+  shelfmarkId?: string;
   mangadexChapterId?: string;
   audioRssUrl?: string;
   archiveIdentifier?: string;
@@ -519,7 +520,7 @@ export interface QueueItem {
 }
 
 export interface SyncedServiceStatus {
-  id: 'readarr' | 'prowlarr' | 'audiobookshelf' | 'qbittorrent' | 'kavita' | 'komga' | 'suwayomi';
+  id: 'readarr' | 'shelfmark' | 'prowlarr' | 'audiobookshelf' | 'qbittorrent' | 'kavita' | 'komga' | 'suwayomi';
   name: string;
   role: string;
   status: 'online' | 'syncing' | 'standby';

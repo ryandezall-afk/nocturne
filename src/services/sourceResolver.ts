@@ -721,6 +721,114 @@ async function resolveProwlarrForTitle(item: DiscoverItem): Promise<ResolvedSour
   };
 }
 
+async function resolveShelfmarkForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
+  const started = performance.now();
+  const resp = await companionProxy<unknown>('shelfmark', {
+    method: 'GET',
+    path: '/api/search',
+    params: { query: item.title },
+  });
+  if (!resp?.ok || !resp.data) return null;
+
+  const rawList: Array<Record<string, unknown>> = Array.isArray(resp.data)
+    ? (resp.data as Array<Record<string, unknown>>)
+    : Array.isArray((resp.data as Record<string, unknown>).books)
+      ? ((resp.data as Record<string, unknown>).books as Array<Record<string, unknown>>)
+      : Array.isArray((resp.data as Record<string, unknown>).results)
+        ? ((resp.data as Record<string, unknown>).results as Array<Record<string, unknown>>)
+        : Array.isArray((resp.data as Record<string, unknown>).releases)
+          ? ((resp.data as Record<string, unknown>).releases as Array<Record<string, unknown>>)
+          : [];
+
+  const matched = rawList.filter((r) => titlesMatch(String(r.title ?? ''), item));
+  if (matched.length === 0) return null;
+
+  const isAudioItem = item.kind === 'audiobook';
+  const covItems: SourceCoverageItem[] = matched.slice(0, 12).map((r, idx) => {
+    const rawId = String(r.id ?? r.md5 ?? r.source_id ?? idx);
+    const title = String(r.title ?? item.title);
+    const parsed = parseSeriesTitle(title);
+    const fmtRaw = String(r.format ?? r.extension ?? '').toUpperCase();
+    const isAudio =
+      isAudioItem ||
+      fmtRaw === 'M4B' ||
+      fmtRaw === 'MP3' ||
+      fmtRaw === 'M4A' ||
+      String(r.content_type ?? r.media_type ?? '').toLowerCase().includes('audio');
+    const format: FileFormat =
+      fmtRaw === 'M4B'
+        ? 'M4B'
+        : fmtRaw === 'MP3' || fmtRaw === 'M4A'
+          ? 'MP3'
+          : fmtRaw === 'PDF'
+            ? 'PDF'
+            : fmtRaw === 'CBZ'
+              ? 'CBZ'
+              : isAudio
+                ? 'M4B'
+                : 'EPUB';
+    const rawSize = r.size;
+    let sizeMb = isAudio ? 240 : 3.2;
+    let sizeLabel = isAudio ? '240 MB' : '3.2 MB';
+    if (typeof rawSize === 'number' && rawSize > 0) {
+      sizeMb = +(rawSize / (1024 * 1024)).toFixed(1);
+      sizeLabel = `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb} MB`;
+    } else if (typeof rawSize === 'string' && rawSize.trim()) {
+      sizeLabel = rawSize.trim();
+    }
+    const id = `shelfmark-${rawId}`;
+    const rel: SourceReleaseOption = {
+      id: `rel-${id}`,
+      sourceId: 'shelfmark-server',
+      sourceName: 'Shelfmark (Home Server)',
+      sourceTier: 'server',
+      format,
+      sizeLabel,
+      sizeMb,
+      vpnProtected: true,
+      qualityNote: String(r.source ?? r.publisher ?? 'Shelfmark Home Server'),
+      shelfmarkId: rawId,
+    };
+    return {
+      id,
+      title,
+      number: parsed.number,
+      numberLabel: parsed.numberLabel,
+      format,
+      sizeLabel,
+      sizeMb,
+      release: rel,
+      discoverItem: {
+        ...item,
+        id,
+        title,
+        sourceId: 'shelfmark-server',
+        sourceName: 'Shelfmark (Home Server)',
+        sourceTier: 'server',
+        format,
+        sizeLabel,
+        sizeMb,
+        releases: [rel],
+      },
+    };
+  });
+
+  return {
+    sourceId: 'shelfmark-server',
+    sourceName: 'Shelfmark (Home Server)',
+    sourceTier: 'server',
+    protocolBadge: 'Home Server',
+    itemCount: covItems.length,
+    unit: 'books',
+    coverageLabel: `${covItems.length} ${covItems.length === 1 ? 'Release' : 'Releases'} · Shelfmark`,
+    bestFormat: covItems[0].format,
+    items: covItems,
+    bestRelease: covItems[0].release,
+    chaptersLoaded: true,
+    latencyMs: Math.max(1, Math.round(performance.now() - started)),
+  };
+}
+
 async function resolveKomgaForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
   const started = performance.now();
   const resp = await companionProxy<{
@@ -987,6 +1095,11 @@ export async function resolveSourcesForItem(
 
   if (isServerConnected) {
     if (item.kind !== 'manga') {
+      jobs.push({
+        sourceId: 'shelfmark-server',
+        sourceName: 'Shelfmark (Home Server)',
+        run: () => resolveShelfmarkForTitle(item),
+      });
       jobs.push({
         sourceId: 'readarr-server',
         sourceName: 'Readarr (Home Server)',
