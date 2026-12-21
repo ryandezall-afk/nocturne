@@ -34,6 +34,9 @@ import {
   PowerOfSimpleSession,
   QueueItem,
   SearchSource,
+  SelfHostedServiceId,
+  ServerServiceConfig,
+  ServerServicesState,
   SmartRoutingRules,
   SourcePreset,
   StorageSnapshot,
@@ -57,6 +60,7 @@ import { QueueScreen } from './QueueScreen';
 import { StatsDashboard } from './StatsDashboard';
 import { StorageScreen } from './StorageScreen';
 import { SourcesManager } from './SourcesManager';
+import { ServerServicesPanel } from './ServerServicesPanel';
 
 export type { SettingsSubTab };
 
@@ -72,6 +76,10 @@ interface SettingsScreenProps {
   sources: SearchSource[];
   presets: SourcePreset[];
   settings: AppSettings;
+  serverServices: ServerServicesState;
+  onUpdateServerService: (id: SelfHostedServiceId, patch: Partial<ServerServiceConfig>) => void;
+  onTestServerService: (id: SelfHostedServiceId) => Promise<void>;
+  onTogglePreferServerDownloaders: (enabled: boolean) => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onUpdateSmartRouting: (patch: Partial<SmartRoutingRules>) => void;
   onToggleSource: (sourceId: string) => void;
@@ -172,6 +180,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   sources,
   presets,
   settings,
+  serverServices,
+  onUpdateServerService,
+  onTestServerService,
+  onTogglePreferServerDownloaders,
   onUpdateSettings,
   onUpdateSmartRouting,
   onToggleSource,
@@ -525,14 +537,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 />
                 <div>
                   <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                    Power of Simple Account &amp; Server
+                    Server Settings &amp; Self-Hosted Services
                   </p>
                   <p className="text-xs font-mono-tech text-slate-500 dark:text-slate-400">
                     {isConnected
-                      ? `Connected · Cloud Sync + Tailscale Mesh + ProtonVPN`
-                      : isCloudSynced
-                      ? 'Free Cloud Sync Active · Link a Home Server anytime'
-                      : 'No server required · Free library & progress backup'}
+                      ? `Connected · Kavita, Audiobookshelf, Shelfmark, Suwayomi & Home Server`
+                      : 'Configure Kavita, Audiobookshelf, Shelfmark, Suwayomi & Readarr'}
                   </p>
                 </div>
               </div>
@@ -730,9 +740,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         />
       )}
 
-      {/* TAB 4: UNIFIED POWER OF SIMPLE TAB */}
-      {activeTab === 'power-of-simple' &&
-        (!isConnected ? (
+      {/* TAB 4: SERVER SETTINGS (SELF-HOSTED SERVICES + POWER OF SIMPLE) */}
+      {activeTab === 'power-of-simple' && (
+        <div className="space-y-6">
+          <ServerServicesPanel
+            state={serverServices}
+            session={session}
+            onUpdateService={onUpdateServerService}
+            onTestService={onTestServerService}
+            onTogglePreferServerDownloaders={onTogglePreferServerDownloaders}
+          />
+
+          {!isConnected ? (
           /* STANDALONE OR CLOUD_SYNCED: UNIFIED SIGN-IN / LINK SERVER + QR + SUPERPOWERS CHECKLIST */
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
             <section className="glass-panel-elevated rounded-2xl p-5 space-y-4 border border-violet-500/40">
@@ -1075,7 +1094,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </div>
             </section>
           </div>
-        ))}
+        )}
+        </div>
+      )}
 
       {/* TAB 5: APP UPDATES (EXACT MATCH TO POWER OF SIMPLE) */}
       {canSelfUpdate && activeTab === 'updates' && (

@@ -197,7 +197,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         b.location === 'local' ||
         b.location === 'both' ||
         b.location === 'stream' ||
-        b.storageMode === 'stream'
+        b.storageMode === 'stream' ||
+        b.serviceSource === 'kavita' ||
+        b.serviceSource === 'komga'
     );
   }, [books, isConnected]);
 
@@ -209,7 +211,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         isConnected &&
         locationFilter === 'server' &&
         b.location !== 'server' &&
-        b.location !== 'both'
+        b.location !== 'both' &&
+        b.serviceSource !== 'kavita' &&
+        b.serviceSource !== 'komga'
       ) {
         return false;
       }

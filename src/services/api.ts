@@ -14,6 +14,7 @@ import {
   QueueOrigin,
   SearchCatalogResult,
   SearchSource,
+  SelfHostedServiceId,
   SeriesCollection,
   SourceMediaType,
   SourcePreset,
@@ -52,6 +53,13 @@ import {
   clearCatalogSearchCache,
   searchMetadataCatalog,
 } from './catalogSearch';
+import {
+  buildDirectServiceMediaUrl,
+  directServiceFetch,
+  hasDirectServiceConfig,
+  isSelfHostedServiceConfigured,
+  loadServerServicesState,
+} from './serverServices';
 import {
   claimQrSignInSession,
   createQrSignInSession,
@@ -145,6 +153,14 @@ interface CompanionProxyResponse<T = unknown> {
   data: T;
 }
 
+const SELF_HOSTED_SERVICE_SET = new Set<string>([
+  'kavita',
+  'audiobookshelf',
+  'shelfmark',
+  'suwayomi',
+  'readarr',
+]);
+
 export async function companionProxy<T = unknown>(
   serviceId: string,
   payload: {
@@ -156,6 +172,22 @@ export async function companionProxy<T = unknown>(
   },
   serverUrl?: string
 ): Promise<CompanionProxyResponse<T> | null> {
+  const normalizedId = serviceId.toLowerCase();
+  if (SELF_HOSTED_SERVICE_SET.has(normalizedId)) {
+    const id = normalizedId as SelfHostedServiceId;
+    const state = loadServerServicesState();
+    if (hasDirectServiceConfig(id, state)) {
+      const direct = await directServiceFetch<T>(state.services[id], payload);
+      if (!direct) return null;
+      return {
+        ok: direct.ok,
+        status_code: direct.status_code,
+        service: direct.service,
+        data: direct.data,
+      };
+    }
+  }
+
   try {
     const resp = await serverFetch(`/api/companion/proxy/${encodeURIComponent(serviceId)}`, {
       method: 'POST',
@@ -213,6 +245,11 @@ export async function buildCompanionMediaUrl(
   path: string,
   serverUrl?: string
 ): Promise<string | null> {
+  const normalizedId = serviceId.toLowerCase();
+  if (normalizedId === 'kavita' || normalizedId === 'audiobookshelf') {
+    const directUrl = buildDirectServiceMediaUrl(normalizedId, path);
+    if (directUrl) return directUrl;
+  }
   const primary = serverUrl ? { server_url: serverUrl } : await getPrimaryServer();
   const base = primary?.server_url?.replace(/\/+$/, '');
   if (!base) return null;
@@ -225,9 +262,30 @@ export async function buildCompanionMediaUrl(
 
 let cachedConfiguredCompanionServices: Set<string> | null = null;
 
+export function getConfiguredHomeServerServiceIds(): Set<string> | null {
+  return cachedConfiguredCompanionServices;
+}
+
 export function isCompanionServiceConfigured(serviceId: string): boolean | null {
   if (!cachedConfiguredCompanionServices) return null;
   return cachedConfiguredCompanionServices.has(serviceId.toLowerCase());
+}
+
+/**
+ * Returns true strictly when a server service is configured and ready to be queried
+ * (either directly in Server Settings or via a connected Home Server).
+ * Returns false for any `Not Configured` service so unused backends are never queried.
+ */
+export function isServerServiceReady(serviceId: string): boolean {
+  const normalizedId = serviceId.toLowerCase();
+  if (SELF_HOSTED_SERVICE_SET.has(normalizedId)) {
+    return isSelfHostedServiceConfigured(
+      normalizedId as SelfHostedServiceId,
+      loadServerServicesState(),
+      cachedConfiguredCompanionServices
+    );
+  }
+  return cachedConfiguredCompanionServices?.has(normalizedId) === true;
 }
 
 async function fetchCompanionServices(serverUrl?: string): Promise<CompanionServiceEntry[]> {
@@ -1039,28 +1097,35 @@ export const discoverService: DiscoverService = {
       return localSources;
     }
 
+    const readarrReady = isServerServiceReady('readarr');
+    const prowlarrReady = isCompanionServiceConfigured('prowlarr') === true;
+
     const [readarrRes, prowlarrRes] = await Promise.all([
-      companionProxy<
-        Array<{
-          id: number;
-          name: string;
-          enableRss?: boolean;
-          enableInteractiveSearch?: boolean;
-          protocol?: string;
-          priority?: number;
-          fields?: Array<{ name: string; value?: unknown }>;
-        }>
-      >('readarr', { method: 'GET', path: '/api/v1/indexer' }),
-      companionProxy<
-        Array<{
-          id: number;
-          name: string;
-          enable?: boolean;
-          protocol?: string;
-          priority?: number;
-          fields?: Array<{ name: string; value?: unknown }>;
-        }>
-      >('prowlarr', { method: 'GET', path: '/api/v1/indexer' }),
+      readarrReady
+        ? companionProxy<
+            Array<{
+              id: number;
+              name: string;
+              enableRss?: boolean;
+              enableInteractiveSearch?: boolean;
+              protocol?: string;
+              priority?: number;
+              fields?: Array<{ name: string; value?: unknown }>;
+            }>
+          >('readarr', { method: 'GET', path: '/api/v1/indexer' })
+        : Promise.resolve(null),
+      prowlarrReady
+        ? companionProxy<
+            Array<{
+              id: number;
+              name: string;
+              enable?: boolean;
+              protocol?: string;
+              priority?: number;
+              fields?: Array<{ name: string; value?: unknown }>;
+            }>
+          >('prowlarr', { method: 'GET', path: '/api/v1/indexer' })
+        : Promise.resolve(null),
     ]);
 
     const serverSources: SearchSource[] = [];
@@ -2260,7 +2325,7 @@ export async function fetchRemoteEpubArrayBuffer(book: LibraryBook): Promise<{
   return { buffer, contentType };
 }
 
-async function fetchServerAudiobooks(primaryUrl: string): Promise<LibraryBook[]> {
+async function fetchServerAudiobooks(primaryUrl?: string): Promise<LibraryBook[]> {
   const libsResp = await companionProxy<{
     libraries?: Array<{ id: string; name: string; mediaType?: string }>;
   }>('audiobookshelf', { method: 'GET', path: '/api/libraries' }, primaryUrl);
@@ -2425,7 +2490,7 @@ async function fetchServerKomgaManga(primaryUrl: string): Promise<LibraryBook[]>
   return results;
 }
 
-async function fetchServerKavitaLibrary(primaryUrl: string): Promise<LibraryBook[]> {
+async function fetchServerKavitaLibrary(primaryUrl?: string): Promise<LibraryBook[]> {
   const [libsResp, seriesResp] = await Promise.all([
     companionProxy<Array<{ id: number; name?: string; type?: number }>>(
       'kavita',
@@ -2512,28 +2577,40 @@ export const libraryService: LibraryService = {
     for (const vb of vaultBooks) localMap.set(vb.id, vb);
     const localBooks = Array.from(localMap.values());
 
-    if (!isServerConnected) {
-      return localBooks;
+    const serverState = loadServerServicesState();
+    const directKavita = hasDirectServiceConfig('kavita', serverState);
+    const directAbs = hasDirectServiceConfig('audiobookshelf', serverState);
+
+    let primaryUrl: string | undefined;
+    const configuredHome = new Set<string>();
+    if (isServerConnected) {
+      const primary = await getPrimaryServer();
+      if (primary) {
+        primaryUrl = primary.server_url;
+        const services = await fetchCompanionServices(primary.server_url);
+        for (const s of services) {
+          if (s.configured) configuredHome.add(s.id);
+        }
+      }
     }
-
-    const primary = await getPrimaryServer();
-    if (!primary) return localBooks;
-
-    const services = await fetchCompanionServices(primary.server_url);
-    const configured = new Set(services.filter((s) => s.configured).map((s) => s.id));
 
     const tasks: Promise<LibraryBook[]>[] = [];
-    if (configured.has('audiobookshelf')) {
-      tasks.push(fetchServerAudiobooks(primary.server_url));
+    // Library & Reading Servers: Audiobookshelf (audiobooks) and Kavita (ebooks & manga)
+    if (directAbs || configuredHome.has('audiobookshelf')) {
+      tasks.push(fetchServerAudiobooks(primaryUrl));
     }
-    if (configured.has('readarr')) {
-      tasks.push(fetchServerReadarrBooks(primary.server_url));
+    if (directKavita || configuredHome.has('kavita')) {
+      tasks.push(fetchServerKavitaLibrary(primaryUrl));
     }
-    if (configured.has('komga')) {
-      tasks.push(fetchServerKomgaManga(primary.server_url));
+    if (primaryUrl && configuredHome.has('komga')) {
+      tasks.push(fetchServerKomgaManga(primaryUrl));
     }
-    if (configured.has('kavita')) {
-      tasks.push(fetchServerKavitaLibrary(primary.server_url));
+    if (primaryUrl && configuredHome.has('readarr')) {
+      tasks.push(fetchServerReadarrBooks(primaryUrl));
+    }
+
+    if (tasks.length === 0) {
+      return localBooks;
     }
 
     const serverBooks = (await Promise.all(tasks)).flat();
@@ -3589,10 +3666,12 @@ async function triggerSuwayomiMangaDownload(
 export async function executeServerDownload(
   item: DiscoverItem,
   release: SourceReleaseOption | undefined
-): Promise<{ ok: boolean; detail: string }> {
+): Promise<{ ok: boolean; detail: string; serviceName?: string; statusLabel?: string }> {
   const magnetOrUrl = release?.magnetUrl || release?.downloadUrl || item.downloadUrl;
   const isAudio = item.kind === 'audiobook';
-  const isManga = item.kind === 'manga' || item.kind === 'series';
+  const isManga =
+    item.kind === 'manga' ||
+    (item.kind === 'series' && (item.format === 'CBZ' || item.format === 'CBR'));
   const qbitCategory = isAudio ? 'audiobooks' : isManga ? 'manga' : 'books';
 
   // 1. If we have a magnet or torrent URL (e.g. from Prowlarr), send directly to qBittorrent
@@ -3604,16 +3683,26 @@ export async function executeServerDownload(
       contentType: 'application/x-www-form-urlencoded',
     });
     if (qbRes?.ok) {
-      return { ok: true, detail: `Added to qBittorrent (${qbitCategory})` };
+      return {
+        ok: true,
+        serviceName: 'qBittorrent',
+        statusLabel: 'Queued on Server',
+        detail: `Queued in qBittorrent (${qbitCategory})`,
+      };
     }
   }
 
-  // 1b. Shelfmark download (explicit Shelfmark release OR preferred generic book/audiobook downloader when configured)
+  // 2. Shelfmark download (preferred over Readarr for books/audiobooks whenever configured)
   const explicitReadarr = release?.sourceId === 'readarr-server' || Boolean(release?.readarrBookId);
   const explicitShelfmark = release?.sourceId === 'shelfmark-server' || Boolean(release?.shelfmarkId);
-  const shelfmarkConfigured = isCompanionServiceConfigured('shelfmark');
-  if (explicitShelfmark || (!explicitReadarr && !isManga && shelfmarkConfigured !== false)) {
-    let shelfmarkId = release?.shelfmarkId || (explicitShelfmark ? release?.foreignBookId || item.id.replace(/^shelfmark-/, '') : '');
+  const shelfmarkReady = isServerServiceReady('shelfmark');
+  if (explicitShelfmark || (!explicitReadarr && !isManga && shelfmarkReady)) {
+    if (!shelfmarkReady) {
+      return { ok: false, detail: 'Shelfmark is not configured in Server Settings.' };
+    }
+    let shelfmarkId =
+      release?.shelfmarkId ||
+      (explicitShelfmark ? release?.foreignBookId || item.id.replace(/^shelfmark-/, '') : '');
     if (!shelfmarkId) {
       const smMatches = await searchShelfmarkServer(item.title);
       const preferred =
@@ -3629,7 +3718,9 @@ export async function executeServerDownload(
       if (smRes?.ok) {
         return {
           ok: true,
-          detail: `Queued in Shelfmark (${isAudio ? '/audiobooks' : '/books'})`,
+          serviceName: 'Shelfmark',
+          statusLabel: 'Sent to Shelfmark',
+          detail: `Sent to Shelfmark (${isAudio ? '/audiobooks' : '/books'}) · Will appear in Library once imported`,
         };
       }
       const smPostRes = await companionProxy('shelfmark', {
@@ -3640,7 +3731,9 @@ export async function executeServerDownload(
       if (smPostRes?.ok) {
         return {
           ok: true,
-          detail: `Queued in Shelfmark (${isAudio ? '/audiobooks' : '/books'})`,
+          serviceName: 'Shelfmark',
+          statusLabel: 'Sent to Shelfmark',
+          detail: `Sent to Shelfmark (${isAudio ? '/audiobooks' : '/books'}) · Will appear in Library once imported`,
         };
       }
       if (explicitShelfmark) {
@@ -3651,17 +3744,34 @@ export async function executeServerDownload(
     }
   }
 
-  // 2. For manga (or explicit Suwayomi source), trigger Suwayomi library add + chapter download
-  if (release?.sourceId === 'suwayomi-server' || isManga) {
+  // 3. For manga (or explicit Suwayomi source), trigger Suwayomi only when configured
+  const suwayomiReady = isServerServiceReady('suwayomi');
+  if (release?.sourceId === 'suwayomi-server' || (isManga && suwayomiReady)) {
+    if (!suwayomiReady) {
+      return { ok: false, detail: 'Suwayomi is not configured in Server Settings.' };
+    }
     const suwayomiResult = await triggerSuwayomiMangaDownload(item, release);
-    if (suwayomiResult.ok || release?.sourceId === 'suwayomi-server') {
+    if (suwayomiResult.ok) {
+      return {
+        ...suwayomiResult,
+        serviceName: 'Suwayomi',
+        statusLabel: 'Sent to Suwayomi',
+      };
+    }
+    if (release?.sourceId === 'suwayomi-server' || isManga) {
       return suwayomiResult;
     }
   }
 
-  // 3. Fallback to Readarr only if Readarr is configured (keeps Readarr optional)
-  if (!explicitReadarr && isCompanionServiceConfigured('readarr') === false) {
-    return { ok: false, detail: 'No matching Shelfmark release found and Readarr is not configured on this server.' };
+  // 4. Optional Readarr fallback — strictly skipped if Readarr is Not Configured
+  const readarrReady = isServerServiceReady('readarr');
+  if (!readarrReady) {
+    return {
+      ok: false,
+      detail: shelfmarkReady
+        ? 'No matching Shelfmark release found and Readarr is not configured.'
+        : 'No server download backend is configured for this title.',
+    };
   }
   const foreignBookId = release?.foreignBookId || item.foreignBookId;
   const lookup = await companionProxy<Array<Record<string, unknown>>>('readarr', {
@@ -3682,7 +3792,12 @@ export async function executeServerDownload(
         body: { name: 'BookSearch', bookIds: [existingId] },
       });
       if (cmdRes?.ok) {
-        return { ok: true, detail: 'Triggered Readarr search for existing book' };
+        return {
+          ok: true,
+          serviceName: 'Readarr',
+          statusLabel: 'Sent to Readarr',
+          detail: 'Sent to Readarr · Searching for release on server',
+        };
       }
     }
 
@@ -3715,11 +3830,16 @@ export async function executeServerDownload(
       },
     });
     if (added?.ok) {
-      return { ok: true, detail: 'Sent to Readarr & triggered search' };
+      return {
+        ok: true,
+        serviceName: 'Readarr',
+        statusLabel: 'Sent to Readarr',
+        detail: 'Sent to Readarr · Queued on Server',
+      };
     }
   }
 
-  return { ok: false, detail: 'Server grab failed — check Readarr/Suwayomi/qBittorrent configuration.' };
+  return { ok: false, detail: 'Server grab failed — check Shelfmark/Suwayomi/Readarr configuration.' };
 }
 
 export interface StorageService {

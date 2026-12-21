@@ -100,7 +100,8 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
         b.location === 'local' ||
         b.location === 'both' ||
         b.location === 'stream' ||
-        b.storageMode === 'stream'
+        b.storageMode === 'stream' ||
+        b.serviceSource === 'audiobookshelf'
     );
   }, [audiobooks, isConnected]);
 

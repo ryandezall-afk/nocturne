@@ -519,6 +519,35 @@ export interface QueueItem {
   errorMessage?: string;
 }
 
+export type SelfHostedServiceId =
+  | 'kavita'
+  | 'audiobookshelf'
+  | 'shelfmark'
+  | 'suwayomi'
+  | 'readarr';
+
+export type ServerServiceCategory = 'library' | 'downloader';
+
+export type ServerServiceStatus = 'connected' | 'not_configured' | 'unreachable';
+
+export interface ServerServiceConfig {
+  id: SelfHostedServiceId;
+  enabled: boolean;
+  url: string;
+  apiKey: string;
+  status: ServerServiceStatus;
+  latencyMs?: number;
+  lastError?: string;
+  lastTestedAt?: number;
+  viaHomeServer?: boolean;
+}
+
+export interface ServerServicesState {
+  services: Record<SelfHostedServiceId, ServerServiceConfig>;
+  preferServerDownloaders: boolean;
+  preferServerDownloadersUserOverride?: boolean;
+}
+
 export interface SyncedServiceStatus {
   id: 'readarr' | 'shelfmark' | 'prowlarr' | 'audiobookshelf' | 'qbittorrent' | 'kavita' | 'komga' | 'suwayomi';
   name: string;

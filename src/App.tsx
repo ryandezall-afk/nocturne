@@ -15,8 +15,11 @@ import {
   QueueItem,
   QueueOrigin,
   SearchSource,
+  SelfHostedServiceId,
   SeriesChapterEntry,
   SeriesCollection,
+  ServerServiceConfig,
+  ServerServicesState,
   SmartRoutingRules,
   SourcePreset,
   SourceReleaseOption,
@@ -28,12 +31,14 @@ import {
 } from './types/nocturne';
 import {
   authService,
+  companionProxy,
   CreateSourceInput,
   discoverService,
   executeDirectDownload,
   executeServerDownload,
   fetchAdapterChapters,
   fetchAudiobookshelfPlayback,
+  getConfiguredHomeServerServiceIds,
   libraryService,
   loadPersistedLocalSources,
   queueService,
@@ -41,6 +46,12 @@ import {
   resolveLibriVoxTracks,
   storageService,
 } from './services/api';
+import {
+  loadServerServicesState,
+  saveServerServicesState,
+  syncAutoPreferServerDownloaders,
+  testServerServiceConnection,
+} from './services/serverServices';
 import {
   clearVaultCategory,
   deleteChapterBlobs,
@@ -239,6 +250,9 @@ export default function App() {
   );
 
   const [settings, setSettings] = useState<AppSettings>(initialPrefs.settings);
+  const [serverServices, setServerServices] = useState<ServerServicesState>(() =>
+    loadServerServicesState()
+  );
   const [highlights, setHighlights] = useState<HighlightItem[]>(initialPrefs.highlights);
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(initialPrefs.bookmarks);
 
@@ -545,6 +559,125 @@ export default function App() {
     }
   }, [connectionMode, session, settings, highlights, bookmarks]);
 
+  const refreshLibraryFromServer = useCallback(async () => {
+    const isServerConnected = ecosystemState === 'server_connected';
+    const refreshed = await libraryService.getLibrary(isServerConnected);
+    setLibrary(refreshed);
+    setSeries(await libraryService.getSeries(refreshed));
+  }, [ecosystemState]);
+
+  // Auto-enable "Prefer Server Downloaders" when Home Server reports an online downloader
+  useEffect(() => {
+    if (!session?.services) return;
+    const homeIds = new Set(
+      session.services.filter((s) => s.status === 'online').map((s) => s.id.toLowerCase())
+    );
+    setServerServices((prev) => {
+      const next = syncAutoPreferServerDownloaders(prev, homeIds);
+      if (next !== prev) {
+        saveServerServicesState(next);
+      }
+      return next;
+    });
+  }, [session]);
+
+  const handleUpdateServerService = useCallback(
+    (id: SelfHostedServiceId, patch: Partial<ServerServiceConfig>) => {
+      setServerServices((prev) => {
+        const updated: ServerServicesState = {
+          ...prev,
+          services: {
+            ...prev.services,
+            [id]: {
+              ...prev.services[id],
+              ...patch,
+            },
+          },
+        };
+        const synced = syncAutoPreferServerDownloaders(
+          updated,
+          getConfiguredHomeServerServiceIds()
+        );
+        saveServerServicesState(synced);
+        return synced;
+      });
+    },
+    []
+  );
+
+  const handleTogglePreferServerDownloaders = useCallback((enabled: boolean) => {
+    setServerServices((prev) => {
+      const next: ServerServicesState = {
+        ...prev,
+        preferServerDownloaders: enabled,
+        preferServerDownloadersUserOverride: !enabled,
+      };
+      saveServerServicesState(next);
+      return next;
+    });
+  }, []);
+
+  const handleTestServerService = useCallback(
+    async (id: SelfHostedServiceId) => {
+      const current = serverServices.services[id];
+      const homeIds = session?.services
+        ? new Set(
+            session.services.filter((s) => s.status === 'online').map((s) => s.id.toLowerCase())
+          )
+        : getConfiguredHomeServerServiceIds();
+
+      const result = await testServerServiceConnection(current, {
+        homeServerProxy:
+          homeIds?.has(id)
+            ? async (svcId, path) => companionProxy(svcId, { method: 'GET', path })
+            : undefined,
+      });
+
+      setServerServices((prev) => {
+        const updated: ServerServicesState = {
+          ...prev,
+          services: {
+            ...prev.services,
+            [id]: {
+              ...prev.services[id],
+              enabled:
+                result.status === 'connected' && Boolean(prev.services[id].url.trim())
+                  ? true
+                  : prev.services[id].enabled,
+              status: result.status,
+              latencyMs: result.latencyMs || undefined,
+              lastError: result.error,
+              lastTestedAt: Date.now(),
+              viaHomeServer: !prev.services[id].url.trim() && Boolean(homeIds?.has(id)),
+            },
+          },
+        };
+        const synced = syncAutoPreferServerDownloaders(updated, homeIds);
+        saveServerServicesState(synced);
+        return synced;
+      });
+
+      const label = id.charAt(0).toUpperCase() + id.slice(1);
+      if (result.status === 'connected') {
+        pushToast({
+          message: `${label} Connected`,
+          detail: result.latencyMs ? `Responded in ${result.latencyMs}ms` : 'Connection verified',
+          tone: 'emerald',
+        });
+        if (id === 'kavita' || id === 'audiobookshelf') {
+          void refreshLibraryFromServer();
+        }
+      } else if (result.status === 'unreachable') {
+        pushToast({
+          message: `${label} Unreachable`,
+          detail: result.error || 'Check the URL and API key.',
+          tone: 'amber',
+        });
+      }
+    },
+    [serverServices, session, pushToast, refreshLibraryFromServer]
+  );
+
   // Sync Dark / Light / System appearance class on <html>
   useEffect(() => {
     const root = document.documentElement;
@@ -653,7 +786,8 @@ export default function App() {
               b.cachedLocally ||
               b.location === 'local' ||
               b.location === 'stream' ||
-              b.storageMode === 'stream'
+              b.storageMode === 'stream' ||
+              b.serviceSource === 'audiobookshelf'
           );
     return visible.find((b) => b.id === audioPlayer.activeBookId) ?? visible[0] ?? null;
   }, [audiobooks, audioPlayer.activeBookId, connectionMode, ephemeralAudioBook]);
@@ -1632,16 +1766,55 @@ export default function App() {
     const formatLabel = release?.format ?? item.format;
 
     if (target === 'server') {
-      const serverQueueItem = queueService.buildQueueItem(item, 'server', false, release);
+      const initialLabel =
+        release?.sourceId === 'shelfmark-server'
+          ? 'Sending to Shelfmark...'
+          : release?.sourceId === 'suwayomi-server'
+            ? 'Sending to Suwayomi...'
+            : release?.sourceId === 'readarr-server'
+              ? 'Sending to Readarr...'
+              : 'Sending to Server...';
+      const serverQueueItem: QueueItem = {
+        ...queueService.buildQueueItem(item, 'server', false, release),
+        status: 'queued',
+        etaLabel: initialLabel,
+      };
       setQueue((prev) => [serverQueueItem, ...prev]);
       void executeServerDownload(item, release).then(async (res) => {
         if (res.ok) {
-          const refreshed = await queueService.getQueue(true);
-          setQueue((prev) => {
-            const localOnly = prev.filter((q) => q.origin === 'device');
-            const serverItems = refreshed.filter((q) => q.origin === 'server');
-            return [...localOnly, ...serverItems];
+          const offloadedLabel = res.statusLabel || 'Queued on Server';
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.id === serverQueueItem.id
+                ? { ...q, status: 'queued', etaLabel: offloadedLabel }
+                : q
+            )
+          );
+          pushToast({
+            message: offloadedLabel,
+            detail: res.detail,
+            tone: 'emerald',
+            actionLabel: 'Refresh Library',
+            onAction: () => {
+              void refreshLibraryFromServer();
+            },
           });
+          // Refresh server queue if Power of Simple is connected
+          if (ecosystemState === 'server_connected') {
+            const refreshed = await queueService.getQueue(true);
+            setQueue((prev) => {
+              const localOnly = prev.filter((q) => q.origin === 'device');
+              const existingOffloaded = prev.filter(
+                (q) => q.id === serverQueueItem.id
+              );
+              const serverItems = refreshed.filter((q) => q.origin === 'server');
+              return [...localOnly, ...existingOffloaded, ...serverItems];
+            });
+          }
+          // Refresh Library in background so newly imported Kavita / Audiobookshelf items appear automatically
+          window.setTimeout(() => {
+            void refreshLibraryFromServer();
+          }, 5000);
         } else {
           setQueue((prev) =>
             prev.map((q) =>
@@ -1651,7 +1824,7 @@ export default function App() {
             )
           );
           pushToast({
-            message: 'Server grab failed',
+            message: 'Server download failed',
             detail: res.detail,
             tone: 'amber',
           });
@@ -2738,6 +2911,7 @@ export default function App() {
             hasMore={searchHasMore}
             sources={sources}
             smartRouting={settings.smartRouting}
+            preferServerDownloaders={serverServices.preferServerDownloaders}
             onToggleSource={handleToggleSource}
             onSelectAllSourcesByTier={handleSelectAllSourcesByTier}
             catalog={catalog}
@@ -2917,6 +3091,10 @@ export default function App() {
             sources={sources}
             presets={presets}
             settings={settings}
+            serverServices={serverServices}
+            onUpdateServerService={handleUpdateServerService}
+            onTestServerService={handleTestServerService}
+            onTogglePreferServerDownloaders={handleTogglePreferServerDownloaders}
             queue={queue}
             activeQueueCount={activeQueueCount}
             usageStats={usageStats}

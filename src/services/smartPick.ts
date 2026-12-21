@@ -58,6 +58,19 @@ export interface EvaluateSourcesOptions {
   itemKind: MediaKind;
   item?: SmartPickTargetItem;
   sourcesById?: Map<string, SearchSource>;
+  /** When true, connected server downloaders (Shelfmark / Suwayomi / Readarr) are prioritized as primary */
+  preferServerDownloaders?: boolean;
+}
+
+export function isServerDownloadBackend(
+  entry: Pick<ResolvedSourceEntry, 'sourceId' | 'protocolBadge'>
+): boolean {
+  return (
+    entry.sourceId === 'shelfmark-server' ||
+    entry.sourceId === 'suwayomi-server' ||
+    entry.sourceId === 'readarr-server' ||
+    entry.protocolBadge === 'Home Server'
+  );
 }
 
 function formatUnitShort(unit: CoverageUnit): string {
@@ -646,7 +659,11 @@ export function evaluateResolvedSources(
   entries: ResolvedSourceEntry[],
   options: EvaluateSourcesOptions
 ): SmartPickResult {
-  const { rules, isConnected, itemKind, item, sourcesById } = options;
+  const { rules, isConnected, itemKind, item, sourcesById, preferServerDownloaders } = options;
+  const preferServer =
+    preferServerDownloaders !== undefined
+      ? preferServerDownloaders
+      : isConnected && rules.connectedPreference === 'server-torrents';
 
   if (entries.length === 0) {
     return {
@@ -673,9 +690,9 @@ export function evaluateResolvedSources(
   }));
 
   const actionableSet = new Set(
-    (isConnected ? entries : entries.filter((e) => e.sourceTier === 'direct')).map(
-      (e) => e.sourceId
-    )
+    entries
+      .filter((e) => e.sourceTier === 'direct' || isConnected || isServerDownloadBackend(e))
+      .map((e) => e.sourceId)
   );
   const effectiveActionableIds =
     actionableSet.size > 0 ? actionableSet : new Set(entries.map((e) => e.sourceId));
@@ -685,7 +702,9 @@ export function evaluateResolvedSources(
       .filter(
         (e) =>
           effectiveActionableIds.has(e.sourceId) &&
-          (e.sourceTier === 'direct' || (e.bestRelease.seeds ?? 0) >= rules.minTorrentSeeds)
+          (e.sourceTier === 'direct' ||
+            isServerDownloadBackend(e) ||
+            (e.bestRelease.seeds ?? 0) >= rules.minTorrentSeeds)
       )
       .map((e) => e.sourceId)
   );
@@ -784,15 +803,32 @@ export function evaluateResolvedSources(
       if (entry.bestFormat === 'CBZ') score += 50;
     }
 
-    // 4. Connected vs Standalone Routing Preferences
-    if (isConnected) {
+    // 4. Connected vs Standalone Routing & Server Downloader Prioritization
+    const isDownloaderBackend = isServerDownloadBackend(entry);
+    if (preferServer) {
+      if (entry.sourceId === 'shelfmark-server') {
+        // Primary book/audiobook server downloader — always preferred over Readarr & direct sources
+        score += 420;
+      } else if (entry.sourceId === 'suwayomi-server') {
+        // Primary manga server downloader — auto-suggested ahead of direct manga sources
+        score += 420;
+      } else if (entry.sourceId === 'readarr-server') {
+        // Optional fallback book downloader — preferred over direct sources only when Shelfmark is absent
+        score += 320;
+      } else if (entry.sourceTier === 'server') {
+        score += 90;
+      } else {
+        score += 20;
+      }
+    } else if (isConnected && preferServerDownloaders === undefined) {
       if (rules.connectedPreference === 'server-torrents') {
         score += entry.sourceTier === 'server' ? 90 : 20;
       } else {
         score += entry.sourceTier === 'direct' ? 90 : 20;
       }
     } else {
-      score += entry.sourceTier === 'direct' ? 120 : 0;
+      // Standalone or user toggled "Prefer Server Downloaders" OFF: prefer built-in direct sources
+      score += entry.sourceTier === 'direct' ? 160 : isDownloaderBackend ? 10 : 0;
     }
 
     // 5. Source Priority Tie-Breaker (when catalog sources map is provided)
@@ -814,6 +850,12 @@ export function evaluateResolvedSources(
       officialTargetUnit,
       isNovelOrAnthology
     );
+
+    if (entry.sourceId === 'shelfmark-server' || entry.sourceId === 'suwayomi-server') {
+      reasonBadges.unshift({ label: 'Server Download · Offloaded', tone: 'positive' });
+    } else if (entry.sourceId === 'readarr-server') {
+      reasonBadges.unshift({ label: 'Server Download · Optional', tone: 'neutral' });
+    }
 
     evaluationsBySourceId[entry.sourceId] = {
       sourceId: entry.sourceId,
@@ -901,7 +943,8 @@ export function evaluateDiscoverItemSmartPick(
   item: DiscoverItem,
   sourcesById: Map<string, SearchSource>,
   isConnected: boolean,
-  rules: SmartRoutingRules
+  rules: SmartRoutingRules,
+  preferServerDownloaders?: boolean
 ): DiscoverSmartPickEvaluation | null {
   const baseReleases: SourceReleaseOption[] =
     item.releases && item.releases.length > 0
@@ -1002,6 +1045,7 @@ export function evaluateDiscoverItemSmartPick(
     itemKind: item.kind,
     item,
     sourcesById,
+    preferServerDownloaders,
   });
 
   const bestEntry = smartPickResult.winner ?? syntheticEntries[0];

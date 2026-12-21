@@ -12,7 +12,12 @@ import type {
   SourceResolutionSnapshot,
   UnavailableSourceEntry,
 } from '../types/nocturne';
-import { companionProxy, fetchMangaDexChapterList, isCompanionServiceConfigured } from './api';
+import {
+  companionProxy,
+  fetchMangaDexChapterList,
+  isCompanionServiceConfigured,
+  isServerServiceReady,
+} from './api';
 import { mapSourceResultToDiscoverItem } from './directSearch';
 import { formatNumberRanges, normalizeKey, parseSeriesTitle } from './searchGrouping';
 import { CloudflareBlockedError } from './sources/http';
@@ -829,154 +834,6 @@ async function resolveShelfmarkForTitle(item: DiscoverItem): Promise<ResolvedSou
   };
 }
 
-async function resolveKomgaForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
-  const started = performance.now();
-  const resp = await companionProxy<{
-    content?: Array<{ id: string; name: string; booksCount?: number }>;
-  }>('komga', {
-    method: 'GET',
-    path: '/api/v1/series',
-    params: { search: item.title, size: 10 },
-  });
-  if (!resp?.ok || !Array.isArray(resp.data?.content)) return null;
-  const matched = resp.data.content.filter((s) => titlesMatch(s.name, item));
-  if (matched.length === 0) return null;
-
-  const top = matched[0];
-  const count = top.booksCount ?? 1;
-  const rel: SourceReleaseOption = {
-    id: `rel-komga-${top.id}`,
-    sourceId: 'komga-server',
-    sourceName: 'Komga (Home Server)',
-    sourceTier: 'server',
-    format: 'CBZ',
-    sizeLabel: 'Server Stream',
-    sizeMb: 25,
-    vpnProtected: true,
-    qualityNote: 'Komga Home Server',
-    foreignBookId: top.id,
-  };
-
-  return {
-    sourceId: 'komga-server',
-    sourceName: 'Komga (Home Server)',
-    sourceTier: 'server',
-    protocolBadge: 'Home Server',
-    itemCount: count,
-    unit: 'volumes',
-    coverageLabel: `${count} ${count === 1 ? 'Volume' : 'Volumes'} · Komga`,
-    bestFormat: 'CBZ',
-    items: [
-      {
-        id: `komga-${top.id}`,
-        title: top.name,
-        format: 'CBZ',
-        sizeLabel: 'Server Stream',
-        sizeMb: 25,
-        release: rel,
-        discoverItem: {
-          ...item,
-          id: `komga-${top.id}`,
-          title: top.name,
-          sourceId: 'komga-server',
-          sourceName: 'Komga (Home Server)',
-          sourceTier: 'server',
-          format: 'CBZ',
-          releases: [rel],
-        },
-      },
-    ],
-    bestRelease: rel,
-    chaptersLoaded: true,
-    latencyMs: Math.max(1, Math.round(performance.now() - started)),
-  };
-}
-
-async function resolveKavitaForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
-  const started = performance.now();
-  const resp = await companionProxy<{
-    series?: Array<{
-      seriesId?: number;
-      id?: number;
-      name?: string;
-      localizedName?: string;
-      originalName?: string;
-      format?: number;
-      libraryId?: number;
-      libraryName?: string;
-    }>;
-  }>('kavita', {
-    method: 'GET',
-    path: '/api/Search/search',
-    params: { queryString: item.title },
-  });
-  const seriesList = resp?.ok && Array.isArray(resp.data?.series) ? resp.data.series : [];
-  const matched = seriesList.filter((s) =>
-    [s.name, s.localizedName, s.originalName].some((n) => n && titlesMatch(n, item))
-  );
-  if (matched.length === 0) return null;
-
-  const top = matched[0];
-  const seriesId = String(top.seriesId ?? top.id ?? '');
-  if (!seriesId) return null;
-
-  const title = top.name || top.localizedName || top.originalName || item.title;
-  // Kavita MangaFormat enum: 0=Image, 1=Archive(CBZ), 2=Unknown, 3=Epub, 4=Pdf
-  const format: FileFormat =
-    top.format === 4
-      ? 'PDF'
-      : top.format === 3 || (item.kind === 'book' && top.format !== 0 && top.format !== 1)
-        ? 'EPUB'
-        : 'CBZ';
-
-  const rel: SourceReleaseOption = {
-    id: `rel-kavita-${seriesId}`,
-    sourceId: 'kavita-server',
-    sourceName: 'Kavita (Home Server)',
-    sourceTier: 'server',
-    format,
-    sizeLabel: 'Server Stream',
-    sizeMb: format === 'CBZ' ? 25 : 4,
-    vpnProtected: true,
-    qualityNote: top.libraryName ? `Kavita · ${top.libraryName}` : 'Kavita Home Server',
-    foreignBookId: seriesId,
-  };
-
-  return {
-    sourceId: 'kavita-server',
-    sourceName: 'Kavita (Home Server)',
-    sourceTier: 'server',
-    protocolBadge: 'Home Server',
-    itemCount: 1,
-    unit: format === 'CBZ' ? 'chapters' : 'volumes',
-    coverageLabel: `${top.libraryName || 'Library'} · Kavita`,
-    bestFormat: format,
-    items: [
-      {
-        id: `kavita-${seriesId}`,
-        title,
-        format,
-        sizeLabel: 'Server Stream',
-        sizeMb: format === 'CBZ' ? 25 : 4,
-        release: rel,
-        discoverItem: {
-          ...item,
-          id: `kavita-${seriesId}`,
-          title,
-          sourceId: 'kavita-server',
-          sourceName: 'Kavita (Home Server)',
-          sourceTier: 'server',
-          format,
-          releases: [rel],
-        },
-      },
-    ],
-    bestRelease: rel,
-    chaptersLoaded: true,
-    latencyMs: Math.max(1, Math.round(performance.now() - started)),
-  };
-}
-
 async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
   const started = performance.now();
   const sourcesResp = await companionProxy<
@@ -1093,49 +950,44 @@ export async function resolveSourcesForItem(
     run: (jobSignal) => resolveDirectAdapterSource(src, item, jobSignal),
   }));
 
-  if (isServerConnected) {
-    if (item.kind !== 'manga') {
-      if (isCompanionServiceConfigured('shelfmark') !== false) {
-        jobs.push({
-          sourceId: 'shelfmark-server',
-          sourceName: 'Shelfmark (Home Server)',
-          run: () => resolveShelfmarkForTitle(item),
-        });
-      }
-      if (isCompanionServiceConfigured('readarr') === true) {
-        jobs.push({
-          sourceId: 'readarr-server',
-          sourceName: 'Readarr (Home Server)',
-          run: () => resolveReadarrForTitle(item),
-        });
-      }
+  // Only query configured Search & Download Backends (completely skip any `Not Configured` service).
+  // Library & Reading servers (Kavita / Audiobookshelf / Komga) populate the Library tabs directly
+  // and are intentionally excluded here so Discover stays focused on finding and downloading new titles.
+  const isMangaItem =
+    item.kind === 'manga' ||
+    (item.kind === 'series' && (item.format === 'CBZ' || item.format === 'CBR'));
+
+  if (!isMangaItem) {
+    if (isServerServiceReady('shelfmark')) {
+      jobs.push({
+        sourceId: 'shelfmark-server',
+        sourceName: 'Shelfmark (Server Download)',
+        run: () => resolveShelfmarkForTitle(item),
+      });
     }
+    if (isServerServiceReady('readarr')) {
+      jobs.push({
+        sourceId: 'readarr-server',
+        sourceName: 'Readarr (Server Download)',
+        run: () => resolveReadarrForTitle(item),
+      });
+    }
+  }
+
+  if (isMangaItem && isServerServiceReady('suwayomi')) {
+    jobs.push({
+      sourceId: 'suwayomi-server',
+      sourceName: 'Suwayomi (Server Download)',
+      run: () => resolveSuwayomiForTitle(item),
+    });
+  }
+
+  if (isServerConnected && isCompanionServiceConfigured('prowlarr') === true) {
     jobs.push({
       sourceId: 'prowlarr-server',
       sourceName: 'Prowlarr (Home Server)',
       run: () => resolveProwlarrForTitle(item),
     });
-    if (item.kind === 'manga' || item.kind === 'series') {
-      jobs.push({
-        sourceId: 'komga-server',
-        sourceName: 'Komga (Home Server)',
-        run: () => resolveKomgaForTitle(item),
-      });
-    }
-    if (item.kind === 'manga' || item.kind === 'series' || item.kind === 'book') {
-      jobs.push({
-        sourceId: 'kavita-server',
-        sourceName: 'Kavita (Home Server)',
-        run: () => resolveKavitaForTitle(item),
-      });
-    }
-    if (item.kind === 'manga' || item.kind === 'series') {
-      jobs.push({
-        sourceId: 'suwayomi-server',
-        sourceName: 'Suwayomi (Home Server)',
-        run: () => resolveSuwayomiForTitle(item),
-      });
-    }
   }
 
   const resolvedList: ResolvedSourceEntry[] = [];

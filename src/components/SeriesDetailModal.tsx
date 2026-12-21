@@ -13,6 +13,7 @@ import {
   Loader2,
   Lock,
   Play,
+  Server,
   Shield,
   Star,
   X,
@@ -47,7 +48,7 @@ import {
   sourceEntryToSeriesChapters,
   type MissingChaptersReport,
 } from '../services/seriesCompletion';
-import { evaluateResolvedSources } from '../services/smartPick';
+import { evaluateResolvedSources, isServerDownloadBackend } from '../services/smartPick';
 import { resolveSourcesForItem } from '../services/sourceResolver';
 import { BookCover } from './BookCover';
 import { MissingChaptersModal } from './MissingChaptersModal';
@@ -82,11 +83,26 @@ function getChapterRoleBadgeClass(role: ChapterItemClassification['role'], skipR
   }
 }
 
+function getServerDownloadActionLabel(sourceId: string): string {
+  if (sourceId === 'shelfmark-server') return 'Send to Shelfmark';
+  if (sourceId === 'suwayomi-server') return 'Send to Suwayomi';
+  if (sourceId === 'readarr-server') return 'Send to Readarr';
+  return 'Queue on Server';
+}
+
+function getServerOffloadedStatusLabel(sourceId: string): string {
+  if (sourceId === 'shelfmark-server') return 'Sent to Shelfmark';
+  if (sourceId === 'suwayomi-server') return 'Sent to Suwayomi';
+  if (sourceId === 'readarr-server') return 'Sent to Readarr';
+  return 'Queued on Server';
+}
+
 interface SeriesDetailModalProps {
   item: DiscoverItem | null;
   connectionMode: ConnectionMode;
   sources: SearchSource[];
   smartRouting: SmartRoutingRules;
+  preferServerDownloaders?: boolean;
   queue: QueueItem[];
   library: LibraryBook[];
   onClose: () => void;
@@ -119,6 +135,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
   connectionMode,
   sources,
   smartRouting,
+  preferServerDownloaders,
   queue,
   library,
   onClose,
@@ -139,6 +156,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
   const [showUnavailable, setShowUnavailable] = useState(false);
   const [hideBloat, setHideBloat] = useState(false);
   const [isSmartImporting, setIsSmartImporting] = useState(false);
+  const [sentServerSources, setSentServerSources] = useState<Record<string, string>>({});
   const [missingPromptState, setMissingPromptState] = useState<{
     open: boolean;
     report: MissingChaptersReport | null;
@@ -172,6 +190,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
     setSelectedSourceId(null);
     setShowUnavailable(false);
     setHideBloat(false);
+    setSentServerSources({});
     if (item.seriesBooks && item.seriesBooks.length > 0) {
       setExpandedBookKey(normalizeKey(item.seriesBooks[0].title));
     } else {
@@ -213,9 +232,10 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
             itemKind: activeItem.kind,
             item: activeItem,
             sourcesById,
+            preferServerDownloaders,
           })
         : null,
-    [activeItem, resolvedSources, smartRouting, isConnected, sourcesById]
+    [activeItem, resolvedSources, smartRouting, isConnected, sourcesById, preferServerDownloaders]
   );
 
   const smartPick = smartPickResult?.winner ?? null;
@@ -269,17 +289,25 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
 
   const pickBestBookMatch = (matches: BookSourceMatch[]): BookSourceMatch | null => {
     if (matches.length === 0) return null;
+    const preferServer =
+      preferServerDownloaders !== undefined
+        ? preferServerDownloaders
+        : isConnected && smartRouting.connectedPreference === 'server-torrents';
     const sorted = [...matches].sort((a, b) => {
       let sa = 0;
       let sb = 0;
       if (a.format === smartRouting.preferredBookFormat || a.format === smartRouting.preferredAudioFormat) sa += 80;
       if (b.format === smartRouting.preferredBookFormat || b.format === smartRouting.preferredAudioFormat) sb += 80;
-      if (isConnected && smartRouting.connectedPreference === 'server-torrents') {
-        if (a.sourceTier === 'server') sa += 50;
-        if (b.sourceTier === 'server') sb += 50;
+      if (preferServer) {
+        if (a.sourceId === 'shelfmark-server') sa += 140;
+        else if (a.sourceId === 'readarr-server') sa += 100;
+        else if (a.sourceTier === 'server') sa += 50;
+        if (b.sourceId === 'shelfmark-server') sb += 140;
+        else if (b.sourceId === 'readarr-server') sb += 100;
+        else if (b.sourceTier === 'server') sb += 50;
       } else {
-        if (a.sourceTier === 'direct') sa += 50;
-        if (b.sourceTier === 'direct') sb += 50;
+        if (a.sourceTier === 'direct') sa += 80;
+        if (b.sourceTier === 'direct') sb += 80;
       }
       return sb - sa;
     });
@@ -629,10 +657,15 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                           ) : (
                             matches.map((m, mIdx) => {
                               const isSmart = bestMatch?.release.id === m.release.id;
-                              const locked = !isConnected && m.sourceTier === 'server';
+                              const isOffloadBackend =
+                                m.sourceId === 'shelfmark-server' ||
+                                m.sourceId === 'suwayomi-server' ||
+                                m.sourceId === 'readarr-server';
+                              const locked = !isConnected && m.sourceTier === 'server' && !isOffloadBackend;
                               const target = getTarget(m.sourceTier);
                               const saved = isInLibrary(m.discoverItem.title);
                               const queued = isInQueue(m.discoverItem.title);
+                              const sentLabel = sentServerSources[`${m.sourceId}:${m.release.id}`];
 
                               return (
                                 <div
@@ -671,13 +704,13 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                       <span className="px-2 py-0.5 rounded text-[10px] font-mono-tech text-emerald-600 dark:text-[#00E676] bg-emerald-500/10">
                                         Saved
                                       </span>
-                                    ) : queued ? (
+                                    ) : sentLabel || queued ? (
                                       <span className="px-2 py-0.5 rounded text-[10px] font-mono-tech text-violet-600 dark:text-[#D8B4FE] bg-violet-500/10">
-                                        Queued
+                                        {sentLabel || (isOffloadBackend ? getServerOffloadedStatusLabel(m.sourceId) : 'Queued')}
                                       </span>
                                     ) : (
                                       <>
-                                        {onStreamItem && !locked && (
+                                        {onStreamItem && !locked && !isOffloadBackend && (
                                           <button
                                             type="button"
                                             onClick={() => onStreamItem(m.discoverItem, m.release)}
@@ -698,19 +731,39 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                         )}
                                         <button
                                           type="button"
-                                          onClick={() =>
-                                            locked
-                                              ? onOpenConnectModal()
-                                              : onDownloadItem(m.discoverItem, target, m.release)
-                                          }
-                                          className="h-7 px-2 rounded-lg bg-cyan-500/12 border border-cyan-500/45 text-cyan-700 dark:text-[#00F2FE] text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                          onClick={() => {
+                                            if (locked) {
+                                              onOpenConnectModal();
+                                            } else {
+                                              if (isOffloadBackend) {
+                                                setSentServerSources((prev) => ({
+                                                  ...prev,
+                                                  [`${m.sourceId}:${m.release.id}`]: getServerOffloadedStatusLabel(m.sourceId),
+                                                }));
+                                              }
+                                              onDownloadItem(m.discoverItem, target, m.release);
+                                            }
+                                          }}
+                                          className={`h-7 px-2 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                                            isOffloadBackend
+                                              ? 'bg-violet-500/15 border-violet-500/50 text-violet-700 dark:text-[#D8B4FE]'
+                                              : 'bg-cyan-500/12 border-cyan-500/45 text-cyan-700 dark:text-[#00F2FE]'
+                                          }`}
                                         >
                                           {locked ? (
                                             <Lock className="w-3 h-3" />
+                                          ) : isOffloadBackend ? (
+                                            <Server className="w-3 h-3" />
                                           ) : (
                                             <Download className="w-3 h-3" />
                                           )}
-                                          <span>{locked ? 'Connect' : 'Save'}</span>
+                                          <span>
+                                            {locked
+                                              ? 'Connect'
+                                              : isOffloadBackend
+                                                ? getServerDownloadActionLabel(m.sourceId)
+                                                : 'Save'}
+                                          </span>
                                         </button>
                                       </>
                                     )}
@@ -769,12 +822,14 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                   {displaySources.map((src) => {
                     const isSmart = smartPick?.sourceId === src.sourceId;
                     const isSelected = activeSource?.sourceId === src.sourceId;
-                    const locked = !isConnected && src.sourceTier === 'server';
+                    const isOffloadBackend = isServerDownloadBackend(src);
+                    const locked = !isConnected && src.sourceTier === 'server' && !isOffloadBackend;
                     const target = getTarget(src.sourceTier);
                     const evalInfo = smartPickResult?.evaluationsBySourceId[src.sourceId];
                     const showMatchedTitle =
                       src.matchedTitle &&
                       normalizeKey(src.matchedTitle) !== normalizeKey(activeItem.title);
+                    const sentBadge = sentServerSources[src.sourceId];
 
                     return (
                       <div
@@ -825,7 +880,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                             className="flex items-center gap-1 shrink-0"
                             onClick={(e) => e.stopPropagation()}
                           >
-                            {onStreamItem && !locked && src.items[0] && (
+                            {onStreamItem && !locked && !isOffloadBackend && src.items[0] && (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -846,45 +901,79 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                 )}
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (locked) {
-                                  onOpenConnectModal();
-                                } else if (src.items.length > 1 && onDownloadSeries) {
-                                  onDownloadSeries(
-                                    src.items.map((ci) => ({
-                                      item: ci.discoverItem,
-                                      release: ci.release,
-                                    })),
-                                    target,
-                                    item.title
-                                  );
-                                } else if (src.items[0]) {
-                                  onDownloadItem(
-                                    src.items[0].discoverItem,
-                                    target,
-                                    src.items[0].release
-                                  );
+                            {sentBadge ? (
+                              <span className="h-7 px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/45 text-emerald-700 dark:text-[#00E676] text-[11px] font-mono-tech font-bold inline-flex items-center gap-1">
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>{sentBadge}</span>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (locked) {
+                                    onOpenConnectModal();
+                                  } else if (isOffloadBackend && src.items[0]) {
+                                    setSentServerSources((prev) => ({
+                                      ...prev,
+                                      [src.sourceId]: getServerOffloadedStatusLabel(src.sourceId),
+                                    }));
+                                    onDownloadItem(
+                                      src.items[0].discoverItem,
+                                      'server',
+                                      src.items[0].release
+                                    );
+                                  } else if (src.items.length > 1 && onDownloadSeries) {
+                                    onDownloadSeries(
+                                      src.items.map((ci) => ({
+                                        item: ci.discoverItem,
+                                        release: ci.release,
+                                      })),
+                                      target,
+                                      item.title
+                                    );
+                                  } else if (src.items[0]) {
+                                    onDownloadItem(
+                                      src.items[0].discoverItem,
+                                      target,
+                                      src.items[0].release
+                                    );
+                                  }
+                                }}
+                                title={
+                                  locked
+                                    ? 'Connect Home Server'
+                                    : isOffloadBackend
+                                      ? getServerDownloadActionLabel(src.sourceId)
+                                      : src.items.length > 1
+                                        ? 'Download All'
+                                        : 'Download'
                                 }
-                              }}
-                              title={locked ? 'Connect Home Server' : src.items.length > 1 ? 'Download All' : 'Download'}
-                              className="h-7 px-2 rounded-lg border border-cyan-500/45 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/20 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                            >
-                              {locked ? (
-                                <>
-                                  <Lock className="w-3 h-3" />
-                                  <span>Connect</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Download className="w-3 h-3" />
-                                  <span className="hidden sm:inline">
-                                    {src.items.length > 1 ? 'All' : 'Save'}
-                                  </span>
-                                </>
-                              )}
-                            </button>
+                                className={`h-7 px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                                  isOffloadBackend
+                                    ? 'grad-violet border-violet-500/60 text-white shadow-[0_4px_14px_rgba(127,0,255,0.22)]'
+                                    : 'border-cyan-500/45 bg-cyan-500/10 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/20'
+                                }`}
+                              >
+                                {locked ? (
+                                  <>
+                                    <Lock className="w-3 h-3" />
+                                    <span>Connect</span>
+                                  </>
+                                ) : isOffloadBackend ? (
+                                  <>
+                                    <Server className="w-3 h-3" />
+                                    <span>{getServerDownloadActionLabel(src.sourceId)}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Download className="w-3 h-3" />
+                                    <span className="hidden sm:inline">
+                                      {src.items.length > 1 ? 'All' : 'Save'}
+                                    </span>
+                                  </>
+                                )}
+                              </button>
+                            )}
                           </div>
                         </div>
 

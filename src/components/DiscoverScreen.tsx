@@ -59,6 +59,7 @@ interface DiscoverScreenProps {
   hasMore?: boolean;
   sources: SearchSource[];
   smartRouting: SmartRoutingRules;
+  preferServerDownloaders?: boolean;
   onToggleSource: (sourceId: string) => void;
   onSelectAllSourcesByTier: (tier: 'direct' | 'server', enableAll: boolean) => void;
   catalog: DiscoverItem[];
@@ -154,6 +155,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
   hasMore = false,
   sources,
   smartRouting,
+  preferServerDownloaders,
   onToggleSource,
   onSelectAllSourcesByTier,
   catalog,
@@ -285,7 +287,8 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
           item,
           sourcesById,
           isConnected,
-          smartRouting
+          smartRouting,
+          preferServerDownloaders
         );
         if (!evaluation) return null;
         return { item, evaluation };
@@ -294,7 +297,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         (entry): entry is { item: DiscoverItem; evaluation: DiscoverSmartPickEvaluation } =>
           entry !== null
       );
-  }, [catalog, isConnected, kindFilter, smartRouting, sourcesById]);
+  }, [catalog, isConnected, kindFilter, smartRouting, sourcesById, preferServerDownloaders]);
 
   const failedSources = useMemo(
     () => searchStatuses.filter((s) => s.status === 'error' && s.error !== 'Cancelled'),
@@ -395,7 +398,12 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         (b.id === item.id ||
           b.id === `vault-${item.id}` ||
           b.title.toLowerCase() === item.title.toLowerCase()) &&
-        (isConnected || b.cachedLocally || b.storageMode === 'stream' || b.location === 'stream')
+        (isConnected ||
+          b.cachedLocally ||
+          b.storageMode === 'stream' ||
+          b.location === 'stream' ||
+          b.serviceSource === 'kavita' ||
+          b.serviceSource === 'audiobookshelf')
     );
     if (inLib) return { state: 'library' as const, book: inLib };
     return { state: 'available' as const };
@@ -1596,6 +1604,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
         connectionMode={connectionMode}
         sources={sources}
         smartRouting={smartRouting}
+        preferServerDownloaders={preferServerDownloaders}
         queue={queue}
         library={library}
         onClose={() => setSelectedDetailItem(null)}
