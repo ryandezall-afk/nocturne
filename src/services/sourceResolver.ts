@@ -12,7 +12,7 @@ import type {
   SourceResolutionSnapshot,
   UnavailableSourceEntry,
 } from '../types/nocturne';
-import { companionProxy, fetchMangaDexChapterList } from './api';
+import { companionProxy, fetchMangaDexChapterList, isCompanionServiceConfigured } from './api';
 import { mapSourceResultToDiscoverItem } from './directSearch';
 import { formatNumberRanges, normalizeKey, parseSeriesTitle } from './searchGrouping';
 import { CloudflareBlockedError } from './sources/http';
@@ -1095,16 +1095,20 @@ export async function resolveSourcesForItem(
 
   if (isServerConnected) {
     if (item.kind !== 'manga') {
-      jobs.push({
-        sourceId: 'shelfmark-server',
-        sourceName: 'Shelfmark (Home Server)',
-        run: () => resolveShelfmarkForTitle(item),
-      });
-      jobs.push({
-        sourceId: 'readarr-server',
-        sourceName: 'Readarr (Home Server)',
-        run: () => resolveReadarrForTitle(item),
-      });
+      if (isCompanionServiceConfigured('shelfmark') !== false) {
+        jobs.push({
+          sourceId: 'shelfmark-server',
+          sourceName: 'Shelfmark (Home Server)',
+          run: () => resolveShelfmarkForTitle(item),
+        });
+      }
+      if (isCompanionServiceConfigured('readarr') === true) {
+        jobs.push({
+          sourceId: 'readarr-server',
+          sourceName: 'Readarr (Home Server)',
+          run: () => resolveReadarrForTitle(item),
+        });
+      }
     }
     jobs.push({
       sourceId: 'prowlarr-server',

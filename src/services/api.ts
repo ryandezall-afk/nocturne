@@ -223,6 +223,13 @@ export async function buildCompanionMediaUrl(
   return `${base}/api/companion/proxy/${encodeURIComponent(serviceId)}/${cleanPath}${sep}stream_token=${encodeURIComponent(token)}`;
 }
 
+let cachedConfiguredCompanionServices: Set<string> | null = null;
+
+export function isCompanionServiceConfigured(serviceId: string): boolean | null {
+  if (!cachedConfiguredCompanionServices) return null;
+  return cachedConfiguredCompanionServices.has(serviceId.toLowerCase());
+}
+
 async function fetchCompanionServices(serverUrl?: string): Promise<CompanionServiceEntry[]> {
   try {
     const resp = await serverFetch('/api/companion/services', {
@@ -231,7 +238,13 @@ async function fetchCompanionServices(serverUrl?: string): Promise<CompanionServ
     });
     if (!resp.ok) return [];
     const json = (await resp.json()) as { services?: CompanionServiceEntry[] };
-    return Array.isArray(json.services) ? json.services : [];
+    const list = Array.isArray(json.services) ? json.services : [];
+    if (list.length > 0) {
+      cachedConfiguredCompanionServices = new Set(
+        list.filter((s) => s.configured).map((s) => s.id.toLowerCase())
+      );
+    }
+    return list;
   } catch {
     return [];
   }
@@ -3595,9 +3608,18 @@ export async function executeServerDownload(
     }
   }
 
-  // 1b. If this is a Shelfmark release, queue download directly in Shelfmark
-  if (release?.sourceId === 'shelfmark-server' || release?.shelfmarkId) {
-    const shelfmarkId = release?.shelfmarkId || release?.foreignBookId || item.id.replace(/^shelfmark-/, '');
+  // 1b. Shelfmark download (explicit Shelfmark release OR preferred generic book/audiobook downloader when configured)
+  const explicitReadarr = release?.sourceId === 'readarr-server' || Boolean(release?.readarrBookId);
+  const explicitShelfmark = release?.sourceId === 'shelfmark-server' || Boolean(release?.shelfmarkId);
+  const shelfmarkConfigured = isCompanionServiceConfigured('shelfmark');
+  if (explicitShelfmark || (!explicitReadarr && !isManga && shelfmarkConfigured !== false)) {
+    let shelfmarkId = release?.shelfmarkId || (explicitShelfmark ? release?.foreignBookId || item.id.replace(/^shelfmark-/, '') : '');
+    if (!shelfmarkId) {
+      const smMatches = await searchShelfmarkServer(item.title);
+      const preferred =
+        smMatches.find((m) => (isAudio ? m.kind === 'audiobook' : m.kind === 'book')) ?? smMatches[0];
+      shelfmarkId = preferred?.releases?.[0]?.shelfmarkId || '';
+    }
     if (shelfmarkId) {
       const smRes = await companionProxy('shelfmark', {
         method: 'GET',
@@ -3621,7 +3643,11 @@ export async function executeServerDownload(
           detail: `Queued in Shelfmark (${isAudio ? '/audiobooks' : '/books'})`,
         };
       }
-      return { ok: false, detail: 'Shelfmark failed to queue download.' };
+      if (explicitShelfmark) {
+        return { ok: false, detail: 'Shelfmark failed to queue download.' };
+      }
+    } else if (explicitShelfmark) {
+      return { ok: false, detail: 'Shelfmark failed to find a matching release.' };
     }
   }
 
@@ -3633,7 +3659,10 @@ export async function executeServerDownload(
     }
   }
 
-  // 3. Otherwise trigger Readarr add + BookSearch (works for books & audiobooks)
+  // 3. Fallback to Readarr only if Readarr is configured (keeps Readarr optional)
+  if (!explicitReadarr && isCompanionServiceConfigured('readarr') === false) {
+    return { ok: false, detail: 'No matching Shelfmark release found and Readarr is not configured on this server.' };
+  }
   const foreignBookId = release?.foreignBookId || item.foreignBookId;
   const lookup = await companionProxy<Array<Record<string, unknown>>>('readarr', {
     method: 'GET',
