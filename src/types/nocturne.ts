@@ -519,7 +519,7 @@ export interface QueueItem {
 }
 
 export interface SyncedServiceStatus {
-  id: 'readarr' | 'prowlarr' | 'audiobookshelf' | 'qbittorrent' | 'kavita' | 'komga';
+  id: 'readarr' | 'prowlarr' | 'audiobookshelf' | 'qbittorrent' | 'kavita' | 'komga' | 'suwayomi';
   name: string;
   role: string;
   status: 'online' | 'syncing' | 'standby';

@@ -107,7 +107,15 @@ export function createStreamLibraryBook(
     totalChapters: item.officialChapterCount ?? item.totalChapters,
     aliases: item.aliases,
     serviceSource:
-      sourceId === 'mangadex' || item.mangadexMangaId ? 'mangadex' : 'direct',
+      sourceId === 'kavita-server'
+        ? 'kavita'
+        : sourceId === 'komga-server'
+          ? 'komga'
+          : sourceId === 'mangadex' || item.mangadexMangaId
+            ? 'mangadex'
+            : 'direct',
+    kavitaSeriesId: sourceId === 'kavita-server' ? release?.foreignBookId : undefined,
+    komgaSeriesId: sourceId === 'komga-server' ? release?.foreignBookId : undefined,
     mangadexMangaId: item.mangadexMangaId,
     mangadexChapterId: release?.mangadexChapterId,
     audioRssUrl: release?.audioRssUrl,

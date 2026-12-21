@@ -25,6 +25,7 @@ import { parseEpubBlob } from '../services/archiveParser';
 import {
   fetchAdapterChapterHtml,
   fetchAdapterChapters,
+  fetchKavitaBookStreamUrl,
   fetchRemoteEpubArrayBuffer,
   streamHtmlChapter,
 } from '../services/api';
@@ -422,7 +423,10 @@ export const EpubReader: React.FC<EpubReaderProps> = ({
         }
 
         // 3. Zero-storage streaming: in-memory EPUB / PDF (ArrayBuffer) OR Live HTML Web Novel Chapter
-        const remoteUrl = activeStreamUrl;
+        let remoteUrl = activeStreamUrl;
+        if (!remoteUrl && book.kavitaSeriesId) {
+          remoteUrl = await fetchKavitaBookStreamUrl(book.kavitaSeriesId);
+        }
         const canStreamBinaryBook =
           Boolean(remoteUrl || book.archiveIdentifier) &&
           (book.format === 'EPUB' ||

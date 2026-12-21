@@ -308,9 +308,13 @@ function mapCompanionServicesToStatus(services: CompanionServiceEntry[]): Synced
       role: 'Manga & Comics Server',
       detail: 'Proxied via /api/companion/proxy/komga',
     },
+    suwayomi: {
+      role: 'Manga Download Automation',
+      detail: 'Proxied via /api/companion/proxy/suwayomi',
+    },
   };
 
-  const allowedIds = new Set(['readarr', 'prowlarr', 'audiobookshelf', 'qbittorrent', 'kavita', 'komga']);
+  const allowedIds = new Set(['readarr', 'prowlarr', 'audiobookshelf', 'qbittorrent', 'kavita', 'komga', 'suwayomi']);
   return services
     .filter((s) => allowedIds.has(s.id))
     .map((s) => ({
@@ -1772,6 +1776,24 @@ export async function fetchKavitaChapterPages(
   return urls;
 }
 
+export async function fetchKavitaBookStreamUrl(seriesId: string): Promise<string | undefined> {
+  const chapters = await fetchKavitaSeriesChapters(seriesId);
+  if (chapters.length > 0) {
+    return (
+      (await buildCompanionMediaUrl(
+        'kavita',
+        `/api/Download/chapter?chapterId=${encodeURIComponent(chapters[0].id)}`
+      )) ?? undefined
+    );
+  }
+  return (
+    (await buildCompanionMediaUrl(
+      'kavita',
+      `/api/Download/series?seriesId=${encodeURIComponent(seriesId)}`
+    )) ?? undefined
+  );
+}
+
 export async function streamHtmlMangaPages(pageUrl: string): Promise<string[]> {
   let referer: string | undefined;
   try {
@@ -2237,6 +2259,82 @@ async function fetchServerKomgaManga(primaryUrl: string): Promise<LibraryBook[]>
   return results;
 }
 
+async function fetchServerKavitaLibrary(primaryUrl: string): Promise<LibraryBook[]> {
+  const [libsResp, seriesResp] = await Promise.all([
+    companionProxy<Array<{ id: number; name?: string; type?: number }>>(
+      'kavita',
+      { method: 'GET', path: '/api/Library/libraries' },
+      primaryUrl
+    ),
+    companionProxy<
+      Array<{
+        id: number;
+        name?: string;
+        localizedName?: string;
+        originalName?: string;
+        format?: number;
+        libraryId?: number;
+        pages?: number;
+      }>
+    >(
+      'kavita',
+      { method: 'POST', path: '/api/Series/v2', params: { pageNumber: 1, pageSize: 100 }, body: {} },
+      primaryUrl
+    ),
+  ]);
+
+  if (!seriesResp?.ok || !Array.isArray(seriesResp.data)) return [];
+  const libMap = new Map<number, { name: string; type: number }>();
+  if (libsResp?.ok && Array.isArray(libsResp.data)) {
+    for (const l of libsResp.data) {
+      libMap.set(l.id, { name: l.name || 'Kavita', type: l.type ?? 0 });
+    }
+  }
+
+  return Promise.all(
+    seriesResp.data.map(async (s) => {
+      const lib = s.libraryId !== undefined ? libMap.get(s.libraryId) : undefined;
+      // Kavita LibraryType: 2 = Book, 3 = LightNovel; MangaFormat: 3 = Epub, 4 = Pdf
+      const isBookLib = lib?.type === 2 || lib?.type === 3;
+      const isPdf = s.format === 4;
+      const isEpub = s.format === 3 || (isBookLib && s.format !== 0 && s.format !== 1 && !isPdf);
+      const kind: MediaKind = isEpub || isPdf ? 'book' : 'manga';
+      const format: FileFormat = isPdf ? 'PDF' : isEpub ? 'EPUB' : 'CBZ';
+      const title = s.name || s.localizedName || s.originalName || 'Untitled Series';
+      const coverImageUrl =
+        (await buildCompanionMediaUrl(
+          'kavita',
+          `/api/Image/series-cover?seriesId=${encodeURIComponent(String(s.id))}`,
+          primaryUrl
+        )) ?? undefined;
+
+      return {
+        id: `kavita-${s.id}`,
+        kavitaSeriesId: String(s.id),
+        title,
+        author: lib?.name || 'Kavita Library',
+        kind,
+        format,
+        sizeLabel: 'Server Stream',
+        sizeMb: 0,
+        currentChapter: 1,
+        totalChapters: Math.max(1, s.pages ?? 1),
+        progress: 0,
+        statusLabel: 'ONLINE',
+        coverTheme: 'akira',
+        coverImageUrl,
+        location: 'stream',
+        storageMode: 'stream',
+        cachedLocally: false,
+        synopsis: `Hosted on Kavita (${lib?.name || 'Home Server'}) via Power of Simple.`,
+        year: new Date().getFullYear(),
+        lastOpenedAt: Date.now(),
+        serviceSource: 'kavita',
+      } satisfies LibraryBook;
+    })
+  );
+}
+
 export const libraryService: LibraryService = {
   async getLibrary(isServerConnected = false) {
     const [vaultBooks, lsBooks] = await Promise.all([
@@ -2267,6 +2365,9 @@ export const libraryService: LibraryService = {
     }
     if (configured.has('komga')) {
       tasks.push(fetchServerKomgaManga(primary.server_url));
+    }
+    if (configured.has('kavita')) {
+      tasks.push(fetchServerKavitaLibrary(primary.server_url));
     }
 
     const serverBooks = (await Promise.all(tasks)).flat();
@@ -3248,13 +3349,84 @@ export async function executeDirectDownload(
   return savedBook;
 }
 
+async function triggerSuwayomiMangaDownload(
+  item: DiscoverItem,
+  release: SourceReleaseOption | undefined
+): Promise<{ ok: boolean; detail: string }> {
+  let mangaId = release?.sourceId === 'suwayomi-server' ? release.foreignBookId : undefined;
+
+  if (!mangaId) {
+    const sourcesResp = await companionProxy<
+      Array<{ id: string; lang?: string }>
+    >('suwayomi', {
+      method: 'GET',
+      path: '/api/v1/source/list',
+    });
+    const list = sourcesResp?.ok && Array.isArray(sourcesResp.data) ? sourcesResp.data : [];
+    const preferred = list.filter((s) => !s.lang || s.lang === 'en' || s.lang === 'all').slice(0, 3);
+    const candidates = preferred.length > 0 ? preferred : list.slice(0, 3);
+    const targetNorm = item.title.trim().toLowerCase();
+
+    for (const src of candidates) {
+      const searchResp = await companionProxy<{
+        mangaList?: Array<{ id: number; title?: string }>;
+      }>('suwayomi', {
+        method: 'GET',
+        path: `/api/v1/source/${encodeURIComponent(src.id)}/search`,
+        params: { searchTerm: item.title, pageNum: 1 },
+      });
+      const hits = searchResp?.ok && Array.isArray(searchResp.data?.mangaList) ? searchResp.data.mangaList : [];
+      const exact =
+        hits.find((m) => (m.title || '').trim().toLowerCase() === targetNorm) ??
+        hits.find((m) => (m.title || '').trim().toLowerCase().includes(targetNorm)) ??
+        hits[0];
+      if (exact) {
+        mangaId = String(exact.id);
+        break;
+      }
+    }
+  }
+
+  if (!mangaId) {
+    return { ok: false, detail: `No Suwayomi source matched "${item.title}".` };
+  }
+
+  // Add to Suwayomi library so chapters stay tracked and auto-saved to /downloads
+  await companionProxy('suwayomi', {
+    method: 'GET',
+    path: `/api/v1/manga/${encodeURIComponent(mangaId)}/library`,
+  });
+
+  const chaptersResp = await companionProxy<Array<{ id: number; downloaded?: boolean }>>('suwayomi', {
+    method: 'GET',
+    path: `/api/v1/manga/${encodeURIComponent(mangaId)}/chapters`,
+    params: { onlineFetch: true },
+  });
+  const chapters = chaptersResp?.ok && Array.isArray(chaptersResp.data) ? chaptersResp.data : [];
+  const toDownload = chapters.filter((c) => !c.downloaded).map((c) => c.id);
+
+  if (toDownload.length === 0) {
+    return { ok: true, detail: 'Added to Suwayomi library (all chapters already downloaded)' };
+  }
+
+  const dlResp = await companionProxy('suwayomi', {
+    method: 'POST',
+    path: '/api/v1/download/batch',
+    body: { chapterIds: toDownload },
+  });
+  if (dlResp?.ok) {
+    return { ok: true, detail: `Queued ${toDownload.length} chapters in Suwayomi` };
+  }
+  return { ok: false, detail: 'Suwayomi failed to queue chapter downloads.' };
+}
+
 export async function executeServerDownload(
   item: DiscoverItem,
   release: SourceReleaseOption | undefined
 ): Promise<{ ok: boolean; detail: string }> {
   const magnetOrUrl = release?.magnetUrl || release?.downloadUrl || item.downloadUrl;
   const isAudio = item.kind === 'audiobook';
-  const isManga = item.kind === 'manga';
+  const isManga = item.kind === 'manga' || item.kind === 'series';
   const qbitCategory = isAudio ? 'audiobooks' : isManga ? 'manga' : 'books';
 
   // 1. If we have a magnet or torrent URL (e.g. from Prowlarr), send directly to qBittorrent
@@ -3270,34 +3442,72 @@ export async function executeServerDownload(
     }
   }
 
-  // 2. Otherwise trigger Readarr add + BookSearch
-  const foreignBookId = release?.foreignBookId || item.foreignBookId;
-  if (foreignBookId) {
-    const lookup = await companionProxy<Array<Record<string, unknown>>>('readarr', {
-      method: 'GET',
-      path: '/api/v1/book/lookup',
-      params: { term: item.title },
-    });
-    const match = Array.isArray(lookup?.data)
-      ? lookup.data.find((b) => b.foreignBookId === foreignBookId) ?? lookup.data[0]
-      : null;
-    if (match) {
-      const added = await companionProxy<{ id?: number }>('readarr', {
-        method: 'POST',
-        path: '/api/v1/book',
-        body: {
-          ...match,
-          monitored: true,
-          addOptions: { searchForNewBook: true },
-        },
-      });
-      if (added?.ok) {
-        return { ok: true, detail: 'Sent to Readarr & triggered search' };
-      }
+  // 2. For manga (or explicit Suwayomi source), trigger Suwayomi library add + chapter download
+  if (release?.sourceId === 'suwayomi-server' || isManga) {
+    const suwayomiResult = await triggerSuwayomiMangaDownload(item, release);
+    if (suwayomiResult.ok || release?.sourceId === 'suwayomi-server') {
+      return suwayomiResult;
     }
   }
 
-  return { ok: false, detail: 'Server grab failed — check Readarr/qBittorrent configuration.' };
+  // 3. Otherwise trigger Readarr add + BookSearch (works for books & audiobooks)
+  const foreignBookId = release?.foreignBookId || item.foreignBookId;
+  const lookup = await companionProxy<Array<Record<string, unknown>>>('readarr', {
+    method: 'GET',
+    path: '/api/v1/book/lookup',
+    params: { term: item.title },
+  });
+  const match = Array.isArray(lookup?.data)
+    ? (foreignBookId ? lookup.data.find((b) => b.foreignBookId === foreignBookId) : undefined) ?? lookup.data[0]
+    : null;
+
+  if (match) {
+    const existingId = typeof match.id === 'number' && match.id > 0 ? match.id : 0;
+    if (existingId > 0) {
+      const cmdRes = await companionProxy('readarr', {
+        method: 'POST',
+        path: '/api/v1/command',
+        body: { name: 'BookSearch', bookIds: [existingId] },
+      });
+      if (cmdRes?.ok) {
+        return { ok: true, detail: 'Triggered Readarr search for existing book' };
+      }
+    }
+
+    const [rootsRes, qualityRes, metaRes] = await Promise.all([
+      companionProxy<Array<{ path?: string }>>('readarr', { method: 'GET', path: '/api/v1/rootfolder' }),
+      companionProxy<Array<{ id?: number }>>('readarr', { method: 'GET', path: '/api/v1/qualityprofile' }),
+      companionProxy<Array<{ id?: number }>>('readarr', { method: 'GET', path: '/api/v1/metadataprofile' }),
+    ]);
+    const rootFolderPath = rootsRes?.data?.[0]?.path;
+    const qualityProfileId = qualityRes?.data?.[0]?.id;
+    const metadataProfileId = metaRes?.data?.[0]?.id;
+    const rawAuthor = (match.author && typeof match.author === 'object'
+      ? (match.author as Record<string, unknown>)
+      : {}) as Record<string, unknown>;
+
+    const added = await companionProxy<{ id?: number }>('readarr', {
+      method: 'POST',
+      path: '/api/v1/book',
+      body: {
+        ...match,
+        monitored: true,
+        addOptions: { searchForNewBook: true },
+        author: {
+          ...rawAuthor,
+          monitored: true,
+          ...(rootFolderPath && !rawAuthor.rootFolderPath ? { rootFolderPath } : {}),
+          ...(qualityProfileId && !rawAuthor.qualityProfileId ? { qualityProfileId } : {}),
+          ...(metadataProfileId && !rawAuthor.metadataProfileId ? { metadataProfileId } : {}),
+        },
+      },
+    });
+    if (added?.ok) {
+      return { ok: true, detail: 'Sent to Readarr & triggered search' };
+    }
+  }
+
+  return { ok: false, detail: 'Server grab failed — check Readarr/Suwayomi/qBittorrent configuration.' };
 }
 
 export interface StorageService {

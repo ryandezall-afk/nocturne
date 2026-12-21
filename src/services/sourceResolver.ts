@@ -784,6 +784,174 @@ async function resolveKomgaForTitle(item: DiscoverItem): Promise<ResolvedSourceE
   };
 }
 
+async function resolveKavitaForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
+  const started = performance.now();
+  const resp = await companionProxy<{
+    series?: Array<{
+      seriesId?: number;
+      id?: number;
+      name?: string;
+      localizedName?: string;
+      originalName?: string;
+      format?: number;
+      libraryId?: number;
+      libraryName?: string;
+    }>;
+  }>('kavita', {
+    method: 'GET',
+    path: '/api/Search/search',
+    params: { queryString: item.title },
+  });
+  const seriesList = resp?.ok && Array.isArray(resp.data?.series) ? resp.data.series : [];
+  const matched = seriesList.filter((s) =>
+    [s.name, s.localizedName, s.originalName].some((n) => n && titlesMatch(n, item))
+  );
+  if (matched.length === 0) return null;
+
+  const top = matched[0];
+  const seriesId = String(top.seriesId ?? top.id ?? '');
+  if (!seriesId) return null;
+
+  const title = top.name || top.localizedName || top.originalName || item.title;
+  // Kavita MangaFormat enum: 0=Image, 1=Archive(CBZ), 2=Unknown, 3=Epub, 4=Pdf
+  const format: FileFormat =
+    top.format === 4
+      ? 'PDF'
+      : top.format === 3 || (item.kind === 'book' && top.format !== 0 && top.format !== 1)
+        ? 'EPUB'
+        : 'CBZ';
+
+  const rel: SourceReleaseOption = {
+    id: `rel-kavita-${seriesId}`,
+    sourceId: 'kavita-server',
+    sourceName: 'Kavita (Home Server)',
+    sourceTier: 'server',
+    format,
+    sizeLabel: 'Server Stream',
+    sizeMb: format === 'CBZ' ? 25 : 4,
+    vpnProtected: true,
+    qualityNote: top.libraryName ? `Kavita · ${top.libraryName}` : 'Kavita Home Server',
+    foreignBookId: seriesId,
+  };
+
+  return {
+    sourceId: 'kavita-server',
+    sourceName: 'Kavita (Home Server)',
+    sourceTier: 'server',
+    protocolBadge: 'Home Server',
+    itemCount: 1,
+    unit: format === 'CBZ' ? 'chapters' : 'volumes',
+    coverageLabel: `${top.libraryName || 'Library'} · Kavita`,
+    bestFormat: format,
+    items: [
+      {
+        id: `kavita-${seriesId}`,
+        title,
+        format,
+        sizeLabel: 'Server Stream',
+        sizeMb: format === 'CBZ' ? 25 : 4,
+        release: rel,
+        discoverItem: {
+          ...item,
+          id: `kavita-${seriesId}`,
+          title,
+          sourceId: 'kavita-server',
+          sourceName: 'Kavita (Home Server)',
+          sourceTier: 'server',
+          format,
+          releases: [rel],
+        },
+      },
+    ],
+    bestRelease: rel,
+    chaptersLoaded: true,
+    latencyMs: Math.max(1, Math.round(performance.now() - started)),
+  };
+}
+
+async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
+  const started = performance.now();
+  const sourcesResp = await companionProxy<
+    Array<{ id: string; name?: string; displayName?: string; lang?: string }>
+  >('suwayomi', {
+    method: 'GET',
+    path: '/api/v1/source/list',
+  });
+  if (!sourcesResp?.ok || !Array.isArray(sourcesResp.data) || sourcesResp.data.length === 0) {
+    return null;
+  }
+
+  const preferredSources = sourcesResp.data
+    .filter((s) => !s.lang || s.lang === 'en' || s.lang === 'all')
+    .slice(0, 3);
+  const candidates = preferredSources.length > 0 ? preferredSources : sourcesResp.data.slice(0, 3);
+
+  for (const src of candidates) {
+    const searchResp = await companionProxy<{
+      mangaList?: Array<{ id: number; title?: string; thumbnailUrl?: string; inLibrary?: boolean }>;
+    }>('suwayomi', {
+      method: 'GET',
+      path: `/api/v1/source/${encodeURIComponent(src.id)}/search`,
+      params: { searchTerm: item.title, pageNum: 1 },
+    });
+    const list = searchResp?.ok && Array.isArray(searchResp.data?.mangaList) ? searchResp.data.mangaList : [];
+    const match = list.find((m) => m.title && titlesMatch(m.title, item));
+    if (!match) continue;
+
+    const mangaId = String(match.id);
+    const title = match.title || item.title;
+    const sourceLabel = src.displayName || src.name || 'Suwayomi';
+    const rel: SourceReleaseOption = {
+      id: `rel-suwayomi-${mangaId}`,
+      sourceId: 'suwayomi-server',
+      sourceName: 'Suwayomi (Home Server)',
+      sourceTier: 'server',
+      format: 'CBZ',
+      sizeLabel: 'Server Download',
+      sizeMb: 25,
+      vpnProtected: true,
+      qualityNote: `Suwayomi · ${sourceLabel}`,
+      foreignBookId: mangaId,
+    };
+
+    return {
+      sourceId: 'suwayomi-server',
+      sourceName: 'Suwayomi (Home Server)',
+      sourceTier: 'server',
+      protocolBadge: 'Home Server',
+      itemCount: 1,
+      unit: 'chapters',
+      coverageLabel: `${sourceLabel} · Suwayomi`,
+      bestFormat: 'CBZ',
+      items: [
+        {
+          id: `suwayomi-${mangaId}`,
+          title,
+          format: 'CBZ',
+          sizeLabel: 'Server Download',
+          sizeMb: 25,
+          release: rel,
+          discoverItem: {
+            ...item,
+            id: `suwayomi-${mangaId}`,
+            title,
+            sourceId: 'suwayomi-server',
+            sourceName: 'Suwayomi (Home Server)',
+            sourceTier: 'server',
+            format: 'CBZ',
+            releases: [rel],
+          },
+        },
+      ],
+      bestRelease: rel,
+      chaptersLoaded: true,
+      latencyMs: Math.max(1, Math.round(performance.now() - started)),
+    };
+  }
+
+  return null;
+}
+
 export interface ResolveSourcesOptions {
   sources: SearchSource[];
   isServerConnected: boolean;
@@ -835,6 +1003,20 @@ export async function resolveSourcesForItem(
         sourceId: 'komga-server',
         sourceName: 'Komga (Home Server)',
         run: () => resolveKomgaForTitle(item),
+      });
+    }
+    if (item.kind === 'manga' || item.kind === 'series' || item.kind === 'book') {
+      jobs.push({
+        sourceId: 'kavita-server',
+        sourceName: 'Kavita (Home Server)',
+        run: () => resolveKavitaForTitle(item),
+      });
+    }
+    if (item.kind === 'manga' || item.kind === 'series') {
+      jobs.push({
+        sourceId: 'suwayomi-server',
+        sourceName: 'Suwayomi (Home Server)',
+        run: () => resolveSuwayomiForTitle(item),
       });
     }
   }
