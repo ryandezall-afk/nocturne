@@ -206,4 +206,24 @@ describe('serverServices configuration & prioritization', () => {
       ['suwayomi-server', 'mangadex']
     );
   });
+
+  it('probes Suwayomi via GraphQL when testing connection through Home Server proxy', async () => {
+    const { testServerServiceConnection } = await import('./serverServices');
+    const state = createDefaultServerServicesState();
+    const calls: Array<{ id: string; path: string; method?: string }> = [];
+
+    const result = await testServerServiceConnection(state.services.suwayomi, {
+      homeServerProxy: async (id, path, init) => {
+        calls.push({ id, path, method: init?.method });
+        if (path === '/api/graphql' && init?.method === 'POST') {
+          return { ok: true, status_code: 200 };
+        }
+        return { ok: false, status_code: 404 };
+      },
+    });
+
+    assert.equal(result.status, 'connected');
+    assert.equal(calls[0]?.path, '/api/graphql');
+    assert.equal(calls[0]?.method, 'POST');
+  });
 });

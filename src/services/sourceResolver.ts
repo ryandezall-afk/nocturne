@@ -32,6 +32,64 @@ import {
 export { classifySourceItems, evaluateResolvedSources } from './smartPick';
 
 export const STAGE2_SOURCE_TIMEOUT_MS = 7500;
+export const STAGE2_SERVER_SOURCE_TIMEOUT_MS = 16000;
+
+function describeProxyFailure(
+  serviceName: string,
+  resp: { ok: boolean; status_code: number } | null
+): string {
+  if (!resp) return `${serviceName} unreachable`;
+  if (resp.status_code === 401 || resp.status_code === 403) {
+    return `${serviceName} auth failed (HTTP ${resp.status_code})`;
+  }
+  if (resp.status_code === 404) {
+    return `${serviceName} endpoint not found (HTTP 404)`;
+  }
+  if (resp.status_code === 502 || resp.status_code === 503 || resp.status_code === 504) {
+    return `${serviceName} unreachable via Home Server (HTTP ${resp.status_code})`;
+  }
+  return `${serviceName} error (HTTP ${resp.status_code || 'network'})`;
+}
+
+export function extractShelfmarkResultList(data: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(data)) {
+    return data as Array<Record<string, unknown>>;
+  }
+  if (!data || typeof data !== 'object') return [];
+  const obj = data as Record<string, unknown>;
+  for (const key of ['books', 'results', 'releases', 'items']) {
+    if (Array.isArray(obj[key])) {
+      return obj[key] as Array<Record<string, unknown>>;
+    }
+  }
+  return [];
+}
+
+interface SuwayomiSourceInfo {
+  id: string;
+  name?: string;
+  displayName?: string;
+  lang?: string;
+}
+
+interface SuwayomiMangaHit {
+  id: number;
+  title?: string;
+  thumbnailUrl?: string;
+  inLibrary?: boolean;
+}
+
+function isLocalSuwayomiSource(src: SuwayomiSourceInfo): boolean {
+  const id = String(src.id ?? '').trim();
+  const name = String(src.name ?? src.displayName ?? '').trim().toLowerCase();
+  return id === '0' || name === 'local source';
+}
+
+function pickSuwayomiCandidateSources(sources: SuwayomiSourceInfo[]): SuwayomiSourceInfo[] {
+  const nonLocal = sources.filter((s) => !isLocalSuwayomiSource(s));
+  const preferred = nonLocal.filter((s) => !s.lang || s.lang === 'en' || s.lang === 'all');
+  return (preferred.length > 0 ? preferred : nonLocal).slice(0, 8);
+}
 
 function withTimeout<T>(
   promise: Promise<T>,
@@ -568,7 +626,13 @@ async function resolveReadarrForTitle(item: DiscoverItem): Promise<ResolvedSourc
     params: { term },
   });
 
-  if (!resp?.ok || !Array.isArray(resp.data)) return null;
+  if (!resp) {
+    throw new Error(describeProxyFailure('Readarr', resp));
+  }
+  if (!resp.ok) {
+    throw new Error(describeProxyFailure('Readarr', resp));
+  }
+  if (!Array.isArray(resp.data)) return null;
   const matched = resp.data.filter((b) => b.title && titlesMatch(b.title, item));
   if (matched.length === 0) return null;
 
@@ -728,22 +792,40 @@ async function resolveProwlarrForTitle(item: DiscoverItem): Promise<ResolvedSour
 
 async function resolveShelfmarkForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
   const started = performance.now();
-  const resp = await companionProxy<unknown>('shelfmark', {
-    method: 'GET',
-    path: '/api/search',
-    params: { query: item.title },
-  });
-  if (!resp?.ok || !resp.data) return null;
+  const endpoints: Array<{ path: string; params: Record<string, unknown> }> = [
+    { path: '/api/search', params: { query: item.title } },
+    { path: '/api/releases', params: { query: item.title } },
+  ];
 
-  const rawList: Array<Record<string, unknown>> = Array.isArray(resp.data)
-    ? (resp.data as Array<Record<string, unknown>>)
-    : Array.isArray((resp.data as Record<string, unknown>).books)
-      ? ((resp.data as Record<string, unknown>).books as Array<Record<string, unknown>>)
-      : Array.isArray((resp.data as Record<string, unknown>).results)
-        ? ((resp.data as Record<string, unknown>).results as Array<Record<string, unknown>>)
-        : Array.isArray((resp.data as Record<string, unknown>).releases)
-          ? ((resp.data as Record<string, unknown>).releases as Array<Record<string, unknown>>)
-          : [];
+  let rawList: Array<Record<string, unknown>> = [];
+  let anySucceeded = false;
+  let lastFailure: { ok: boolean; status_code: number } | null = null;
+
+  for (const ep of endpoints) {
+    const resp = await companionProxy<unknown>('shelfmark', {
+      method: 'GET',
+      path: ep.path,
+      params: ep.params,
+    });
+    if (resp?.ok) {
+      anySucceeded = true;
+      const list = extractShelfmarkResultList(resp.data);
+      if (list.length > 0) {
+        rawList = list;
+        break;
+      }
+      continue;
+    }
+    lastFailure = resp;
+    // Stop trying fallback endpoints on auth errors
+    if (resp && (resp.status_code === 401 || resp.status_code === 403)) {
+      throw new Error(describeProxyFailure('Shelfmark', resp));
+    }
+  }
+
+  if (!anySucceeded) {
+    throw new Error(describeProxyFailure('Shelfmark', lastFailure));
+  }
 
   const matched = rawList.filter((r) => titlesMatch(String(r.title ?? ''), item));
   if (matched.length === 0) return null;
@@ -836,85 +918,137 @@ async function resolveShelfmarkForTitle(item: DiscoverItem): Promise<ResolvedSou
 
 async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
   const started = performance.now();
-  const sourcesResp = await companionProxy<
-    Array<{ id: string; name?: string; displayName?: string; lang?: string }>
-  >('suwayomi', {
-    method: 'GET',
-    path: '/api/v1/source/list',
+
+  // 1. Try modern Suwayomi GraphQL API (/api/graphql) first; fall back to legacy REST (/api/v1)
+  let useGraphql = false;
+  let allSources: SuwayomiSourceInfo[] = [];
+
+  const gqlSourcesResp = await companionProxy<{
+    data?: { sources?: { nodes?: SuwayomiSourceInfo[] } };
+    errors?: Array<{ message?: string }>;
+  }>('suwayomi', {
+    method: 'POST',
+    path: '/api/graphql',
+    body: {
+      query: 'query { sources { nodes { id name displayName lang } } }',
+    },
   });
-  if (!sourcesResp?.ok || !Array.isArray(sourcesResp.data) || sourcesResp.data.length === 0) {
-    return null;
+
+  if (gqlSourcesResp?.ok && Array.isArray(gqlSourcesResp.data?.data?.sources?.nodes)) {
+    useGraphql = true;
+    allSources = gqlSourcesResp.data.data.sources.nodes;
+  } else {
+    const restSourcesResp = await companionProxy<SuwayomiSourceInfo[]>('suwayomi', {
+      method: 'GET',
+      path: '/api/v1/source/list',
+    });
+    if (restSourcesResp?.ok && Array.isArray(restSourcesResp.data)) {
+      allSources = restSourcesResp.data;
+    } else {
+      throw new Error(describeProxyFailure('Suwayomi', gqlSourcesResp ?? restSourcesResp));
+    }
   }
 
-  const preferredSources = sourcesResp.data
-    .filter((s) => !s.lang || s.lang === 'en' || s.lang === 'all')
-    .slice(0, 3);
-  const candidates = preferredSources.length > 0 ? preferredSources : sourcesResp.data.slice(0, 3);
+  const candidates = pickSuwayomiCandidateSources(allSources);
+  if (candidates.length === 0) {
+    throw new Error('No manga extensions installed in Suwayomi');
+  }
 
-  for (const src of candidates) {
-    const searchResp = await companionProxy<{
-      mangaList?: Array<{ id: number; title?: string; thumbnailUrl?: string; inLibrary?: boolean }>;
-    }>('suwayomi', {
-      method: 'GET',
-      path: `/api/v1/source/${encodeURIComponent(src.id)}/search`,
-      params: { searchTerm: item.title, pageNum: 1 },
-    });
-    const list = searchResp?.ok && Array.isArray(searchResp.data?.mangaList) ? searchResp.data.mangaList : [];
-    const match = list.find((m) => m.title && titlesMatch(m.title, item));
-    if (!match) continue;
+  const searchResults = await Promise.allSettled(
+    candidates.map(async (src) => {
+      let list: SuwayomiMangaHit[] = [];
+      if (useGraphql) {
+        const searchResp = await companionProxy<{
+          data?: { fetchSourceManga?: { mangas?: SuwayomiMangaHit[] } };
+        }>('suwayomi', {
+          method: 'POST',
+          path: '/api/graphql',
+          body: {
+            query:
+              'mutation FetchSourceManga($source: LongString!, $query: String!, $page: Int!) { fetchSourceManga(input: { source: $source, type: SEARCH, query: $query, page: $page }) { mangas { id title thumbnailUrl inLibrary } } }',
+            variables: {
+              source: String(src.id),
+              query: item.title,
+              page: 1,
+            },
+          },
+        });
+        if (searchResp?.ok && Array.isArray(searchResp.data?.data?.fetchSourceManga?.mangas)) {
+          list = searchResp.data.data.fetchSourceManga.mangas;
+        }
+      } else {
+        const searchResp = await companionProxy<{ mangaList?: SuwayomiMangaHit[] }>('suwayomi', {
+          method: 'GET',
+          path: `/api/v1/source/${encodeURIComponent(src.id)}/search`,
+          params: { searchTerm: item.title, pageNum: 1 },
+        });
+        if (searchResp?.ok && Array.isArray(searchResp.data?.mangaList)) {
+          list = searchResp.data.mangaList;
+        }
+      }
 
-    const mangaId = String(match.id);
-    const title = match.title || item.title;
-    const sourceLabel = src.displayName || src.name || 'Suwayomi';
-    const rel: SourceReleaseOption = {
-      id: `rel-suwayomi-${mangaId}`,
-      sourceId: 'suwayomi-server',
-      sourceName: 'Suwayomi (Home Server)',
-      sourceTier: 'server',
-      format: 'CBZ',
-      sizeLabel: 'Server Download',
-      sizeMb: 25,
-      vpnProtected: true,
-      qualityNote: `Suwayomi · ${sourceLabel}`,
-      foreignBookId: mangaId,
-    };
+      const match = list.find((m) => m.title && titlesMatch(m.title, item));
+      return match ? { src, match } : null;
+    })
+  );
 
-    return {
-      sourceId: 'suwayomi-server',
-      sourceName: 'Suwayomi (Home Server)',
-      sourceTier: 'server',
-      protocolBadge: 'Home Server',
-      itemCount: 1,
-      unit: 'chapters',
-      coverageLabel: `${sourceLabel} · Suwayomi`,
-      bestFormat: 'CBZ',
-      items: [
-        {
+  const hit = searchResults.find(
+    (r): r is PromiseFulfilledResult<{ src: SuwayomiSourceInfo; match: SuwayomiMangaHit }> =>
+      r.status === 'fulfilled' && r.value !== null
+  )?.value;
+
+  if (!hit) return null;
+
+  const { src, match } = hit;
+  const mangaId = String(match.id);
+  const title = match.title || item.title;
+  const sourceLabel = src.displayName || src.name || 'Suwayomi';
+  const rel: SourceReleaseOption = {
+    id: `rel-suwayomi-${mangaId}`,
+    sourceId: 'suwayomi-server',
+    sourceName: 'Suwayomi (Home Server)',
+    sourceTier: 'server',
+    format: 'CBZ',
+    sizeLabel: 'Server Download',
+    sizeMb: 25,
+    vpnProtected: true,
+    qualityNote: `Suwayomi · ${sourceLabel}`,
+    foreignBookId: mangaId,
+  };
+
+  return {
+    sourceId: 'suwayomi-server',
+    sourceName: 'Suwayomi (Home Server)',
+    sourceTier: 'server',
+    protocolBadge: 'Home Server',
+    itemCount: 1,
+    unit: 'chapters',
+    coverageLabel: `${sourceLabel} · Suwayomi`,
+    bestFormat: 'CBZ',
+    items: [
+      {
+        id: `suwayomi-${mangaId}`,
+        title,
+        format: 'CBZ',
+        sizeLabel: 'Server Download',
+        sizeMb: 25,
+        release: rel,
+        discoverItem: {
+          ...item,
           id: `suwayomi-${mangaId}`,
           title,
+          sourceId: 'suwayomi-server',
+          sourceName: 'Suwayomi (Home Server)',
+          sourceTier: 'server',
           format: 'CBZ',
-          sizeLabel: 'Server Download',
-          sizeMb: 25,
-          release: rel,
-          discoverItem: {
-            ...item,
-            id: `suwayomi-${mangaId}`,
-            title,
-            sourceId: 'suwayomi-server',
-            sourceName: 'Suwayomi (Home Server)',
-            sourceTier: 'server',
-            format: 'CBZ',
-            releases: [rel],
-          },
+          releases: [rel],
         },
-      ],
-      bestRelease: rel,
-      chaptersLoaded: true,
-      latencyMs: Math.max(1, Math.round(performance.now() - started)),
-    };
-  }
-
-  return null;
+      },
+    ],
+    bestRelease: rel,
+    chaptersLoaded: true,
+    latencyMs: Math.max(1, Math.round(performance.now() - started)),
+  };
 }
 
 export interface ResolveSourcesOptions {
@@ -941,6 +1075,7 @@ export async function resolveSourcesForItem(
   interface ResolverJob {
     sourceId: string;
     sourceName: string;
+    timeoutMs?: number;
     run: (jobSignal: AbortSignal) => Promise<ResolvedSourceEntry | null>;
   }
 
@@ -962,6 +1097,7 @@ export async function resolveSourcesForItem(
       jobs.push({
         sourceId: 'shelfmark-server',
         sourceName: 'Shelfmark (Server Download)',
+        timeoutMs: STAGE2_SERVER_SOURCE_TIMEOUT_MS,
         run: () => resolveShelfmarkForTitle(item),
       });
     }
@@ -969,6 +1105,7 @@ export async function resolveSourcesForItem(
       jobs.push({
         sourceId: 'readarr-server',
         sourceName: 'Readarr (Server Download)',
+        timeoutMs: STAGE2_SERVER_SOURCE_TIMEOUT_MS,
         run: () => resolveReadarrForTitle(item),
       });
     }
@@ -978,6 +1115,7 @@ export async function resolveSourcesForItem(
     jobs.push({
       sourceId: 'suwayomi-server',
       sourceName: 'Suwayomi (Server Download)',
+      timeoutMs: STAGE2_SERVER_SOURCE_TIMEOUT_MS,
       run: () => resolveSuwayomiForTitle(item),
     });
   }
@@ -986,6 +1124,7 @@ export async function resolveSourcesForItem(
     jobs.push({
       sourceId: 'prowlarr-server',
       sourceName: 'Prowlarr (Home Server)',
+      timeoutMs: STAGE2_SERVER_SOURCE_TIMEOUT_MS,
       run: () => resolveProwlarrForTitle(item),
     });
   }
@@ -1035,7 +1174,7 @@ export async function resolveSourcesForItem(
       try {
         const entry = await withTimeout(
           job.run(perSourceController.signal),
-          STAGE2_SOURCE_TIMEOUT_MS,
+          job.timeoutMs ?? STAGE2_SOURCE_TIMEOUT_MS,
           signal
         );
         if (signal?.aborted) return;

@@ -471,12 +471,27 @@ export function buildDirectServiceMediaUrl(
   return `${base}${cleanPath}${sep}apiKey=${encodeURIComponent(token)}`;
 }
 
-const SERVICE_HEALTH_PATHS: Record<SelfHostedServiceId, string[]> = {
-  kavita: ['/api/Library/libraries', '/api/Server/server-info'],
-  audiobookshelf: ['/api/libraries', '/ping'],
-  shelfmark: ['/api/health', '/api/search?query=test'],
-  suwayomi: ['/api/v1/source/list', '/api/v1/settings/about'],
-  readarr: ['/api/v1/system/status'],
+interface ServiceHealthProbe {
+  method?: 'GET' | 'POST';
+  path: string;
+  body?: unknown;
+}
+
+const SERVICE_HEALTH_PROBES: Record<SelfHostedServiceId, ServiceHealthProbe[]> = {
+  kavita: [{ path: '/api/Library/libraries' }, { path: '/api/Server/server-info' }],
+  audiobookshelf: [{ path: '/api/libraries' }, { path: '/ping' }],
+  shelfmark: [
+    { path: '/api/health' },
+    { path: '/api/stats' },
+    { path: '/api/release-sources' },
+    { path: '/api/search?query=test' },
+  ],
+  suwayomi: [
+    { method: 'POST', path: '/api/graphql', body: { query: '{ aboutServer { name version } }' } },
+    { path: '/api/v1/settings/about' },
+    { path: '/api/v1/source/list' },
+  ],
+  readarr: [{ path: '/api/v1/system/status' }],
 };
 
 export async function testServerServiceConnection(
@@ -484,20 +499,22 @@ export async function testServerServiceConnection(
   options?: {
     homeServerProxy?: (
       id: SelfHostedServiceId,
-      path: string
+      path: string,
+      init?: { method?: 'GET' | 'POST'; body?: unknown }
     ) => Promise<{ ok: boolean; status_code?: number } | null>;
   }
 ): Promise<{ status: ServerServiceStatus; latencyMs: number; error?: string }> {
   const hasDirectUrl = Boolean(config.url.trim());
-  const paths = SERVICE_HEALTH_PATHS[config.id];
+  const probes = SERVICE_HEALTH_PROBES[config.id];
   const started = performance.now();
 
   if (hasDirectUrl) {
     let lastError = 'Unreachable';
-    for (const path of paths) {
+    for (const probe of probes) {
       const res = await directServiceFetch(config, {
-        method: 'GET',
-        path,
+        method: probe.method ?? 'GET',
+        path: probe.path,
+        body: probe.body,
         timeoutMs: 6000,
       });
       if (res?.ok) {
@@ -525,8 +542,11 @@ export async function testServerServiceConnection(
   }
 
   if (options?.homeServerProxy) {
-    for (const path of paths) {
-      const res = await options.homeServerProxy(config.id, path);
+    for (const probe of probes) {
+      const res = await options.homeServerProxy(config.id, probe.path, {
+        method: probe.method,
+        body: probe.body,
+      });
       if (res?.ok) {
         return {
           status: 'connected',

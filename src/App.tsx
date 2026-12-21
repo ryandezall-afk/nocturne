@@ -629,7 +629,12 @@ export default function App() {
       const result = await testServerServiceConnection(current, {
         homeServerProxy:
           homeIds?.has(id)
-            ? async (svcId, path) => companionProxy(svcId, { method: 'GET', path })
+            ? async (svcId, path, init) =>
+                companionProxy(svcId, {
+                  method: init?.method ?? 'GET',
+                  path,
+                  body: init?.body,
+                })
             : undefined,
       });
 
