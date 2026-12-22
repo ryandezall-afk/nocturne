@@ -36,19 +36,20 @@ export const STAGE2_SERVER_SOURCE_TIMEOUT_MS = 16000;
 
 function describeProxyFailure(
   serviceName: string,
-  resp: { ok: boolean; status_code: number } | null
+  resp: { ok: boolean; status_code: number; error?: string } | null
 ): string {
   if (!resp) return `${serviceName} unreachable`;
+  const detailSuffix = resp.error ? `: ${resp.error}` : '';
   if (resp.status_code === 401 || resp.status_code === 403) {
-    return `${serviceName} auth failed (HTTP ${resp.status_code})`;
+    return `${serviceName} auth failed (HTTP ${resp.status_code})${detailSuffix}`;
   }
   if (resp.status_code === 404) {
-    return `${serviceName} endpoint not found (HTTP 404)`;
+    return `${serviceName} endpoint not found (HTTP 404)${detailSuffix}`;
   }
   if (resp.status_code === 502 || resp.status_code === 503 || resp.status_code === 504) {
-    return `${serviceName} unreachable via Home Server (HTTP ${resp.status_code})`;
+    return `${serviceName} unreachable via Home Server (HTTP ${resp.status_code})${detailSuffix}`;
   }
-  return `${serviceName} error (HTTP ${resp.status_code || 'network'})`;
+  return `${serviceName} error (HTTP ${resp.status_code || 'network'})${detailSuffix}`;
 }
 
 export function extractShelfmarkResultList(data: unknown): Array<Record<string, unknown>> {
@@ -937,6 +938,9 @@ async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSour
   if (gqlSourcesResp?.ok && Array.isArray(gqlSourcesResp.data?.data?.sources?.nodes)) {
     useGraphql = true;
     allSources = gqlSourcesResp.data.data.sources.nodes;
+  } else if (gqlSourcesResp?.ok && Array.isArray(gqlSourcesResp.data?.errors) && gqlSourcesResp.data.errors.length > 0) {
+    const firstMsg = gqlSourcesResp.data.errors[0]?.message || 'GraphQL error';
+    throw new Error(`Suwayomi GraphQL error: ${firstMsg}`);
   } else {
     const restSourcesResp = await companionProxy<SuwayomiSourceInfo[]>('suwayomi', {
       method: 'GET',
@@ -954,48 +958,71 @@ async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSour
     throw new Error('No manga extensions installed in Suwayomi');
   }
 
-  const searchResults = await Promise.allSettled(
-    candidates.map(async (src) => {
-      let list: SuwayomiMangaHit[] = [];
-      if (useGraphql) {
-        const searchResp = await companionProxy<{
-          data?: { fetchSourceManga?: { mangas?: SuwayomiMangaHit[] } };
-        }>('suwayomi', {
-          method: 'POST',
-          path: '/api/graphql',
-          body: {
-            query:
-              'mutation FetchSourceManga($source: LongString!, $query: String!, $page: Int!) { fetchSourceManga(input: { source: $source, type: SEARCH, query: $query, page: $page }) { mangas { id title thumbnailUrl inLibrary } } }',
-            variables: {
-              source: String(src.id),
-              query: item.title,
-              page: 1,
+  // Race candidate extensions so one slow/dead extension cannot block a fast match from another.
+  const hit = await new Promise<{ src: SuwayomiSourceInfo; match: SuwayomiMangaHit } | null>((resolve) => {
+    let settled = false;
+    let remaining = candidates.length;
+
+    const finish = (value: { src: SuwayomiSourceInfo; match: SuwayomiMangaHit } | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    for (const src of candidates) {
+      const perExtensionSearch = (async () => {
+        let list: SuwayomiMangaHit[] = [];
+        if (useGraphql) {
+          const searchResp = await companionProxy<{
+            data?: { fetchSourceManga?: { mangas?: SuwayomiMangaHit[] } };
+          }>('suwayomi', {
+            method: 'POST',
+            path: '/api/graphql',
+            body: {
+              query:
+                'mutation FetchSourceManga($source: LongString!, $query: String!, $page: Int!) { fetchSourceManga(input: { source: $source, type: SEARCH, query: $query, page: $page }) { mangas { id title thumbnailUrl inLibrary } } }',
+              variables: {
+                source: String(src.id),
+                query: item.title,
+                page: 1,
+              },
             },
-          },
-        });
-        if (searchResp?.ok && Array.isArray(searchResp.data?.data?.fetchSourceManga?.mangas)) {
-          list = searchResp.data.data.fetchSourceManga.mangas;
+          });
+          if (searchResp?.ok && Array.isArray(searchResp.data?.data?.fetchSourceManga?.mangas)) {
+            list = searchResp.data.data.fetchSourceManga.mangas;
+          }
+        } else {
+          const searchResp = await companionProxy<{ mangaList?: SuwayomiMangaHit[] }>('suwayomi', {
+            method: 'GET',
+            path: `/api/v1/source/${encodeURIComponent(src.id)}/search`,
+            params: { searchTerm: item.title, pageNum: 1 },
+          });
+          if (searchResp?.ok && Array.isArray(searchResp.data?.mangaList)) {
+            list = searchResp.data.mangaList;
+          }
         }
-      } else {
-        const searchResp = await companionProxy<{ mangaList?: SuwayomiMangaHit[] }>('suwayomi', {
-          method: 'GET',
-          path: `/api/v1/source/${encodeURIComponent(src.id)}/search`,
-          params: { searchTerm: item.title, pageNum: 1 },
+
+        const match = list.find((m) => m.title && titlesMatch(m.title, item));
+        return match ? { src, match } : null;
+      })();
+
+      withTimeout(perExtensionSearch, 9000)
+        .then((res) => {
+          if (res) {
+            finish(res);
+          }
+        })
+        .catch(() => {
+          // Ignore individual extension errors/timeouts while other extensions may succeed
+        })
+        .finally(() => {
+          remaining -= 1;
+          if (remaining <= 0) {
+            finish(null);
+          }
         });
-        if (searchResp?.ok && Array.isArray(searchResp.data?.mangaList)) {
-          list = searchResp.data.mangaList;
-        }
-      }
-
-      const match = list.find((m) => m.title && titlesMatch(m.title, item));
-      return match ? { src, match } : null;
-    })
-  );
-
-  const hit = searchResults.find(
-    (r): r is PromiseFulfilledResult<{ src: SuwayomiSourceInfo; match: SuwayomiMangaHit }> =>
-      r.status === 'fulfilled' && r.value !== null
-  )?.value;
+    }
+  });
 
   if (!hit) return null;
 

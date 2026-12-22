@@ -236,6 +236,11 @@ export function isSelfHostedServiceConfigured(
   const svc = state.services[id];
   if (!svc) return false;
   const eff = getEffectiveServiceStatus(svc, homeServerConfiguredIds);
+  // If the Home Server actively reports this service running (without a manual direct URL override),
+  // keep it queryable even if an earlier manual test probe failed so Discover can recover automatically.
+  if (eff.viaHomeServer && homeServerConfiguredIds?.has(id)) {
+    return true;
+  }
   return eff.status === 'connected';
 }
 

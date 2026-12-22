@@ -151,6 +151,7 @@ interface CompanionProxyResponse<T = unknown> {
   status_code: number;
   service: string;
   data: T;
+  error?: string;
 }
 
 const SELF_HOSTED_SERVICE_SET = new Set<string>([
@@ -200,10 +201,35 @@ export async function companionProxy<T = unknown>(
         content_type: payload.contentType ?? null,
       }),
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const errJson = (await resp.json()) as { detail?: unknown; message?: unknown };
+        if (typeof errJson?.detail === 'string' && errJson.detail.trim()) {
+          detail = errJson.detail.trim();
+        } else if (typeof errJson?.message === 'string' && errJson.message.trim()) {
+          detail = errJson.message.trim();
+        }
+      } catch {
+        // Keep HTTP status fallback
+      }
+      return {
+        ok: false,
+        status_code: resp.status,
+        service: serviceId,
+        data: null as T,
+        error: detail,
+      };
+    }
     return (await resp.json()) as CompanionProxyResponse<T>;
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      ok: false,
+      status_code: 0,
+      service: serviceId,
+      data: null as T,
+      error: err instanceof Error ? err.message : 'Network error',
+    };
   }
 }
 
