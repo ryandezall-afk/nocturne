@@ -63,15 +63,14 @@ function stripVaultPrefix(id: string): string {
  * (matching by ID, vault-ID, server/MangaDex external IDs, or normalized title/aliases
  * within the same media family).
  */
+type LibraryIdentityLike = Pick<
+  LibraryBook,
+  'id' | 'title' | 'aliases' | 'mangadexMangaId' | 'kavitaSeriesId' | 'komgaSeriesId' | 'audiobookshelfItemId'
+> & { kind?: MediaKind };
+
 export function areSameLibraryBook(
-  a: Pick<
-    LibraryBook,
-    'id' | 'title' | 'kind' | 'aliases' | 'mangadexMangaId' | 'kavitaSeriesId' | 'komgaSeriesId' | 'audiobookshelfItemId'
-  >,
-  b: Pick<
-    LibraryBook,
-    'id' | 'title' | 'kind' | 'aliases' | 'mangadexMangaId' | 'kavitaSeriesId' | 'komgaSeriesId' | 'audiobookshelfItemId'
-  >
+  a: LibraryIdentityLike,
+  b: LibraryIdentityLike
 ): boolean {
   if (a.id === b.id) return true;
   if (stripVaultPrefix(a.id) === stripVaultPrefix(b.id)) return true;
@@ -132,7 +131,7 @@ function mergeSeriesChapterLists(
         ...prev,
         offlineDownloaded: Boolean(prev.offlineDownloaded || ch.offlineDownloaded),
         offlineSizeBytes: prev.offlineSizeBytes ?? ch.offlineSizeBytes,
-        url: prev.url || ch.url,
+        chapterUrl: prev.chapterUrl || ch.chapterUrl,
         mangadexChapterId: prev.mangadexChapterId || ch.mangadexChapterId,
       });
     }
