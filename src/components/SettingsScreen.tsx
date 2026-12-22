@@ -42,7 +42,12 @@ import {
   StorageSnapshot,
   TextSizeScale,
 } from '../types/nocturne';
-import type { EcosystemConnectionState } from '../lib/ecosystem';
+import {
+  applyCustomSupabaseConfig,
+  getCustomSupabaseConfig,
+  resetToOfficialCloud,
+  type EcosystemConnectionState,
+} from '../lib/ecosystem';
 import { getSettingsPillTabs, type SettingsSubTab } from '../lib/navigation';
 import {
   CURRENT_APP_VERSION,
@@ -243,6 +248,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Custom self-hosted Supabase backend override state
+  const [useCustomCloud, setUseCustomCloud] = useState(() => getCustomSupabaseConfig().useCustomServer);
+  const [customCloudUrl, setCustomCloudUrl] = useState(() => getCustomSupabaseConfig().customSupabaseUrl);
+  const [customCloudAnonKey, setCustomCloudAnonKey] = useState(() => getCustomSupabaseConfig().customSupabaseAnonKey);
+  const [customCloudBusy, setCustomCloudBusy] = useState(false);
+  const [customCloudStatus, setCustomCloudStatus] = useState<string | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [installProgress, setInstallProgress] = useState<UpdateInstallProgress | null>(null);
   const [installedVersion, setInstalledVersion] = useState(CURRENT_APP_VERSION);
@@ -931,6 +943,123 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   </div>
                 </form>
               )}
+
+              <div className="pt-3 border-t border-slate-200/70 dark:border-[#2D3359]/60 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800 dark:text-white">
+                      Use Custom Server (Self-Hosted Auth)
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Connect to your own Supabase instance instead of Official Cloud.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={useCustomCloud}
+                    disabled={customCloudBusy}
+                    onClick={async () => {
+                      const next = !useCustomCloud;
+                      setUseCustomCloud(next);
+                      setCustomCloudStatus(null);
+                      if (!next) {
+                        setCustomCloudBusy(true);
+                        try {
+                          await resetToOfficialCloud();
+                          onDisconnect?.();
+                          setCustomCloudStatus('Switched back to Official Cloud. Sign in again to continue.');
+                        } finally {
+                          setCustomCloudBusy(false);
+                        }
+                      }
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition ${
+                      useCustomCloud ? 'bg-cyan-500' : 'bg-slate-400/60 dark:bg-slate-600/70'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
+                        useCustomCloud ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {useCustomCloud && (
+                  <div className="space-y-2.5 pt-1">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Custom Supabase URL
+                      </label>
+                      <input
+                        type="url"
+                        value={customCloudUrl}
+                        onChange={(e) => setCustomCloudUrl(e.target.value)}
+                        placeholder="https://supabase.yourdomain.com"
+                        className="w-full min-h-[40px] px-3 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Custom Supabase Anon / Publishable Key
+                      </label>
+                      <input
+                        type="password"
+                        value={customCloudAnonKey}
+                        onChange={(e) => setCustomCloudAnonKey(e.target.value)}
+                        placeholder="eyJ... or sb_publishable_..."
+                        className="w-full min-h-[40px] px-3 rounded-xl bg-white/80 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={customCloudBusy}
+                        onClick={async () => {
+                          setCustomCloudBusy(true);
+                          try {
+                            setUseCustomCloud(false);
+                            await resetToOfficialCloud();
+                            onDisconnect?.();
+                            setCustomCloudStatus('Reset to Official Cloud.');
+                          } finally {
+                            setCustomCloudBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-[#2D3359] text-[11px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer disabled:opacity-50"
+                      >
+                        Reset to Official Cloud
+                      </button>
+                      <button
+                        type="button"
+                        disabled={customCloudBusy || !customCloudUrl.trim() || !customCloudAnonKey.trim()}
+                        onClick={async () => {
+                          setCustomCloudBusy(true);
+                          try {
+                            await applyCustomSupabaseConfig({
+                              useCustomServer: true,
+                              customSupabaseUrl: customCloudUrl.trim(),
+                              customSupabaseAnonKey: customCloudAnonKey.trim(),
+                            });
+                            onDisconnect?.();
+                            setCustomCloudStatus('Switched to custom Supabase server. Sign in to connect.');
+                          } finally {
+                            setCustomCloudBusy(false);
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-xl grad-violet text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {customCloudBusy ? 'Applying...' : 'Save & Switch Server'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {customCloudStatus && (
+                  <p className="text-[11px] text-cyan-700 dark:text-[#00F2FE]">{customCloudStatus}</p>
+                )}
+              </div>
             </section>
 
             {/* Two-Tier Benefits Breakdown: Free Account + Optional Home Server */}

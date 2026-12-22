@@ -9,7 +9,7 @@ import type {
 import type {
   NocturneLibraryItem,
   UpsertNocturneLibraryItemInput,
-} from '../lib/ecosystem-core/types';
+} from '@pos/ecosystem-core';
 
 const COVER_THEMES: CoverTheme[] = [
   'dune',

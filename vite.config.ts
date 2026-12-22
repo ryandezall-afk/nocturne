@@ -38,7 +38,9 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
-        '@pos/ecosystem-core': path.resolve(__dirname, 'src/lib/ecosystem-core/index.ts'),
+        ...(fs.existsSync(path.resolve(__dirname, '../ecosystem-core/src/index.ts'))
+          ? { '@pos/ecosystem-core': path.resolve(__dirname, '../ecosystem-core/src/index.ts') }
+          : {}),
       },
     },
     server: {

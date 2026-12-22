@@ -47,35 +47,77 @@ import {
   type UserServer,
 } from '@pos/ecosystem-core';
 
-// Public Supabase client config (RLS-protected; overridable via VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY)
-const DEFAULT_SUPABASE_URL = 'https://uxbazomlsrvzqohlfylz.supabase.co';
-const DEFAULT_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_g1BMoA8VwB8JWIwyNWzMnQ_u_ryhwui';
+import { nativeFetch } from './nativeFetch';
+
+const CUSTOM_SUPABASE_STORAGE_KEY = 'nocturne.custom_supabase.v1';
+
+export interface CustomSupabaseConfig {
+  useCustomServer: boolean;
+  customSupabaseUrl: string;
+  customSupabaseAnonKey: string;
+}
 
 let cachedAccessToken: string | null = null;
-let tokenSubscriptionInitialized = false;
+let unsubscribeAuthListener: (() => void) | null = null;
 
-function ensureEcosystemInitialized(): void {
-  if (!isEcosystemConfigured()) {
-    const envUrl = import.meta.env?.VITE_SUPABASE_URL;
-    const envKey = import.meta.env?.VITE_SUPABASE_ANON_KEY;
-    initEcosystem({
-      supabaseUrl: envUrl?.trim() || DEFAULT_SUPABASE_URL,
-      supabaseAnonKey: envKey?.trim() || DEFAULT_SUPABASE_PUBLISHABLE_KEY,
-    });
+export function getCustomSupabaseConfig(): CustomSupabaseConfig {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(CUSTOM_SUPABASE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<CustomSupabaseConfig>;
+        return {
+          useCustomServer: Boolean(parsed.useCustomServer),
+          customSupabaseUrl: typeof parsed.customSupabaseUrl === 'string' ? parsed.customSupabaseUrl.trim() : '',
+          customSupabaseAnonKey:
+            typeof parsed.customSupabaseAnonKey === 'string' ? parsed.customSupabaseAnonKey.trim() : '',
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return { useCustomServer: false, customSupabaseUrl: '', customSupabaseAnonKey: '' };
+}
+
+function saveCustomSupabaseConfig(config: CustomSupabaseConfig): void {
+  const clean: CustomSupabaseConfig = {
+    useCustomServer: Boolean(config.useCustomServer),
+    customSupabaseUrl: config.customSupabaseUrl.trim(),
+    customSupabaseAnonKey: config.customSupabaseAnonKey.trim(),
+  };
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(CUSTOM_SUPABASE_STORAGE_KEY, JSON.stringify(clean));
+    } catch {
+      // ignore storage errors
+    }
   }
 }
 
-ensureEcosystemInitialized();
+function resolveActiveSupabaseCredentials(): { supabaseUrl: string; supabaseAnonKey: string } {
+  const custom = getCustomSupabaseConfig();
+  if (custom.useCustomServer && custom.customSupabaseUrl && custom.customSupabaseAnonKey) {
+    return {
+      supabaseUrl: custom.customSupabaseUrl.replace(/\/+$/, ''),
+      supabaseAnonKey: custom.customSupabaseAnonKey,
+    };
+  }
+  return {
+    supabaseUrl: import.meta.env?.VITE_SUPABASE_URL?.trim() || '',
+    supabaseAnonKey: import.meta.env?.VITE_SUPABASE_ANON_KEY?.trim() || '',
+  };
+}
 
-export function initNocturneEcosystem(): void {
-  if (tokenSubscriptionInitialized) return;
-  tokenSubscriptionInitialized = true;
-
-  ensureEcosystemInitialized();
+function attachTokenSubscription(): void {
+  if (unsubscribeAuthListener) {
+    unsubscribeAuthListener();
+    unsubscribeAuthListener = null;
+  }
   if (!isEcosystemConfigured()) {
+    cachedAccessToken = null;
     return;
   }
-
   void getSession()
     .then((session) => {
       cachedAccessToken = session?.access_token ?? null;
@@ -84,8 +126,49 @@ export function initNocturneEcosystem(): void {
       cachedAccessToken = null;
     });
 
-  onAuthStateChange((_event, session) => {
+  unsubscribeAuthListener = onAuthStateChange((_event, session) => {
     cachedAccessToken = session?.access_token ?? null;
+  });
+}
+
+function ensureEcosystemInitialized(forceReinit = false): void {
+  if (forceReinit || !isEcosystemConfigured()) {
+    const { supabaseUrl, supabaseAnonKey } = resolveActiveSupabaseCredentials();
+    if (!supabaseUrl || !supabaseAnonKey) {
+      return;
+    }
+    initEcosystem({
+      supabaseUrl,
+      supabaseAnonKey,
+      fetch: nativeFetch,
+    });
+  }
+}
+
+ensureEcosystemInitialized(false);
+
+export function initNocturneEcosystem(): void {
+  ensureEcosystemInitialized(false);
+  attachTokenSubscription();
+}
+
+export async function applyCustomSupabaseConfig(config: CustomSupabaseConfig): Promise<void> {
+  try {
+    await signOut();
+  } catch {
+    // ignore sign-out errors when switching servers
+  }
+  cachedAccessToken = null;
+  saveCustomSupabaseConfig(config);
+  ensureEcosystemInitialized(true);
+  attachTokenSubscription();
+}
+
+export async function resetToOfficialCloud(): Promise<void> {
+  const current = getCustomSupabaseConfig();
+  await applyCustomSupabaseConfig({
+    ...current,
+    useCustomServer: false,
   });
 }
 

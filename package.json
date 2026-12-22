@@ -26,6 +26,7 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@pos/ecosystem-core": "github:ryandezall-afk/ecosystem-core",
     "@supabase/supabase-js": "^2.120.0",
     "@tailwindcss/vite": "^4.3.3",
     "@tauri-apps/api": "^2.13.0",

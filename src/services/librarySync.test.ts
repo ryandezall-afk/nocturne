@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DiscoverItem, SearchSource, SourceReleaseOption } from '../types/nocturne';
-import type { NocturneLibraryItem } from '../lib/ecosystem-core/types';
+import type { NocturneLibraryItem } from '@pos/ecosystem-core';
 import { mapSourceResultToDiscoverItem } from './directSearch';
 import {
   cloudRowToLibraryBook,
