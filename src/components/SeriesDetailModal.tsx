@@ -1206,7 +1206,10 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                         />
                         {u.sourceName}
                       </span>
-                      <span className="text-slate-500 dark:text-slate-400 truncate text-right">
+                      <span
+                        title={u.reason}
+                        className="text-slate-500 dark:text-slate-400 break-words text-right"
+                      >
                         {u.reason}
                       </span>
                     </div>

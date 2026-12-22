@@ -30,41 +30,11 @@ import {
 } from './smartPick';
 
 export { classifySourceItems, evaluateResolvedSources } from './smartPick';
+export { extractShelfmarkResultList } from './shelfmark';
+import { describeProxyFailure, queryShelfmark } from './shelfmark';
 
 export const STAGE2_SOURCE_TIMEOUT_MS = 7500;
-export const STAGE2_SERVER_SOURCE_TIMEOUT_MS = 16000;
-
-function describeProxyFailure(
-  serviceName: string,
-  resp: { ok: boolean; status_code: number; error?: string } | null
-): string {
-  if (!resp) return `${serviceName} unreachable`;
-  const detailSuffix = resp.error ? `: ${resp.error}` : '';
-  if (resp.status_code === 401 || resp.status_code === 403) {
-    return `${serviceName} auth failed (HTTP ${resp.status_code})${detailSuffix}`;
-  }
-  if (resp.status_code === 404) {
-    return `${serviceName} endpoint not found (HTTP 404)${detailSuffix}`;
-  }
-  if (resp.status_code === 502 || resp.status_code === 503 || resp.status_code === 504) {
-    return `${serviceName} unreachable via Home Server (HTTP ${resp.status_code})${detailSuffix}`;
-  }
-  return `${serviceName} error (HTTP ${resp.status_code || 'network'})${detailSuffix}`;
-}
-
-export function extractShelfmarkResultList(data: unknown): Array<Record<string, unknown>> {
-  if (Array.isArray(data)) {
-    return data as Array<Record<string, unknown>>;
-  }
-  if (!data || typeof data !== 'object') return [];
-  const obj = data as Record<string, unknown>;
-  for (const key of ['books', 'results', 'releases', 'items']) {
-    if (Array.isArray(obj[key])) {
-      return obj[key] as Array<Record<string, unknown>>;
-    }
-  }
-  return [];
-}
+export const STAGE2_SERVER_SOURCE_TIMEOUT_MS = 25000;
 
 interface SuwayomiSourceInfo {
   id: string;
@@ -793,40 +763,10 @@ async function resolveProwlarrForTitle(item: DiscoverItem): Promise<ResolvedSour
 
 async function resolveShelfmarkForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
   const started = performance.now();
-  const endpoints: Array<{ path: string; params: Record<string, unknown> }> = [
-    { path: '/api/search', params: { query: item.title } },
-    { path: '/api/releases', params: { query: item.title } },
-  ];
-
-  let rawList: Array<Record<string, unknown>> = [];
-  let anySucceeded = false;
-  let lastFailure: { ok: boolean; status_code: number } | null = null;
-
-  for (const ep of endpoints) {
-    const resp = await companionProxy<unknown>('shelfmark', {
-      method: 'GET',
-      path: ep.path,
-      params: ep.params,
-    });
-    if (resp?.ok) {
-      anySucceeded = true;
-      const list = extractShelfmarkResultList(resp.data);
-      if (list.length > 0) {
-        rawList = list;
-        break;
-      }
-      continue;
-    }
-    lastFailure = resp;
-    // Stop trying fallback endpoints on auth errors
-    if (resp && (resp.status_code === 401 || resp.status_code === 403)) {
-      throw new Error(describeProxyFailure('Shelfmark', resp));
-    }
-  }
-
-  if (!anySucceeded) {
-    throw new Error(describeProxyFailure('Shelfmark', lastFailure));
-  }
+  const rawList = await queryShelfmark(item.title, companionProxy, {
+    author: item.author,
+    resolveReleases: true,
+  });
 
   const matched = rawList.filter((r) => titlesMatch(String(r.title ?? ''), item));
   if (matched.length === 0) return null;

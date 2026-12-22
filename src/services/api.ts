@@ -53,6 +53,7 @@ import {
   clearCatalogSearchCache,
   searchMetadataCatalog,
 } from './catalogSearch';
+import { queryShelfmark } from './shelfmark';
 import {
   buildDirectServiceMediaUrl,
   directServiceFetch,
@@ -185,6 +186,7 @@ export async function companionProxy<T = unknown>(
         status_code: direct.status_code,
         service: direct.service,
         data: direct.data,
+        error: direct.error,
       };
     }
   }
@@ -867,30 +869,7 @@ function persistLocalAndCloudSources(sources: SearchSource[]): void {
 
 async function searchShelfmarkServer(query: string): Promise<DiscoverItem[]> {
   if (!query.trim()) return [];
-  let rawList: Array<Record<string, unknown>> = [];
-  for (const path of ['/api/search', '/api/releases']) {
-    const resp = await companionProxy<unknown>('shelfmark', {
-      method: 'GET',
-      path,
-      params: { query: query.trim() },
-    });
-    if (!resp?.ok || !resp.data) continue;
-    const candidate: Array<Record<string, unknown>> = Array.isArray(resp.data)
-      ? (resp.data as Array<Record<string, unknown>>)
-      : Array.isArray((resp.data as Record<string, unknown>).books)
-        ? ((resp.data as Record<string, unknown>).books as Array<Record<string, unknown>>)
-        : Array.isArray((resp.data as Record<string, unknown>).results)
-          ? ((resp.data as Record<string, unknown>).results as Array<Record<string, unknown>>)
-          : Array.isArray((resp.data as Record<string, unknown>).releases)
-            ? ((resp.data as Record<string, unknown>).releases as Array<Record<string, unknown>>)
-            : Array.isArray((resp.data as Record<string, unknown>).items)
-              ? ((resp.data as Record<string, unknown>).items as Array<Record<string, unknown>>)
-              : [];
-    if (candidate.length > 0) {
-      rawList = candidate;
-      break;
-    }
-  }
+  const rawList = await queryShelfmark(query, companionProxy, { resolveReleases: false });
   if (rawList.length === 0) return [];
 
   return rawList.slice(0, 12).map((r, idx) => {
@@ -1456,7 +1435,7 @@ export const discoverService: DiscoverService = {
           })();
           return withHardTimeout(
             inner,
-            SEARCH_SOURCE_TIMEOUT_MS,
+            25000,
             () => ({
               items: [],
               status: {
@@ -1465,7 +1444,7 @@ export const discoverService: DiscoverService = {
                 status: 'error' as const,
                 count: 0,
                 hasMore: false,
-                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (5s)',
+                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (25s)',
                 latencyMs: Math.max(1, Math.round(performance.now() - started)),
               },
             }),
@@ -4049,6 +4028,20 @@ export async function executeServerDownload(
         body: { id: shelfmarkId, title: singleItem.title, author: singleItem.author, content_type: isAudio ? 'audiobook' : 'ebook' },
       });
       if (smPostRes?.ok) {
+        return {
+          ok: true,
+          serviceName: 'Shelfmark',
+          statusLabel: 'Sent to Shelfmark',
+          queuedCount: 1,
+          detail: `Sent to Shelfmark (${isAudio ? '/audiobooks' : '/books'}) · Will appear in Library once imported`,
+        };
+      }
+      const smReleasePostRes = await companionProxy('shelfmark', {
+        method: 'POST',
+        path: '/api/releases/download',
+        body: { id: shelfmarkId, title: singleItem.title, author: singleItem.author, content_type: isAudio ? 'audiobook' : 'ebook' },
+      });
+      if (smReleasePostRes?.ok) {
         return {
           ok: true,
           serviceName: 'Shelfmark',

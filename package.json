@@ -20,7 +20,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/services/searchGrouping.test.ts src/services/librarySync.test.ts src/services/audioChapterUtils.test.ts src/services/readerUtils.test.ts src/services/usageStats.test.ts src/lib/navigation.test.ts src/lib/updates.test.ts src/lib/sanitizeHtml.test.ts src/services/catalogSearch.test.ts src/services/sourceResolver.test.ts src/services/seriesCompletion.test.ts src/services/serverServices.test.ts src/services/serverChapterRequests.test.ts",
+    "test": "tsx --test src/services/searchGrouping.test.ts src/services/librarySync.test.ts src/services/audioChapterUtils.test.ts src/services/readerUtils.test.ts src/services/usageStats.test.ts src/lib/navigation.test.ts src/lib/updates.test.ts src/lib/sanitizeHtml.test.ts src/services/catalogSearch.test.ts src/services/sourceResolver.test.ts src/services/seriesCompletion.test.ts src/services/serverServices.test.ts src/services/serverChapterRequests.test.ts src/services/shelfmark.test.ts",
     "tauri": "tauri",
     "tauri:linux": "tauri build --bundles deb,appimage"
   },
