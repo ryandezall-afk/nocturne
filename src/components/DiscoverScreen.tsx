@@ -46,6 +46,7 @@ import {
   evaluateDiscoverItemSmartPick,
   type DiscoverSmartPickEvaluation,
 } from '../services/smartPick';
+import { getServerChapterRequest } from '../services/serverChapterRequests';
 import { BookCover } from './BookCover';
 import { SeriesDetailModal } from './SeriesDetailModal';
 
@@ -1226,7 +1227,7 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                           title={
                             requiresServerConnect
                               ? 'Connect Power of Simple Home Server to download'
-                              : `Download to ${routedTarget === 'server' ? 'Home Server' : 'Device'}`
+                              : `Send to ${routedTarget === 'server' ? 'Home Server' : 'Device'}`
                           }
                           onClick={() => {
                             if (requiresServerConnect) {
@@ -1236,13 +1237,30 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                             }
                           }}
                           className={`min-h-[44px] px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.985] transition-transform shrink-0 ${
-                            onStreamItem
-                              ? 'border border-cyan-500/55 bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/22'
-                              : `w-full ${smartButtonClass}`
+                            routedTarget === 'server'
+                              ? 'border border-violet-500/55 bg-violet-500/15 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/25'
+                              : onStreamItem
+                                ? 'border border-cyan-500/55 bg-cyan-500/12 text-cyan-700 dark:text-[#00F2FE] hover:bg-cyan-500/22'
+                                : `w-full ${smartButtonClass}`
                           }`}
                         >
-                          <Download className="w-4 h-4" />
-                          <span>{onStreamItem ? 'Download' : 'Smart Download'}</span>
+                          {routedTarget === 'server' ? (
+                            <Server className="w-4 h-4" />
+                          ) : (
+                            <Download className="w-4 h-4" />
+                          )}
+                          <span>
+                            {(() => {
+                              if (routedTarget === 'server') {
+                                const req = getServerChapterRequest(item.title, item.kind);
+                                if (req && req.sentCount > 0 && req.totalChapters > req.sentCount) {
+                                  return `Request More (${req.sentCount}/${req.totalChapters})`;
+                                }
+                                return 'Send to Server';
+                              }
+                              return onStreamItem ? 'Download' : 'Smart Download';
+                            })()}
+                          </span>
                         </button>
                       </div>
 

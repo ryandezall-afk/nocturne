@@ -8,6 +8,7 @@ import {
   ListMusic,
   Loader2,
   Play,
+  Server,
   Trash2,
   Volume2,
 } from 'lucide-react';
@@ -27,6 +28,10 @@ import {
   formatAudioTime,
 } from '../services/audioChapterUtils';
 import { isBookOffline } from '../services/librarySync';
+import {
+  getServerChapterRequest,
+  type ServerChapterEntry,
+} from '../services/serverChapterRequests';
 import { BookCover } from './BookCover';
 import { DeleteLibraryConfirmModal } from './DeleteLibraryConfirmModal';
 
@@ -58,6 +63,8 @@ interface AudiobookDetailViewProps {
   onTogglePinOffline: (bookId: string) => void;
   onDeleteFromLibrary?: (bookId: string) => void | Promise<void>;
   onClose?: () => void;
+  canSendToServer?: boolean;
+  onSendToServer?: (book: LibraryBook, chapters?: ServerChapterEntry[]) => void;
 }
 
 export const AudiobookDetailView: React.FC<AudiobookDetailViewProps> = ({
@@ -73,6 +80,8 @@ export const AudiobookDetailView: React.FC<AudiobookDetailViewProps> = ({
   onTogglePinOffline,
   onDeleteFromLibrary,
   onClose,
+  canSendToServer = false,
+  onSendToServer,
 }) => {
   const isConnected = connectionMode === 'connected';
   const isOffline = isBookOffline(book);
@@ -362,6 +371,46 @@ export const AudiobookDetailView: React.FC<AudiobookDetailViewProps> = ({
                 <span>Download</span>
               </button>
             )}
+
+            {/* Send to Server / Request More Chapters */}
+            {canSendToServer && onSendToServer && (() => {
+              const req = getServerChapterRequest(book.title, 'audiobook');
+              const sentCount = book.serverRequestedCount ?? req?.sentCount ?? 0;
+              const totalKnown =
+                chapters.length ||
+                book.serverTotalChapters ||
+                req?.totalChapters ||
+                book.totalChapters ||
+                0;
+              const remaining = totalKnown > sentCount ? totalKnown - sentCount : 0;
+              const label =
+                sentCount > 0 && remaining > 0
+                  ? `Request More (${remaining} left)`
+                  : sentCount > 0
+                    ? `Server (${sentCount})`
+                    : 'Send to Server';
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const mapped: ServerChapterEntry[] = chapters.map((ch, idx) => ({
+                      id: ch.id,
+                      title: ch.title,
+                      chapterNumber: idx + 1,
+                      numberLabel: `Ch. ${idx + 1}`,
+                      format: book.format,
+                      durationLabel: ch.durationLabel,
+                    }));
+                    onSendToServer(book, mapped);
+                  }}
+                  title="Send chapters to your configured Home Server or request more later"
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-violet-500/55 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/22 text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+                >
+                  <Server className="w-3.5 h-3.5 shrink-0" />
+                  <span>{label}</span>
+                </button>
+              );
+            })()}
           </div>
         </div>
       </div>

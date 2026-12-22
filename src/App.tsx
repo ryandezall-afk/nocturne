@@ -38,6 +38,7 @@ import {
   executeServerDownload,
   fetchAdapterChapters,
   fetchAudiobookshelfPlayback,
+  fetchSuwayomiChaptersForManga,
   getConfiguredHomeServerServiceIds,
   libraryService,
   loadPersistedLocalSources,
@@ -46,6 +47,15 @@ import {
   resolveLibriVoxTracks,
   storageService,
 } from './services/api';
+import {
+  getServerChapterRequest,
+  hasAnyServerDownloaderAvailable,
+  normalizeServerRequestTitle,
+  recordServerChapterRequest,
+  resolveActiveDownloaderForMedia,
+  type ServerChapterEntry,
+} from './services/serverChapterRequests';
+import { SendToServerChapterModal } from './components/SendToServerChapterModal';
 import {
   loadServerServicesState,
   saveServerServicesState,
@@ -140,6 +150,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoOffloadFinishedManga: true,
   wifiOnlySync: true,
   smartRouting: DEFAULT_SMART_ROUTING,
+  serverChapterBatchMode: 'ask',
+  serverChapterDefaultCount: 10,
+  serverChapterPickStyle: 'count',
 };
 
 const EMPTY_STORAGE_SNAPSHOT: StorageSnapshot = {
@@ -253,6 +266,33 @@ export default function App() {
   const [serverServices, setServerServices] = useState<ServerServicesState>(() =>
     loadServerServicesState()
   );
+  const [serverPromptState, setServerPromptState] = useState<{
+    open: boolean;
+    item: DiscoverItem | null;
+    release?: SourceReleaseOption;
+    libraryBookId?: string;
+    title: string;
+    author?: string;
+    kind: DiscoverItem['kind'];
+    coverImageUrl?: string;
+    coverTheme?: LibraryBook['coverTheme'];
+    backendId: string;
+    backendName: string;
+    chapters: ServerChapterEntry[];
+    loadingChapters: boolean;
+    alreadySentIds: string[];
+    mangaId?: string;
+  }>({
+    open: false,
+    item: null,
+    title: '',
+    kind: 'book',
+    backendId: 'server',
+    backendName: 'Home Server',
+    chapters: [],
+    loadingChapters: false,
+    alreadySentIds: [],
+  });
   const [highlights, setHighlights] = useState<HighlightItem[]>(initialPrefs.highlights);
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(initialPrefs.bookmarks);
 
@@ -1762,15 +1802,27 @@ export default function App() {
     });
   };
 
-  const handleDownloadDiscoverItem = (
-    item: DiscoverItem,
-    target: QueueOrigin,
-    release?: SourceReleaseOption
-  ) => {
-    const sourceLabel = release?.sourceName ?? item.sourceName;
-    const formatLabel = release?.format ?? item.format;
+  const executeServerDownloadNow = useCallback(
+    (
+      item: DiscoverItem,
+      release?: SourceReleaseOption,
+      options?: {
+        selectedChapters?: ServerChapterEntry[];
+        libraryBookId?: string;
+        backendId?: string;
+        mangaId?: string;
+        totalChapters?: number;
+      }
+    ) => {
+      const selected = options?.selectedChapters ?? [];
+      const selectedIds = selected.map((c) => c.suwayomiChapterId ?? c.id);
+      const selectedItems =
+        selected.length > 0 && selected.some((c) => c.discoverItem)
+          ? selected
+              .filter((c) => c.discoverItem)
+              .map((c) => ({ item: c.discoverItem!, release: c.release ?? release }))
+          : undefined;
 
-    if (target === 'server') {
       const initialLabel =
         release?.sourceId === 'shelfmark-server'
           ? 'Sending to Shelfmark...'
@@ -1779,13 +1831,22 @@ export default function App() {
             : release?.sourceId === 'readarr-server'
               ? 'Sending to Readarr...'
               : 'Sending to Server...';
+      const batchSuffix =
+        selected.length > 1
+          ? ` (${selected.length} ${item.kind === 'series' ? 'volumes' : 'chapters'})`
+          : '';
       const serverQueueItem: QueueItem = {
         ...queueService.buildQueueItem(item, 'server', false, release),
+        title: `${item.title}${batchSuffix}`,
         status: 'queued',
         etaLabel: initialLabel,
       };
       setQueue((prev) => [serverQueueItem, ...prev]);
-      void executeServerDownload(item, release).then(async (res) => {
+
+      void executeServerDownload(item, release, {
+        selectedChapterIds: selectedIds.length > 0 ? selectedIds : undefined,
+        selectedItems,
+      }).then(async (res) => {
         if (res.ok) {
           const offloadedLabel = res.statusLabel || 'Queued on Server';
           setQueue((prev) =>
@@ -1795,6 +1856,50 @@ export default function App() {
                 : q
             )
           );
+
+          // Persist server chapter request tracking so user can request more or the rest later
+          const sentChapterIds =
+            selected.length > 0 ? selected.map((c) => c.id) : [item.id];
+          const totalCount =
+            res.totalChapters ??
+            options?.totalChapters ??
+            Math.max(selected.length, 1);
+          const resolvedBackend =
+            options?.backendId ||
+            res.serviceName?.toLowerCase() ||
+            'server';
+          const resolvedMangaId = res.mangaId ?? options?.mangaId;
+          const record = recordServerChapterRequest({
+            title: item.title,
+            kind: item.kind,
+            backendId: resolvedBackend,
+            mangaId: resolvedMangaId,
+            sentChapterIds,
+            totalChapters: totalCount,
+          });
+
+          const normTarget = normalizeServerRequestTitle(item.title);
+          setLibrary((prev) =>
+            prev.map((b) => {
+              const matches =
+                (options?.libraryBookId && b.id === options.libraryBookId) ||
+                normalizeServerRequestTitle(b.title) === normTarget;
+              if (!matches) return b;
+              const updated: LibraryBook = {
+                ...b,
+                serverRequestedChapterIds: record.sentChapterIds,
+                serverRequestedCount: record.sentCount,
+                serverTotalChapters: record.totalChapters,
+                serverBackendId: record.backendId,
+                ...(record.mangaId ? { serverMangaId: record.mangaId } : {}),
+              };
+              if (ecosystemState !== 'standalone') {
+                void upsertNocturneLibraryItem(libraryBookToCloudInput(updated)).catch(() => {});
+              }
+              return updated;
+            })
+          );
+
           pushToast({
             message: offloadedLabel,
             detail: res.detail,
@@ -1835,6 +1940,181 @@ export default function App() {
           });
         }
       });
+    },
+    [ecosystemState, pushToast, refreshLibraryFromServer]
+  );
+
+  const openServerSendPrompt = useCallback(
+    (params: {
+      item: DiscoverItem;
+      release?: SourceReleaseOption;
+      chapters?: ServerChapterEntry[];
+      libraryBookId?: string;
+      preferredBackendId?: string;
+      mangaId?: string;
+    }) => {
+      const { item, release, libraryBookId } = params;
+      const backend = resolveActiveDownloaderForMedia(
+        serverServices,
+        item.kind,
+        params.preferredBackendId ?? release?.sourceId
+      );
+      const existingRecord = getServerChapterRequest(item.title, item.kind);
+      const libMatch = libraryRef.current.find(
+        (b) =>
+          (libraryBookId && b.id === libraryBookId) ||
+          normalizeServerRequestTitle(b.title) === normalizeServerRequestTitle(item.title)
+      );
+      const alreadySentIds = Array.from(
+        new Set([
+          ...(existingRecord?.sentChapterIds ?? []),
+          ...(libMatch?.serverRequestedChapterIds ?? []),
+        ])
+      );
+      const initialChapters: ServerChapterEntry[] =
+        params.chapters && params.chapters.length > 0
+          ? params.chapters
+          : [
+              {
+                id: item.id,
+                title: item.title,
+                format: release?.format ?? item.format,
+                sizeLabel: release?.sizeLabel ?? item.sizeLabel,
+                durationLabel: item.durationLabel,
+                discoverItem: item,
+                release,
+              },
+            ];
+
+      const shouldFetchSuwayomi =
+        backend.id === 'suwayomi' &&
+        initialChapters.length <= 1 &&
+        !initialChapters[0]?.suwayomiChapterId;
+
+      const knownMangaId =
+        params.mangaId ??
+        (release?.sourceId === 'suwayomi-server' ? release.foreignBookId : undefined) ??
+        libMatch?.serverMangaId ??
+        existingRecord?.mangaId;
+
+      setServerPromptState({
+        open: true,
+        item,
+        release,
+        libraryBookId: libraryBookId ?? libMatch?.id,
+        title: item.title,
+        author: item.author,
+        kind: item.kind,
+        coverImageUrl: item.coverImageUrl,
+        coverTheme: item.coverTheme,
+        backendId: backend.id,
+        backendName: backend.name,
+        chapters: initialChapters,
+        loadingChapters: shouldFetchSuwayomi,
+        alreadySentIds,
+        mangaId: knownMangaId,
+      });
+
+      if (shouldFetchSuwayomi) {
+        void fetchSuwayomiChaptersForManga(knownMangaId, item.title).then((res) => {
+          setServerPromptState((prev) => {
+            if (!prev.open || prev.title !== item.title) return prev;
+            if (!res.ok || res.chapters.length === 0) {
+              return { ...prev, loadingChapters: false };
+            }
+            const mapped: ServerChapterEntry[] = res.chapters.map((ch, idx) => ({
+              id: `suwayomi-ch-${ch.id}`,
+              title: ch.title,
+              chapterNumber: ch.chapterNumber ?? idx + 1,
+              numberLabel:
+                ch.chapterNumber !== undefined ? `Ch. ${ch.chapterNumber}` : `Ch. ${idx + 1}`,
+              suwayomiChapterId: ch.id,
+              alreadyOnServer: Boolean(ch.downloaded),
+              format: 'CBZ',
+            }));
+            const downloadedIds = mapped.filter((m) => m.alreadyOnServer).map((m) => m.id);
+            return {
+              ...prev,
+              loadingChapters: false,
+              mangaId: res.mangaId ?? prev.mangaId,
+              chapters: mapped,
+              alreadySentIds: Array.from(new Set([...prev.alreadySentIds, ...downloadedIds])),
+            };
+          });
+        });
+      }
+    },
+    [serverServices]
+  );
+
+  const handleRequestSendLibraryBookToServer = useCallback(
+    (book: LibraryBook, chapters?: ServerChapterEntry[]) => {
+      const discoverProxy: DiscoverItem = {
+        id: book.id,
+        title: book.title,
+        author: book.author,
+        kind: book.kind,
+        format: book.format,
+        sizeLabel: book.sizeLabel,
+        sizeMb: book.sizeMb,
+        durationLabel: book.durationLabel,
+        sourceId: book.sourceId || book.serviceSource || 'library',
+        sourceName: book.primarySourceName || book.serviceSource || 'Library',
+        sourceTier: 'server',
+        sourcesCount: 1,
+        seeds: 0,
+        coverTheme: book.coverTheme,
+        coverImageUrl: book.coverImageUrl,
+        downloadUrl: book.streamUrl,
+        mangadexMangaId: book.mangadexMangaId,
+        synopsis: book.synopsis,
+        year: book.year,
+        releases: [],
+        totalChapters: book.totalChapters,
+        officialChapterCount: book.officialTotalChapters,
+      };
+      const fallbackChapters: ServerChapterEntry[] =
+        chapters && chapters.length > 0
+          ? chapters
+          : book.audioChapters && book.audioChapters.length > 0
+            ? book.audioChapters.map((ac, idx) => ({
+                id: ac.id,
+                title: ac.title || `Chapter ${idx + 1}`,
+                chapterNumber: idx + 1,
+                numberLabel: `Ch. ${idx + 1}`,
+                format: book.format,
+              }))
+            : book.seriesChapters && book.seriesChapters.length > 0
+              ? book.seriesChapters.map((sc, idx) => ({
+                  id: sc.id,
+                  title: sc.title || `Chapter ${sc.chapterNumber ?? idx + 1}`,
+                  chapterNumber: sc.chapterNumber ?? idx + 1,
+                  numberLabel: sc.numberLabel || `Ch. ${sc.chapterNumber ?? idx + 1}`,
+                  format: sc.format ?? book.format,
+                }))
+              : [];
+
+      openServerSendPrompt({
+        item: discoverProxy,
+        chapters: fallbackChapters,
+        libraryBookId: book.id,
+        preferredBackendId: book.serverBackendId,
+        mangaId: book.serverMangaId,
+      });
+    },
+    [openServerSendPrompt]
+  );
+
+  const handleDownloadDiscoverItem = (
+    item: DiscoverItem,
+    target: QueueOrigin,
+    release?: SourceReleaseOption
+  ) => {
+    const sourceLabel = release?.sourceName ?? item.sourceName;
+    const formatLabel = release?.format ?? item.format;
+
+    if (target === 'server') {
+      openServerSendPrompt({ item, release });
       return;
     }
 
@@ -1905,6 +2185,28 @@ export default function App() {
     target: QueueOrigin,
     seriesTitle: string
   ) => {
+    if (target === 'server' && entries.length > 0) {
+      const first = entries[0];
+      const chapters: ServerChapterEntry[] = entries.map((e, idx) => ({
+        id: e.item.id || `series-entry-${idx}`,
+        title: e.item.title,
+        chapterNumber: e.item.seriesNumber ?? idx + 1,
+        numberLabel: e.item.seriesNumber ? `#${e.item.seriesNumber}` : `#${idx + 1}`,
+        format: e.release?.format ?? e.item.format,
+        sizeLabel: e.release?.sizeLabel ?? e.item.sizeLabel,
+        durationLabel: e.item.durationLabel,
+        discoverItem: e.item,
+        release: e.release,
+      }));
+      openServerSendPrompt({
+        item: { ...first.item, title: seriesTitle },
+        release: first.release,
+        chapters,
+        preferredBackendId: first.release?.sourceId,
+      });
+      return;
+    }
+
     const libraryTitles = new Set(
       library
         .filter((b) => connectionMode === 'connected' || b.cachedLocally)
@@ -3006,6 +3308,11 @@ export default function App() {
               }
             }}
             onOpenConnectModal={() => setConnectModalOpen(true)}
+            canSendToServer={hasAnyServerDownloaderAvailable(
+              connectionMode === 'connected',
+              serverServices
+            )}
+            onSendToServer={handleRequestSendLibraryBookToServer}
           />
         )}
 
@@ -3078,6 +3385,11 @@ export default function App() {
             onRemoveDownloadKeepInLibrary={handleRemoveDownloadKeepInLibrary}
             onDeleteFromLibrary={handleDeleteFromLibrary}
             onOpenConnectModal={() => setConnectModalOpen(true)}
+            canSendToServer={hasAnyServerDownloaderAvailable(
+              connectionMode === 'connected',
+              serverServices
+            )}
+            onSendToServer={handleRequestSendLibraryBookToServer}
           />
         )}
 
@@ -3300,6 +3612,43 @@ export default function App() {
           onRecordReadingActivity={handleRecordReadingActivity}
         />
       )}
+
+      {/* SEND TO SERVER CHAPTER / BATCH PROMPT */}
+      <SendToServerChapterModal
+        open={serverPromptState.open}
+        title={serverPromptState.title}
+        author={serverPromptState.author}
+        kind={serverPromptState.kind}
+        coverImageUrl={serverPromptState.coverImageUrl}
+        coverTheme={serverPromptState.coverTheme}
+        backendName={serverPromptState.backendName}
+        chapters={serverPromptState.chapters}
+        loadingChapters={serverPromptState.loadingChapters}
+        alreadySentIds={serverPromptState.alreadySentIds}
+        defaultPickStyle={settings.serverChapterPickStyle ?? 'count'}
+        defaultCount={settings.serverChapterDefaultCount ?? 10}
+        onSavePreference={({ pickStyle, defaultCount }) => {
+          handleUpdateSettings({
+            serverChapterPickStyle: pickStyle,
+            serverChapterDefaultCount: defaultCount,
+          });
+        }}
+        onConfirm={(selectedChapters) => {
+          const item = serverPromptState.item;
+          if (!item) return;
+          setServerPromptState((prev) => ({ ...prev, open: false }));
+          executeServerDownloadNow(item, serverPromptState.release, {
+            selectedChapters,
+            libraryBookId: serverPromptState.libraryBookId,
+            backendId: serverPromptState.backendId,
+            mangaId: serverPromptState.mangaId,
+            totalChapters: serverPromptState.chapters.length,
+          });
+        }}
+        onClose={() =>
+          setServerPromptState((prev) => ({ ...prev, open: false }))
+        }
+      />
 
       {/* CRITICAL / ACTIONABLE TOAST NOTIFICATION */}
       {toast && (

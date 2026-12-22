@@ -20,6 +20,7 @@ import { isBookOffline } from '../services/librarySync';
 import { formatAudioTime } from '../services/audioChapterUtils';
 import { BookCover } from './BookCover';
 import { AudiobookDetailView } from './AudiobookDetailView';
+import type { ServerChapterEntry } from '../services/serverChapterRequests';
 
 interface AudioScreenProps {
   connectionMode: ConnectionMode;
@@ -49,6 +50,8 @@ interface AudioScreenProps {
   onRemoveDownloadKeepInLibrary?: (bookId: string) => void;
   onDeleteFromLibrary?: (bookId: string) => void | Promise<void>;
   onOpenConnectModal: () => void;
+  canSendToServer?: boolean;
+  onSendToServer?: (book: LibraryBook, chapters?: ServerChapterEntry[]) => void;
 }
 
 type AudioFilterPill = 'all' | 'offline' | 'online' | 'in-progress' | 'finished';
@@ -72,6 +75,8 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
   onDownloadForOffline,
   onRemoveDownloadKeepInLibrary,
   onDeleteFromLibrary,
+  canSendToServer = false,
+  onSendToServer,
 }) => {
   const isConnected = connectionMode === 'connected';
   const [searchQuery, setSearchQuery] = useState('');
@@ -510,6 +515,8 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                 onRemoveDownloadKeepInLibrary={onRemoveDownloadKeepInLibrary}
                 onTogglePinOffline={onTogglePinOffline}
                 onDeleteFromLibrary={onDeleteFromLibrary}
+                canSendToServer={canSendToServer}
+                onSendToServer={onSendToServer}
               />
             ) : (
               <div className="py-12 text-center text-sm text-slate-400">
@@ -562,6 +569,8 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
               onRemoveDownloadKeepInLibrary={onRemoveDownloadKeepInLibrary}
               onTogglePinOffline={onTogglePinOffline}
               onDeleteFromLibrary={onDeleteFromLibrary}
+              canSendToServer={canSendToServer}
+              onSendToServer={onSendToServer}
               onClose={() => setMobileDetailOpen(false)}
             />
           </div>

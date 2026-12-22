@@ -35,6 +35,12 @@ interface ServerServicesPanelProps {
   onUpdateService: (id: SelfHostedServiceId, patch: Partial<ServerServiceConfig>) => void;
   onTestService: (id: SelfHostedServiceId) => Promise<void>;
   onTogglePreferServerDownloaders: (enabled: boolean) => void;
+  chapterPickStyle?: 'count' | 'individual';
+  chapterDefaultCount?: number;
+  onUpdateChapterBatchSettings?: (patch: {
+    serverChapterPickStyle?: 'count' | 'individual';
+    serverChapterDefaultCount?: number;
+  }) => void;
 }
 
 function StatusBadge({
@@ -79,6 +85,9 @@ export const ServerServicesPanel: React.FC<ServerServicesPanelProps> = ({
   onUpdateService,
   onTestService,
   onTogglePreferServerDownloaders,
+  chapterPickStyle = 'count',
+  chapterDefaultCount = 10,
+  onUpdateChapterBatchSettings,
 }) => {
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
@@ -403,6 +412,72 @@ export const ServerServicesPanel: React.FC<ServerServicesPanelProps> = ({
         <div className="grid grid-cols-1 gap-3">
           {DOWNLOADER_SERVICE_IDS.map((id) => renderServiceCard(id))}
         </div>
+
+        {/* Server Chapter Batching Default */}
+        {onUpdateChapterBatchSettings && (
+          <div className="rounded-xl p-3.5 bg-slate-50/80 dark:bg-[#11152E]/90 border border-slate-200 dark:border-[#252B4D] space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                  Send to Server Chapter Prompt
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Default selection when sending books, audiobooks, or manga to Suwayomi, Shelfmark, Readarr, or qBittorrent.
+                </p>
+              </div>
+              <div className="inline-flex rounded-lg p-0.5 bg-slate-200/80 dark:bg-[#0A0E22] border border-slate-300/70 dark:border-[#252B4D]">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateChapterBatchSettings({ serverChapterPickStyle: 'count' })
+                  }
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                    chapterPickStyle === 'count'
+                      ? 'grad-violet text-white'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  How Many
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateChapterBatchSettings({ serverChapterPickStyle: 'individual' })
+                  }
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                    chapterPickStyle === 'individual'
+                      ? 'grad-violet text-white'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Pick Individual
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-400 mr-1">
+                Default batch:
+              </span>
+              {[5, 10, 25, 50].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() =>
+                    onUpdateChapterBatchSettings({ serverChapterDefaultCount: n })
+                  }
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-mono-tech font-bold border cursor-pointer ${
+                    chapterDefaultCount === n
+                      ? 'bg-violet-500/20 border-violet-500 text-violet-700 dark:text-[#D8B4FE]'
+                      : 'bg-white dark:bg-[#0D1126] border-slate-200 dark:border-[#252B4D] text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {n} ch
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

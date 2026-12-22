@@ -49,6 +49,7 @@ import {
   type MissingChaptersReport,
 } from '../services/seriesCompletion';
 import { evaluateResolvedSources, isServerDownloadBackend } from '../services/smartPick';
+import { getServerChapterRequest } from '../services/serverChapterRequests';
 import { resolveSourcesForItem } from '../services/sourceResolver';
 import { BookCover } from './BookCover';
 import { MissingChaptersModal } from './MissingChaptersModal';
@@ -735,12 +736,6 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                             if (locked) {
                                               onOpenConnectModal();
                                             } else {
-                                              if (isOffloadBackend) {
-                                                setSentServerSources((prev) => ({
-                                                  ...prev,
-                                                  [`${m.sourceId}:${m.release.id}`]: getServerOffloadedStatusLabel(m.sourceId),
-                                                }));
-                                              }
                                               onDownloadItem(m.discoverItem, target, m.release);
                                             }
                                           }}
@@ -912,11 +907,16 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                 onClick={() => {
                                   if (locked) {
                                     onOpenConnectModal();
+                                  } else if (isOffloadBackend && src.items.length > 1 && onDownloadSeries) {
+                                    onDownloadSeries(
+                                      src.items.map((ci) => ({
+                                        item: ci.discoverItem,
+                                        release: ci.release,
+                                      })),
+                                      'server',
+                                      item.title
+                                    );
                                   } else if (isOffloadBackend && src.items[0]) {
-                                    setSentServerSources((prev) => ({
-                                      ...prev,
-                                      [src.sourceId]: getServerOffloadedStatusLabel(src.sourceId),
-                                    }));
                                     onDownloadItem(
                                       src.items[0].discoverItem,
                                       'server',
@@ -962,7 +962,15 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                 ) : isOffloadBackend ? (
                                   <>
                                     <Server className="w-3 h-3" />
-                                    <span>{getServerDownloadActionLabel(src.sourceId)}</span>
+                                    <span>
+                                      {(() => {
+                                        const req = getServerChapterRequest(activeItem.title, activeItem.kind);
+                                        if (req && req.sentCount > 0 && req.totalChapters > req.sentCount) {
+                                          return `Request More (${req.sentCount}/${req.totalChapters})`;
+                                        }
+                                        return getServerDownloadActionLabel(src.sourceId);
+                                      })()}
+                                    </span>
                                   </>
                                 ) : (
                                   <>

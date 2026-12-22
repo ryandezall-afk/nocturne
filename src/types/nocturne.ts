@@ -477,6 +477,12 @@ export interface LibraryBook {
   officialTotalChapters?: number;
   primarySourceName?: string;
   aliases?: string[];
+  /** Server-side chapter request tracking (for partial sends & requesting more later) */
+  serverRequestedChapterIds?: string[];
+  serverRequestedCount?: number;
+  serverTotalChapters?: number;
+  serverBackendId?: string;
+  serverMangaId?: string;
 }
 
 export interface SeriesCollection {
@@ -598,6 +604,9 @@ export interface AppSettings {
   autoOffloadFinishedManga: boolean;
   wifiOnlySync: boolean;
   smartRouting: SmartRoutingRules;
+  serverChapterBatchMode?: 'ask' | 'count' | 'all';
+  serverChapterDefaultCount?: number;
+  serverChapterPickStyle?: 'count' | 'individual';
 }
 
 export interface AudioPlayerState {

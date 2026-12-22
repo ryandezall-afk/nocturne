@@ -749,6 +749,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             onUpdateService={onUpdateServerService}
             onTestService={onTestServerService}
             onTogglePreferServerDownloaders={onTogglePreferServerDownloaders}
+            chapterPickStyle={settings.serverChapterPickStyle ?? 'count'}
+            chapterDefaultCount={settings.serverChapterDefaultCount ?? 10}
+            onUpdateChapterBatchSettings={(patch) => onUpdateSettings(patch)}
           />
 
           {!isConnected ? (

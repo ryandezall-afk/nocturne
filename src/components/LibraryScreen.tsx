@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Smartphone,
   Sparkles,
   Square,
@@ -59,6 +60,10 @@ import { resolveSourcesForItem } from '../services/sourceResolver';
 import { BookCover } from './BookCover';
 import { DeleteLibraryConfirmModal } from './DeleteLibraryConfirmModal';
 import { MissingChaptersModal } from './MissingChaptersModal';
+import {
+  getServerChapterRequest,
+  type ServerChapterEntry,
+} from '../services/serverChapterRequests';
 
 interface LibraryChapterRow {
   id: string;
@@ -110,6 +115,8 @@ interface LibraryScreenProps {
   onMarkFinished: (bookId: string) => void;
   onSyncLibrary: () => void;
   onOpenConnectModal: () => void;
+  canSendToServer?: boolean;
+  onSendToServer?: (book: LibraryBook, chapters?: ServerChapterEntry[]) => void;
 }
 
 type LibrarySegment = 'all' | 'series' | 'in-progress' | 'finished' | 'manga';
@@ -138,6 +145,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onMarkFinished,
   onSyncLibrary,
   onOpenConnectModal,
+  canSendToServer = false,
+  onSendToServer,
 }) => {
   const isConnected = connectionMode === 'connected';
   const [segment, setSegment] = useState<LibrarySegment>('all');
@@ -801,6 +810,45 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   )}
                 </div>
               )}
+              {/* Send to Server / Request More Chapters Button */}
+              {canSendToServer && onSendToServer && (() => {
+                const req = getServerChapterRequest(book.title, book.kind);
+                const sentCount = book.serverRequestedCount ?? req?.sentCount ?? 0;
+                const totalKnown =
+                  chapterRows.length ||
+                  book.serverTotalChapters ||
+                  req?.totalChapters ||
+                  book.totalChapters ||
+                  0;
+                const remaining = totalKnown > sentCount ? totalKnown - sentCount : 0;
+                const label =
+                  sentCount > 0 && remaining > 0
+                    ? `Request More (${remaining} left)`
+                    : sentCount > 0
+                      ? `Server (${sentCount})`
+                      : 'Send to Server';
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const mapped: ServerChapterEntry[] = chapterRows.map((ch, idx) => ({
+                        id: ch.id,
+                        title: ch.title,
+                        chapterNumber: ch.numericChapter ?? idx + 1,
+                        numberLabel: ch.chapterNumber ? `Ch. ${ch.chapterNumber}` : `Ch. ${idx + 1}`,
+                        format: ch.format ?? book.format,
+                        sizeLabel: ch.sizeMb ? `${ch.sizeMb} MB` : undefined,
+                      }));
+                      onSendToServer(book, mapped);
+                    }}
+                    title="Send chapters to your configured Home Server or request more later"
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-violet-500/55 bg-violet-500/12 text-violet-700 dark:text-[#D8B4FE] hover:bg-violet-500/22 text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+                  >
+                    <Server className="w-3.5 h-3.5 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>
