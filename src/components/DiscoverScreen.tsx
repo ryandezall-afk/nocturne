@@ -1341,7 +1341,13 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                         const effectiveCoverageLabel = bdLazyMd
                           ? bdLazyMd.coverageLabel
                           : bd.coverageLabel;
-                        const isMultiItem = effectiveItems.length > 1;
+                        const isMultiItem =
+                          effectiveItems.length > 1 &&
+                          (bd.unit === 'chapters' ||
+                            item.kind === 'series' ||
+                            item.kind === 'manga' ||
+                            Boolean(item.isLightNovel) ||
+                            Boolean(item.seriesBooks && item.seriesBooks.length > 1));
                         const sourceTarget: QueueOrigin =
                           bd.sourceTier === 'server' ? 'server' : 'device';
 
@@ -1446,7 +1452,13 @@ export const DiscoverScreen: React.FC<DiscoverScreenProps> = ({
                                 ) : (
                                   <>
                                     <Download className="w-3 h-3" />
-                                    <span>{isMultiItem ? 'Download Series' : 'Download'}</span>
+                                    <span>
+                                      {isMultiItem
+                                        ? 'Download Series'
+                                        : sourceTarget === 'server'
+                                          ? 'Send to Server'
+                                          : 'Download'}
+                                    </span>
                                   </>
                                 )}
                               </button>

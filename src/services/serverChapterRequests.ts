@@ -189,38 +189,39 @@ export function getDownloaderDisplayName(backendId: string): string {
 export function resolveActiveDownloaderForMedia(
   serverServices: ServerServicesState,
   kind: MediaKind | 'book' | 'audiobook' | 'manga',
-  preferredSourceId?: string
+  preferredSourceId?: string,
+  homeServerConfiguredIds?: Set<string> | null
 ): { id: string; name: string } {
-  if (preferredSourceId === 'suwayomi-server') {
+  if (preferredSourceId === 'suwayomi-server' || preferredSourceId === 'suwayomi') {
     return { id: 'suwayomi', name: 'Suwayomi' };
   }
-  if (preferredSourceId === 'shelfmark-server') {
+  if (preferredSourceId === 'shelfmark-server' || preferredSourceId === 'shelfmark') {
     return { id: 'shelfmark', name: 'Shelfmark' };
   }
-  if (preferredSourceId === 'readarr-server') {
+  if (preferredSourceId === 'readarr-server' || preferredSourceId === 'readarr') {
     return { id: 'readarr', name: 'Readarr' };
   }
-  if (preferredSourceId?.startsWith('prowlarr-')) {
+  if (preferredSourceId?.startsWith('prowlarr-') || preferredSourceId === 'qbittorrent') {
     return { id: 'qbittorrent', name: 'qBittorrent' };
   }
 
   const isManga = kind === 'manga';
-  if (isManga && isSelfHostedServiceConfigured('suwayomi', serverServices)) {
+  if (isManga && isSelfHostedServiceConfigured('suwayomi', serverServices, homeServerConfiguredIds)) {
     return { id: 'suwayomi', name: 'Suwayomi' };
   }
-  if (!isManga && isSelfHostedServiceConfigured('shelfmark', serverServices)) {
+  if (!isManga && isSelfHostedServiceConfigured('shelfmark', serverServices, homeServerConfiguredIds)) {
     return { id: 'shelfmark', name: 'Shelfmark' };
   }
-  if (!isManga && isSelfHostedServiceConfigured('readarr', serverServices)) {
+  if (!isManga && isSelfHostedServiceConfigured('readarr', serverServices, homeServerConfiguredIds)) {
     return { id: 'readarr', name: 'Readarr' };
   }
-  if (isSelfHostedServiceConfigured('shelfmark', serverServices)) {
+  if (isSelfHostedServiceConfigured('shelfmark', serverServices, homeServerConfiguredIds)) {
     return { id: 'shelfmark', name: 'Shelfmark' };
   }
-  if (isSelfHostedServiceConfigured('suwayomi', serverServices)) {
+  if (isSelfHostedServiceConfigured('suwayomi', serverServices, homeServerConfiguredIds)) {
     return { id: 'suwayomi', name: 'Suwayomi' };
   }
-  if (isSelfHostedServiceConfigured('readarr', serverServices)) {
+  if (isSelfHostedServiceConfigured('readarr', serverServices, homeServerConfiguredIds)) {
     return { id: 'readarr', name: 'Readarr' };
   }
   return { id: 'server', name: 'Home Server' };

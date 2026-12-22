@@ -901,13 +901,23 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                 <CheckCircle2 className="w-3 h-3" />
                                 <span>{sentBadge}</span>
                               </span>
-                            ) : (
+                            ) : (() => {
+                              const isBatchableSource =
+                                src.items.length > 1 &&
+                                (src.unit === 'chapters' ||
+                                  activeItem.kind === 'series' ||
+                                  activeItem.kind === 'manga' ||
+                                  Boolean(activeItem.isLightNovel) ||
+                                  Boolean(
+                                    activeItem.seriesBooks && activeItem.seriesBooks.length > 1
+                                  ));
+                              return (
                               <button
                                 type="button"
                                 onClick={() => {
                                   if (locked) {
                                     onOpenConnectModal();
-                                  } else if (isOffloadBackend && src.items.length > 1 && onDownloadSeries) {
+                                  } else if (isOffloadBackend && isBatchableSource && onDownloadSeries) {
                                     onDownloadSeries(
                                       src.items.map((ci) => ({
                                         item: ci.discoverItem,
@@ -922,7 +932,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                       'server',
                                       src.items[0].release
                                     );
-                                  } else if (src.items.length > 1 && onDownloadSeries) {
+                                  } else if (isBatchableSource && onDownloadSeries) {
                                     onDownloadSeries(
                                       src.items.map((ci) => ({
                                         item: ci.discoverItem,
@@ -944,7 +954,7 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                     ? 'Connect Home Server'
                                     : isOffloadBackend
                                       ? getServerDownloadActionLabel(src.sourceId)
-                                      : src.items.length > 1
+                                      : isBatchableSource
                                         ? 'Download All'
                                         : 'Download'
                                 }
@@ -976,12 +986,13 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                                   <>
                                     <Download className="w-3 h-3" />
                                     <span className="hidden sm:inline">
-                                      {src.items.length > 1 ? 'All' : 'Save'}
+                                      {isBatchableSource ? 'All' : 'Save'}
                                     </span>
                                   </>
                                 )}
                               </button>
-                            )}
+                              );
+                            })()}
                           </div>
                         </div>
 

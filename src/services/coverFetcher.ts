@@ -1,5 +1,7 @@
 import { nativeFetchWithTimeout } from '../lib/nativeFetch';
-import { MediaKind } from '../types/nocturne';
+import { DiscoverFilter, MediaKind } from '../types/nocturne';
+import { searchMetadataCatalog } from './catalogSearch';
+import { normalizeLibraryTitleKey } from './librarySync';
 import { IMAGE_ACCEPT_HEADER, sourceFetch } from './sources/http';
 import { getImageRefererForUrl } from './sources/registry';
 
@@ -150,9 +152,58 @@ async function queryOpenLibraryCover(title: string, author?: string): Promise<st
   }
 }
 
+async function queryCatalogMetadataCover(
+  title: string,
+  author?: string,
+  kind?: MediaKind
+): Promise<string | null> {
+  try {
+    const filter: DiscoverFilter =
+      kind === 'manga'
+        ? 'manga'
+        : kind === 'audiobook'
+          ? 'audiobook'
+          : 'book';
+    const res = await searchMetadataCatalog(title, { filter });
+    const items = (res.items ?? []).filter(
+      (it) => typeof it.coverImageUrl === 'string' && it.coverImageUrl.trim().length > 0
+    );
+    if (items.length === 0) return null;
+
+    const targetTitle = normalizeLibraryTitleKey(title);
+    const targetAuthor =
+      author && author !== 'Unknown Author' ? normalizeLibraryTitleKey(author) : '';
+
+    const ranked = [...items].sort((a, b) => {
+      const scoreItem = (it: (typeof items)[number]) => {
+        let s = 0;
+        const itTitle = normalizeLibraryTitleKey(it.title || '');
+        if (itTitle === targetTitle) s += 100;
+        else if (itTitle.includes(targetTitle) || targetTitle.includes(itTitle)) s += 60;
+        if (it.aliases?.some((al) => normalizeLibraryTitleKey(al) === targetTitle)) s += 90;
+        if (targetAuthor) {
+          const itAuthor = normalizeLibraryTitleKey(it.author || '');
+          if (itAuthor && (itAuthor.includes(targetAuthor) || targetAuthor.includes(itAuthor))) {
+            s += 30;
+          }
+        }
+        if (kind === 'manga' && it.kind === 'manga') s += 20;
+        if (kind === 'audiobook' && it.kind === 'audiobook') s += 20;
+        return s;
+      };
+      return scoreItem(b) - scoreItem(a);
+    });
+
+    return ranked[0]?.coverImageUrl?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Lightweight background cover lookup (MangaDex / Open Library) for merged cards
- * that still lack cover artwork across all matched sources.
+ * Background cover lookup using our canonical Search Metadata Catalog
+ * (AniList, MangaDex, Google Books, Apple Books, Open Library) with direct
+ * MangaDex / Open Library fallback.
  */
 export async function lookupFallbackCover(
   title: string,
@@ -173,14 +224,16 @@ export async function lookupFallbackCover(
 
   const task = (async (): Promise<string | null> => {
     try {
-      let found: string | null = null;
-      if (kind === 'manga') {
-        found = await queryMangaDexCover(cleanTitle);
-        if (!found) {
+      let found: string | null = await queryCatalogMetadataCover(cleanTitle, author, kind);
+      if (!found) {
+        if (kind === 'manga') {
+          found = await queryMangaDexCover(cleanTitle);
+          if (!found) {
+            found = await queryOpenLibraryCover(cleanTitle, author);
+          }
+        } else {
           found = await queryOpenLibraryCover(cleanTitle, author);
         }
-      } else {
-        found = await queryOpenLibraryCover(cleanTitle, author);
       }
       fallbackCoverCache.set(cacheKey, {
         url: found,

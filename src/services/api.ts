@@ -53,7 +53,11 @@ import {
   clearCatalogSearchCache,
   searchMetadataCatalog,
 } from './catalogSearch';
-import { queryShelfmark } from './shelfmark';
+import {
+  dedupeLibraryBooks,
+  isLibraryBookDeletedTombstone,
+} from './librarySync';
+import { describeProxyFailure, queryShelfmark, queueShelfmarkDownload } from './shelfmark';
 import {
   buildDirectServiceMediaUrl,
   directServiceFetch,
@@ -874,6 +878,11 @@ async function searchShelfmarkServer(query: string): Promise<DiscoverItem[]> {
 
   return rawList.slice(0, 12).map((r, idx) => {
     const rawId = String(r.id ?? r.md5 ?? r.source_id ?? idx);
+    const shelfmarkSource = typeof r.source === 'string' && r.source.trim() ? r.source.trim() : undefined;
+    const shelfmarkSourceId =
+      typeof r.source_id === 'string' && r.source_id.trim() ? r.source_id.trim() : undefined;
+    const shelfmarkProvider =
+      typeof r.provider === 'string' && r.provider.trim() ? r.provider.trim() : undefined;
     const title = String(r.title ?? 'Untitled');
     const author = String(r.author ?? (Array.isArray(r.authors) ? r.authors[0] : '') ?? 'Unknown Author');
     const fmtRaw = String(r.format ?? r.extension ?? '').toUpperCase();
@@ -920,7 +929,12 @@ async function searchShelfmarkServer(query: string): Promise<DiscoverItem[]> {
       sizeMb,
       vpnProtected: true,
       qualityNote: String(r.source ?? r.publisher ?? 'Shelfmark Direct / Universal'),
+      downloadUrl: typeof r.download_url === 'string' ? r.download_url : undefined,
       shelfmarkId: rawId,
+      shelfmarkSource,
+      shelfmarkSourceId,
+      shelfmarkProvider,
+      shelfmarkPayload: r,
     };
     return {
       id,
@@ -936,7 +950,7 @@ async function searchShelfmarkServer(query: string): Promise<DiscoverItem[]> {
       sourcesCount: 1,
       seeds: 0,
       coverTheme: pickCoverTheme(title),
-      coverUrl: typeof r.preview === 'string' ? r.preview : typeof r.cover === 'string' ? r.cover : undefined,
+      coverImageUrl: typeof r.preview === 'string' ? r.preview : typeof r.cover === 'string' ? r.cover : undefined,
       synopsis: String(r.description ?? r.info ?? 'Downloadable via your Power of Simple Shelfmark server.'),
       year: Number(r.year) || 0,
       releases: [release],
@@ -2587,10 +2601,9 @@ export const libraryService: LibraryService = {
       listVaultBooks(),
       Promise.resolve(loadLocalJson<LibraryBook[]>(LOCAL_LIBRARY_KEY, [])),
     ]);
-    const localMap = new Map<string, LibraryBook>();
-    for (const b of lsBooks) localMap.set(b.id, b);
-    for (const vb of vaultBooks) localMap.set(vb.id, vb);
-    const localBooks = Array.from(localMap.values());
+    const localBooks = dedupeLibraryBooks([...vaultBooks, ...lsBooks]).filter(
+      (b) => !isLibraryBookDeletedTombstone(b)
+    );
 
     const serverState = loadServerServicesState();
     const directKavita = hasDirectServiceConfig('kavita', serverState);
@@ -2628,14 +2641,10 @@ export const libraryService: LibraryService = {
       return localBooks;
     }
 
-    const serverBooks = (await Promise.all(tasks)).flat();
-    const merged: LibraryBook[] = [...localBooks];
-    for (const sb of serverBooks) {
-      if (!localMap.has(sb.id)) {
-        merged.push(sb);
-      }
-    }
-    return merged;
+    const serverBooks = (await Promise.all(tasks))
+      .flat()
+      .filter((b) => !isLibraryBookDeletedTombstone(b));
+    return dedupeLibraryBooks([...localBooks, ...serverBooks]);
   },
 
   saveLocalLibrary(books: LibraryBook[]) {
@@ -2768,9 +2777,16 @@ export const libraryService: LibraryService = {
 
     await saveVaultBook(created, input.file, coverDataUrl).catch(() => {});
     const existing = loadLocalJson<LibraryBook[]>(LOCAL_LIBRARY_KEY, []);
-    // Strip heavy chapters from localStorage copy since IndexedDB holds the full file & metadata
-    const compactCopy: LibraryBook = { ...created, chapters: undefined, coverImageUrl: undefined };
-    saveLocalJson(LOCAL_LIBRARY_KEY, [compactCopy, ...existing]);
+    // Strip heavy chapters and data-URI covers from localStorage copy since IndexedDB holds the full file & metadata
+    const compactCopy: LibraryBook = {
+      ...created,
+      chapters: undefined,
+      coverImageUrl:
+        created.coverImageUrl && /^https?:\/\//i.test(created.coverImageUrl)
+          ? created.coverImageUrl
+          : undefined,
+    };
+    saveLocalJson(LOCAL_LIBRARY_KEY, dedupeLibraryBooks([compactCopy, ...existing]));
     return created;
   },
 
@@ -3614,15 +3630,22 @@ export interface SuwayomiChapterInfo {
   downloaded?: boolean;
 }
 
+function extractGraphqlError(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const errors = (data as { errors?: Array<{ message?: string }> }).errors;
+  if (Array.isArray(errors) && errors.length > 0) {
+    const msg = errors[0]?.message;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+    return 'GraphQL error';
+  }
+  return undefined;
+}
+
 async function resolveSuwayomiMangaMatch(
   title: string,
   useGraphql: boolean
 ): Promise<string | undefined> {
-  const rawSources = useGraphql
-    ? [] as Array<{ id: string; name?: string; lang?: string }>
-    : [] as Array<{ id: string; name?: string; lang?: string }>;
-
-  let list = rawSources;
+  let list: Array<{ id: string; name?: string; lang?: string }> = [];
   if (useGraphql) {
     const gqlSources = await companionProxy<{
       data?: { sources?: { nodes?: Array<{ id: string; name?: string; lang?: string }> } };
@@ -3649,45 +3672,127 @@ async function resolveSuwayomiMangaMatch(
   );
   const preferred = nonLocal.filter((s) => !s.lang || s.lang === 'en' || s.lang === 'all');
   const candidates = (preferred.length > 0 ? preferred : nonLocal).slice(0, 8);
+  if (candidates.length === 0) return undefined;
+
   const targetNorm = title.trim().toLowerCase();
 
-  for (const src of candidates) {
-    let hits: Array<{ id: number; title?: string }> = [];
-    if (useGraphql) {
-      const searchResp = await companionProxy<{
-        data?: { fetchSourceManga?: { mangas?: Array<{ id: number; title?: string }> } };
-      }>('suwayomi', {
-        method: 'POST',
-        path: '/api/graphql',
-        body: {
-          query:
-            'mutation FetchSourceManga($source: LongString!, $query: String!, $page: Int!) { fetchSourceManga(input: { source: $source, type: SEARCH, query: $query, page: $page }) { mangas { id title } } }',
-          variables: { source: String(src.id), query: title, page: 1 },
-        },
-      });
-      hits = searchResp?.ok && Array.isArray(searchResp.data?.data?.fetchSourceManga?.mangas)
-        ? searchResp.data.data.fetchSourceManga.mangas
-        : [];
-    } else {
-      const searchResp = await companionProxy<{
-        mangaList?: Array<{ id: number; title?: string }>;
-      }>('suwayomi', {
-        method: 'GET',
-        path: `/api/v1/source/${encodeURIComponent(src.id)}/search`,
-        params: { searchTerm: title, pageNum: 1 },
-      });
-      hits = searchResp?.ok && Array.isArray(searchResp.data?.mangaList) ? searchResp.data.mangaList : [];
-    }
+  // Race candidate extensions in parallel so a single slow/broken extension never blocks matching
+  return await new Promise<string | undefined>((resolve) => {
+    let settled = false;
+    let remaining = candidates.length;
+    const finish = (value: string | undefined) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
 
-    const exact =
-      hits.find((m) => (m.title || '').trim().toLowerCase() === targetNorm) ??
-      hits.find((m) => (m.title || '').trim().toLowerCase().includes(targetNorm)) ??
-      hits[0];
-    if (exact) {
-      return String(exact.id);
+    for (const src of candidates) {
+      const searchTask = (async (): Promise<string | undefined> => {
+        let hits: Array<{ id: number; title?: string }> = [];
+        if (useGraphql) {
+          const searchResp = await companionProxy<{
+            data?: { fetchSourceManga?: { mangas?: Array<{ id: number; title?: string }> } };
+          }>('suwayomi', {
+            method: 'POST',
+            path: '/api/graphql',
+            body: {
+              query:
+                'mutation FetchSourceManga($source: LongString!, $query: String!, $page: Int!) { fetchSourceManga(input: { source: $source, type: SEARCH, query: $query, page: $page }) { mangas { id title } } }',
+              variables: { source: String(src.id), query: title, page: 1 },
+            },
+          });
+          hits = searchResp?.ok && Array.isArray(searchResp.data?.data?.fetchSourceManga?.mangas)
+            ? searchResp.data.data.fetchSourceManga.mangas
+            : [];
+        } else {
+          const searchResp = await companionProxy<{
+            mangaList?: Array<{ id: number; title?: string }>;
+          }>('suwayomi', {
+            method: 'GET',
+            path: `/api/v1/source/${encodeURIComponent(src.id)}/search`,
+            params: { searchTerm: title, pageNum: 1 },
+          });
+          hits = searchResp?.ok && Array.isArray(searchResp.data?.mangaList) ? searchResp.data.mangaList : [];
+        }
+
+        const exact =
+          hits.find((m) => (m.title || '').trim().toLowerCase() === targetNorm) ??
+          hits.find((m) => (m.title || '').trim().toLowerCase().includes(targetNorm)) ??
+          hits[0];
+        return exact ? String(exact.id) : undefined;
+      })();
+
+      withHardTimeout(searchTask, 9000, () => undefined)
+        .then((matchedId) => {
+          if (matchedId) finish(matchedId);
+        })
+        .catch(() => {
+          // Ignore individual extension failure
+        })
+        .finally(() => {
+          remaining -= 1;
+          if (remaining <= 0) finish(undefined);
+        });
     }
-  }
-  return undefined;
+  });
+}
+
+async function fetchSuwayomiGraphqlChapters(
+  numericMangaId: number
+): Promise<Array<{ id: number; name?: string; chapterNumber?: number; isDownloaded?: boolean }>> {
+  const chaptersResp = await companionProxy<{
+    data?: {
+      fetchChapters?: {
+        chapters?: Array<{
+          id: number;
+          name?: string;
+          chapterNumber?: number;
+          isDownloaded?: boolean;
+        }>;
+      };
+    };
+    errors?: Array<{ message?: string }>;
+  }>('suwayomi', {
+    method: 'POST',
+    path: '/api/graphql',
+    body: {
+      query:
+        'mutation FetchChapters($mangaId: Int!) { fetchChapters(input: { mangaId: $mangaId }) { chapters { id name chapterNumber isDownloaded } } }',
+      variables: { mangaId: numericMangaId },
+    },
+  });
+  const fetched =
+    chaptersResp?.ok && Array.isArray(chaptersResp.data?.data?.fetchChapters?.chapters)
+      ? chaptersResp.data.data.fetchChapters.chapters
+      : [];
+  if (fetched.length > 0) return fetched;
+
+  // Fallback to cached chapters in Suwayomi DB if online fetch returned empty or errored
+  const cachedResp = await companionProxy<{
+    data?: {
+      manga?: {
+        chapters?: {
+          nodes?: Array<{
+            id: number;
+            name?: string;
+            chapterNumber?: number;
+            isDownloaded?: boolean;
+          }>;
+        };
+      };
+    };
+  }>('suwayomi', {
+    method: 'POST',
+    path: '/api/graphql',
+    body: {
+      query:
+        'query GetMangaChapters($mangaId: Int!) { manga(id: $mangaId) { chapters { nodes { id name chapterNumber isDownloaded } } } }',
+      variables: { mangaId: numericMangaId },
+    },
+  });
+  return cachedResp?.ok && Array.isArray(cachedResp.data?.data?.manga?.chapters?.nodes)
+    ? cachedResp.data.data.manga.chapters.nodes
+    : [];
 }
 
 export async function fetchSuwayomiChaptersForManga(
@@ -3713,29 +3818,7 @@ export async function fetchSuwayomiChaptersForManga(
 
   const numericMangaId = Number(resolvedId);
   if (useGraphql && Number.isFinite(numericMangaId)) {
-    const chaptersResp = await companionProxy<{
-      data?: {
-        fetchChapters?: {
-          chapters?: Array<{
-            id: number;
-            name?: string;
-            chapterNumber?: number;
-            isDownloaded?: boolean;
-          }>;
-        };
-      };
-    }>('suwayomi', {
-      method: 'POST',
-      path: '/api/graphql',
-      body: {
-        query:
-          'mutation FetchChapters($mangaId: Int!) { fetchChapters(input: { mangaId: $mangaId }) { chapters { id name chapterNumber isDownloaded } } }',
-        variables: { mangaId: numericMangaId },
-      },
-    });
-    const raw = chaptersResp?.ok && Array.isArray(chaptersResp.data?.data?.fetchChapters?.chapters)
-      ? chaptersResp.data.data.fetchChapters.chapters
-      : [];
+    const raw = await fetchSuwayomiGraphqlChapters(numericMangaId);
     const sorted = [...raw].sort(
       (a, b) => (a.chapterNumber ?? 0) - (b.chapterNumber ?? 0) || a.id - b.id
     );
@@ -3777,7 +3860,8 @@ export async function fetchSuwayomiChaptersForManga(
 async function triggerSuwayomiMangaDownload(
   item: DiscoverItem,
   release: SourceReleaseOption | undefined,
-  selectedChapterIds?: number[]
+  selectedChapterIds?: number[],
+  selectedChapterNumbers?: number[]
 ): Promise<{ ok: boolean; detail: string; queuedCount?: number; totalChapters?: number; mangaId?: string }> {
   let mangaId = release?.sourceId === 'suwayomi-server' ? release.foreignBookId : undefined;
   let useGraphql = false;
@@ -3785,6 +3869,7 @@ async function triggerSuwayomiMangaDownload(
   // Probe whether Suwayomi GraphQL is available
   const gqlProbe = await companionProxy<{
     data?: { sources?: { nodes?: Array<{ id: string; name?: string; lang?: string }> } };
+    errors?: Array<{ message?: string }>;
   }>('suwayomi', {
     method: 'POST',
     path: '/api/graphql',
@@ -3801,12 +3886,19 @@ async function triggerSuwayomiMangaDownload(
   }
 
   if (!mangaId) {
+    if (gqlProbe && !gqlProbe.ok && gqlProbe.status_code !== 404) {
+      return { ok: false, detail: describeProxyFailure('Suwayomi', gqlProbe) };
+    }
     return { ok: false, detail: `No Suwayomi source matched "${item.title}".` };
   }
 
   const numericMangaId = Number(mangaId);
   const selectedSet =
     selectedChapterIds && selectedChapterIds.length > 0 ? new Set(selectedChapterIds) : null;
+  const selectedNumSet =
+    !selectedSet && selectedChapterNumbers && selectedChapterNumbers.length > 0
+      ? new Set(selectedChapterNumbers)
+      : null;
 
   if (useGraphql && Number.isFinite(numericMangaId)) {
     // 1. Add manga to Suwayomi library
@@ -3820,27 +3912,33 @@ async function triggerSuwayomiMangaDownload(
       },
     });
 
-    // 2. Fetch chapter list online
-    const chaptersResp = await companionProxy<{
-      data?: { fetchChapters?: { chapters?: Array<{ id: number; isDownloaded?: boolean }> } };
-    }>('suwayomi', {
-      method: 'POST',
-      path: '/api/graphql',
-      body: {
-        query:
-          'mutation FetchChapters($mangaId: Int!) { fetchChapters(input: { mangaId: $mangaId }) { chapters { id isDownloaded } } }',
-        variables: { mangaId: numericMangaId },
-      },
-    });
-    const chapters = chaptersResp?.ok && Array.isArray(chaptersResp.data?.data?.fetchChapters?.chapters)
-      ? chaptersResp.data.data.fetchChapters.chapters
-      : [];
+    // 2. Fetch chapter list online (with cached DB fallback)
+    const chapters = await fetchSuwayomiGraphqlChapters(numericMangaId);
     const toDownload = selectedSet
       ? chapters.filter((c) => selectedSet.has(c.id)).map((c) => c.id)
-      : chapters.filter((c) => !c.isDownloaded).map((c) => c.id);
+      : selectedNumSet
+        ? chapters
+            .filter((c) => c.chapterNumber !== undefined && selectedNumSet.has(c.chapterNumber))
+            .map((c) => c.id)
+        : chapters.filter((c) => !c.isDownloaded).map((c) => c.id);
 
-    const effectiveIds = toDownload.length > 0 ? toDownload : (selectedChapterIds ?? []);
+    const effectiveIds =
+      toDownload.length > 0
+        ? toDownload
+        : selectedChapterIds && selectedChapterIds.length > 0
+          ? selectedChapterIds
+          : selectedNumSet
+            ? chapters.filter((c) => !c.isDownloaded).slice(0, selectedNumSet.size).map((c) => c.id)
+            : [];
+
     if (effectiveIds.length === 0) {
+      if (chapters.length === 0) {
+        return {
+          ok: false,
+          mangaId,
+          detail: `Suwayomi matched "${item.title}" but found 0 chapters on that extension.`,
+        };
+      }
       return {
         ok: true,
         mangaId,
@@ -3851,7 +3949,10 @@ async function triggerSuwayomiMangaDownload(
     }
 
     // 3. Enqueue downloads via GraphQL
-    const dlResp = await companionProxy('suwayomi', {
+    const dlResp = await companionProxy<{
+      data?: { enqueueChapterDownloads?: { downloadStatus?: { state?: string } } };
+      errors?: Array<{ message?: string }>;
+    }>('suwayomi', {
       method: 'POST',
       path: '/api/graphql',
       body: {
@@ -3860,7 +3961,17 @@ async function triggerSuwayomiMangaDownload(
         variables: { ids: effectiveIds },
       },
     });
-    if (dlResp?.ok) {
+    const gqlErr = extractGraphqlError(dlResp?.data);
+    if (dlResp?.ok && !gqlErr) {
+      if (dlResp.data?.data?.enqueueChapterDownloads?.downloadStatus?.state === 'STOPPED') {
+        await companionProxy('suwayomi', {
+          method: 'POST',
+          path: '/api/graphql',
+          body: {
+            query: 'mutation { startDownloader(input: {}) { downloadStatus { state } } }',
+          },
+        }).catch(() => {});
+      }
       return {
         ok: true,
         mangaId,
@@ -3869,7 +3980,12 @@ async function triggerSuwayomiMangaDownload(
         detail: `Queued ${effectiveIds.length} ${effectiveIds.length === 1 ? 'chapter' : 'chapters'} in Suwayomi`,
       };
     }
-    return { ok: false, detail: 'Suwayomi failed to queue chapter downloads.' };
+    return {
+      ok: false,
+      detail: gqlErr
+        ? `Suwayomi GraphQL error: ${gqlErr}`
+        : describeProxyFailure('Suwayomi', dlResp),
+    };
   }
 
   // Legacy REST (/api/v1) fallback for older Suwayomi-Server versions
@@ -3878,7 +3994,9 @@ async function triggerSuwayomiMangaDownload(
     path: `/api/v1/manga/${encodeURIComponent(mangaId)}/library`,
   });
 
-  const chaptersResp = await companionProxy<Array<{ id: number; downloaded?: boolean }>>('suwayomi', {
+  const chaptersResp = await companionProxy<
+    Array<{ id: number; chapterNumber?: number; downloaded?: boolean }>
+  >('suwayomi', {
     method: 'GET',
     path: `/api/v1/manga/${encodeURIComponent(mangaId)}/chapters`,
     params: { onlineFetch: true },
@@ -3886,10 +4004,28 @@ async function triggerSuwayomiMangaDownload(
   const chapters = chaptersResp?.ok && Array.isArray(chaptersResp.data) ? chaptersResp.data : [];
   const toDownload = selectedSet
     ? chapters.filter((c) => selectedSet.has(c.id)).map((c) => c.id)
-    : chapters.filter((c) => !c.downloaded).map((c) => c.id);
-  const effectiveIds = toDownload.length > 0 ? toDownload : (selectedChapterIds ?? []);
+    : selectedNumSet
+      ? chapters
+          .filter((c) => c.chapterNumber !== undefined && selectedNumSet.has(c.chapterNumber))
+          .map((c) => c.id)
+      : chapters.filter((c) => !c.downloaded).map((c) => c.id);
+  const effectiveIds =
+    toDownload.length > 0
+      ? toDownload
+      : selectedChapterIds && selectedChapterIds.length > 0
+        ? selectedChapterIds
+        : selectedNumSet
+          ? chapters.filter((c) => !c.downloaded).slice(0, selectedNumSet.size).map((c) => c.id)
+          : [];
 
   if (effectiveIds.length === 0) {
+    if (chapters.length === 0) {
+      return {
+        ok: false,
+        mangaId,
+        detail: `Suwayomi matched "${item.title}" but found 0 chapters on that extension.`,
+      };
+    }
     return {
       ok: true,
       mangaId,
@@ -3913,11 +4049,12 @@ async function triggerSuwayomiMangaDownload(
       detail: `Queued ${effectiveIds.length} ${effectiveIds.length === 1 ? 'chapter' : 'chapters'} in Suwayomi`,
     };
   }
-  return { ok: false, detail: 'Suwayomi failed to queue chapter downloads.' };
+  return { ok: false, detail: describeProxyFailure('Suwayomi', dlResp) };
 }
 
 export interface ServerDownloadOptions {
   selectedChapterIds?: (string | number)[];
+  selectedChapterNumbers?: number[];
   selectedItems?: Array<{ item: DiscoverItem; release?: SourceReleaseOption }>;
 }
 
@@ -3934,8 +4071,16 @@ export async function executeServerDownload(
   totalChapters?: number;
   mangaId?: string;
 }> {
-  // Batch multi-item dispatch (e.g. selected volumes/books/tracks in Shelfmark, Readarr, or qBittorrent)
-  if (options?.selectedItems && options.selectedItems.length > 1) {
+  const isTopLevelManga =
+    item.kind === 'manga' ||
+    (item.kind === 'series' && (item.format === 'CBZ' || item.format === 'CBR'));
+  const suwayomiReadyTop = isServerServiceReady('suwayomi');
+  const routeBatchToSuwayomi =
+    release?.sourceId === 'suwayomi-server' || (isTopLevelManga && suwayomiReadyTop);
+
+  // Batch multi-item dispatch (e.g. selected volumes/books in Shelfmark, Readarr, or qBittorrent).
+  // Skip for Suwayomi manga batches so we resolve the series ONCE and enqueue all selected chapters together.
+  if (!routeBatchToSuwayomi && options?.selectedItems && options.selectedItems.length > 1) {
     let successCount = 0;
     let lastServiceName: string | undefined;
     let lastStatusLabel: string | undefined;
@@ -3962,8 +4107,8 @@ export async function executeServerDownload(
     return { ok: false, detail: lastError || 'Server grab failed for selected items.' };
   }
 
-  const singleItem = options?.selectedItems?.[0]?.item ?? item;
-  const singleRelease = options?.selectedItems?.[0]?.release ?? release;
+  const singleItem = !routeBatchToSuwayomi ? (options?.selectedItems?.[0]?.item ?? item) : item;
+  const singleRelease = !routeBatchToSuwayomi ? (options?.selectedItems?.[0]?.release ?? release) : release;
   const magnetOrUrl = singleRelease?.magnetUrl || singleRelease?.downloadUrl || singleItem.downloadUrl;
   const isAudio = singleItem.kind === 'audiobook';
   const isManga =
@@ -3972,7 +4117,8 @@ export async function executeServerDownload(
   const qbitCategory = isAudio ? 'audiobooks' : isManga ? 'manga' : 'books';
 
   // 1. If we have a magnet or torrent URL (e.g. from Prowlarr), send directly to qBittorrent
-  if (magnetOrUrl && (magnetOrUrl.startsWith('magnet:') || singleRelease?.sourceId.startsWith('prowlarr-'))) {
+  const isProwlarrRelease = Boolean(singleRelease?.sourceId.startsWith('prowlarr-'));
+  if (magnetOrUrl && (magnetOrUrl.startsWith('magnet:') || isProwlarrRelease)) {
     const qbRes = await companionProxy('qbittorrent', {
       method: 'POST',
       path: '/api/v2/torrents/add',
@@ -3988,73 +4134,46 @@ export async function executeServerDownload(
         detail: `Queued in qBittorrent (${qbitCategory})`,
       };
     }
+    if (isProwlarrRelease) {
+      return { ok: false, detail: describeProxyFailure('qBittorrent', qbRes) };
+    }
   }
 
   // 2. Shelfmark download (preferred over Readarr for books/audiobooks whenever configured)
   const explicitReadarr = singleRelease?.sourceId === 'readarr-server' || Boolean(singleRelease?.readarrBookId);
-  const explicitShelfmark = singleRelease?.sourceId === 'shelfmark-server' || Boolean(singleRelease?.shelfmarkId);
+  const explicitShelfmark =
+    singleRelease?.sourceId === 'shelfmark-server' ||
+    Boolean(singleRelease?.shelfmarkId) ||
+    Boolean(singleRelease?.shelfmarkSourceId);
   const shelfmarkReady = isServerServiceReady('shelfmark');
   if (explicitShelfmark || (!explicitReadarr && !isManga && shelfmarkReady)) {
     if (!shelfmarkReady) {
       return { ok: false, detail: 'Shelfmark is not configured in Server Settings.' };
     }
-    let shelfmarkId =
+    const shelfmarkId =
       singleRelease?.shelfmarkId ||
       (explicitShelfmark ? singleRelease?.foreignBookId || singleItem.id.replace(/^shelfmark-/, '') : '');
-    if (!shelfmarkId) {
-      const smMatches = await searchShelfmarkServer(singleItem.title);
-      const preferred =
-        smMatches.find((m) => (isAudio ? m.kind === 'audiobook' : m.kind === 'book')) ?? smMatches[0];
-      shelfmarkId = preferred?.releases?.[0]?.shelfmarkId || '';
+    const smResult = await queueShelfmarkDownload(companionProxy, {
+      title: singleItem.title,
+      author: singleItem.author,
+      isAudio,
+      shelfmarkId: shelfmarkId || undefined,
+      shelfmarkSource: singleRelease?.shelfmarkSource,
+      shelfmarkSourceId: singleRelease?.shelfmarkSourceId,
+      shelfmarkProvider: singleRelease?.shelfmarkProvider,
+      shelfmarkPayload: singleRelease?.shelfmarkPayload,
+    });
+    if (smResult.ok) {
+      return {
+        ok: true,
+        serviceName: 'Shelfmark',
+        statusLabel: 'Sent to Shelfmark',
+        queuedCount: 1,
+        detail: smResult.detail,
+      };
     }
-    if (shelfmarkId) {
-      const smRes = await companionProxy('shelfmark', {
-        method: 'GET',
-        path: '/api/download',
-        params: { id: shelfmarkId },
-      });
-      if (smRes?.ok) {
-        return {
-          ok: true,
-          serviceName: 'Shelfmark',
-          statusLabel: 'Sent to Shelfmark',
-          queuedCount: 1,
-          detail: `Sent to Shelfmark (${isAudio ? '/audiobooks' : '/books'}) · Will appear in Library once imported`,
-        };
-      }
-      const smPostRes = await companionProxy('shelfmark', {
-        method: 'POST',
-        path: '/api/download',
-        body: { id: shelfmarkId, title: singleItem.title, author: singleItem.author, content_type: isAudio ? 'audiobook' : 'ebook' },
-      });
-      if (smPostRes?.ok) {
-        return {
-          ok: true,
-          serviceName: 'Shelfmark',
-          statusLabel: 'Sent to Shelfmark',
-          queuedCount: 1,
-          detail: `Sent to Shelfmark (${isAudio ? '/audiobooks' : '/books'}) · Will appear in Library once imported`,
-        };
-      }
-      const smReleasePostRes = await companionProxy('shelfmark', {
-        method: 'POST',
-        path: '/api/releases/download',
-        body: { id: shelfmarkId, title: singleItem.title, author: singleItem.author, content_type: isAudio ? 'audiobook' : 'ebook' },
-      });
-      if (smReleasePostRes?.ok) {
-        return {
-          ok: true,
-          serviceName: 'Shelfmark',
-          statusLabel: 'Sent to Shelfmark',
-          queuedCount: 1,
-          detail: `Sent to Shelfmark (${isAudio ? '/audiobooks' : '/books'}) · Will appear in Library once imported`,
-        };
-      }
-      if (explicitShelfmark) {
-        return { ok: false, detail: 'Shelfmark failed to queue download.' };
-      }
-    } else if (explicitShelfmark) {
-      return { ok: false, detail: 'Shelfmark failed to find a matching release.' };
+    if (explicitShelfmark || !isServerServiceReady('readarr')) {
+      return { ok: false, detail: smResult.detail };
     }
   }
 
@@ -4067,10 +4186,14 @@ export async function executeServerDownload(
     const numericChapterIds = (options?.selectedChapterIds ?? [])
       .map((id) => Number(id))
       .filter((n) => Number.isFinite(n) && n > 0);
+    const numericChapterNums = (options?.selectedChapterNumbers ?? []).filter(
+      (n) => Number.isFinite(n) && n > 0
+    );
     const suwayomiResult = await triggerSuwayomiMangaDownload(
       singleItem,
       singleRelease,
-      numericChapterIds.length > 0 ? numericChapterIds : undefined
+      numericChapterIds.length > 0 ? numericChapterIds : undefined,
+      numericChapterNums.length > 0 ? numericChapterNums : undefined
     );
     if (suwayomiResult.ok) {
       return {
@@ -4100,7 +4223,10 @@ export async function executeServerDownload(
     path: '/api/v1/book/lookup',
     params: { term: singleItem.title },
   });
-  const match = Array.isArray(lookup?.data)
+  if (!lookup?.ok) {
+    return { ok: false, detail: describeProxyFailure('Readarr', lookup) };
+  }
+  const match = Array.isArray(lookup.data)
     ? (foreignBookId ? lookup.data.find((b) => b.foreignBookId === foreignBookId) : undefined) ?? lookup.data[0]
     : null;
 
@@ -4120,6 +4246,7 @@ export async function executeServerDownload(
           detail: 'Sent to Readarr · Searching for release on server',
         };
       }
+      return { ok: false, detail: describeProxyFailure('Readarr', cmdRes) };
     }
 
     const [rootsRes, qualityRes, metaRes] = await Promise.all([
@@ -4158,9 +4285,10 @@ export async function executeServerDownload(
         detail: 'Sent to Readarr · Queued on Server',
       };
     }
+    return { ok: false, detail: describeProxyFailure('Readarr', added) };
   }
 
-  return { ok: false, detail: 'Server grab failed — check Shelfmark/Suwayomi/Readarr configuration.' };
+  return { ok: false, detail: `No Readarr match found for "${singleItem.title}".` };
 }
 
 export interface StorageService {

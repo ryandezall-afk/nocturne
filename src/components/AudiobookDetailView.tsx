@@ -234,6 +234,8 @@ export const AudiobookDetailView: React.FC<AudiobookDetailViewProps> = ({
             title={book.title}
             author={book.author}
             imageUrl={book.coverImageUrl}
+            kind="audiobook"
+            enableFallbackLookup
             className="w-full h-full rounded-xl border border-emerald-400/40 shadow-[0_10px_28px_rgba(0,0,0,0.45)]"
           />
           <div className="absolute top-1.5 right-1.5">

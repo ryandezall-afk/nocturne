@@ -293,7 +293,200 @@ export function pickSmartSource(
   }).winner;
 }
 
-function attachBookMatches(
+export function isBookSeriesItem(item: DiscoverItem): boolean {
+  if (item.kind === 'manga' || item.isLightNovel) return false;
+  if (item.kind === 'series' && (item.format === 'CBZ' || item.format === 'CBR')) {
+    return false;
+  }
+  return item.kind === 'series' || Boolean(item.seriesBooks && item.seriesBooks.length > 1);
+}
+
+const RELEASE_JUNK_RE =
+  /\b(summary|study\s+guide|cliff\s*notes|sparknotes|workbook|companion\s+guide|sample|excerpt|preview)\b/i;
+const RELEASE_OMNIBUS_RE =
+  /\b(box\s*set|omnibus|complete\s+series|collection|books?\s+\d+\s*[-–to]+\s*\d+)\b/i;
+
+/**
+ * Scores a single book/audiobook release so Nocturne picks the highest-quality
+ * version (preferred format, clean title, sane file size, higher seeds).
+ */
+export function scoreBookRelease(
+  cov: Pick<SourceCoverageItem, 'title' | 'format' | 'sizeMb' | 'release'>,
+  targetItem: DiscoverItem
+): number {
+  const isAudioTarget =
+    targetItem.kind === 'audiobook' ||
+    (targetItem.kind === 'series' &&
+      (targetItem.format === 'M4B' || targetItem.format === 'MP3'));
+
+  let score = 0;
+
+  if (isAudioTarget) {
+    if (cov.format === 'M4B') score += 120;
+    else if (cov.format === 'MP3') score += 90;
+    else score += 15;
+  } else {
+    if (cov.format === 'EPUB') score += 120;
+    else if (cov.format === 'PDF') score += 65;
+    else if (cov.format === 'CBZ' || cov.format === 'CBR') score += 40;
+    else score += 15;
+  }
+
+  const titleLower = cov.title.toLowerCase();
+  if (RELEASE_JUNK_RE.test(titleLower)) {
+    score -= 150;
+  }
+  if (isAudioTarget) {
+    if (/\bunabridged\b/i.test(titleLower)) score += 25;
+    else if (/\babridged\b/i.test(titleLower)) score -= 40;
+  }
+  if (/\b(retail|official|illustrated|remastered)\b/i.test(titleLower)) {
+    score += 10;
+  }
+  if (isBookSeriesItem(targetItem) && RELEASE_OMNIBUS_RE.test(titleLower)) {
+    score -= 35;
+  }
+
+  const sizeMb = cov.sizeMb ?? 0;
+  if (isAudioTarget) {
+    if (sizeMb >= 50 && sizeMb <= 2000) score += 25;
+    else if (sizeMb >= 10 && sizeMb < 50) score += 10;
+    else if (sizeMb > 0 && sizeMb < 5) score -= 25;
+  } else {
+    if (sizeMb >= 0.3 && sizeMb <= 45) score += 25;
+    else if (sizeMb > 45 && sizeMb <= 120) score += 5;
+    else if (sizeMb > 0 && sizeMb < 0.1) score -= 25;
+  }
+
+  const seeds = cov.release.seeds ?? 0;
+  if (seeds > 0) {
+    score += Math.min(20, Math.round(Math.log10(seeds + 1) * 10));
+  }
+
+  if (normalizeKey(cov.title) === normalizeKey(targetItem.title)) {
+    score += 15;
+  }
+
+  return score;
+}
+
+function findMatchingSeriesBook(
+  cov: SourceCoverageItem,
+  targetItem: DiscoverItem
+): NonNullable<DiscoverItem['seriesBooks']>[number] | undefined {
+  if (!targetItem.seriesBooks || targetItem.seriesBooks.length === 0) {
+    return undefined;
+  }
+  const covNorm = normalizeKey(cov.title);
+  // Prefer exact normalized title match first
+  const exact = targetItem.seriesBooks.find((b) => {
+    const bNorm = normalizeKey(b.title);
+    return bNorm && covNorm === bNorm;
+  });
+  if (exact) return exact;
+
+  // Next prefer longest substring match so "Dune Messiah" beats "Dune"
+  const subMatches = targetItem.seriesBooks
+    .filter((b) => {
+      const bNorm = normalizeKey(b.title);
+      return bNorm && (covNorm.includes(bNorm) || bNorm.includes(covNorm));
+    })
+    .sort((a, b) => normalizeKey(b.title).length - normalizeKey(a.title).length);
+  if (subMatches.length > 0) return subMatches[0];
+
+  if (cov.number !== undefined) {
+    return targetItem.seriesBooks.find((b) => b.seriesPosition === cov.number);
+  }
+  return undefined;
+}
+
+/**
+ * For book/audiobook series: collapses multiple releases of the same book into
+ * the single best version of each book, ordered by series position.
+ * For single books/audiobooks: sorts alternate releases best-first so index 0
+ * is always the optimal edition while keeping alternates inspectable.
+ */
+export function dedupeSeriesBookItems(
+  items: SourceCoverageItem[],
+  targetItem: DiscoverItem
+): SourceCoverageItem[] {
+  if (items.length <= 1) return items;
+
+  if (!isBookSeriesItem(targetItem)) {
+    return [...items].sort(
+      (a, b) => scoreBookRelease(b, targetItem) - scoreBookRelease(a, targetItem)
+    );
+  }
+
+  interface GroupedCandidate {
+    item: SourceCoverageItem;
+    score: number;
+    sortPos?: number;
+    firstIndex: number;
+  }
+
+  const groups = new Map<string, GroupedCandidate>();
+
+  items.forEach((cov, idx) => {
+    const matchedBook = findMatchingSeriesBook(cov, targetItem);
+    const parsed = parseSeriesTitle(cov.title);
+    let groupKey: string;
+    let sortPos: number | undefined;
+    let normalizedCov = cov;
+
+    if (matchedBook) {
+      groupKey = `series:${normalizeKey(matchedBook.title)}`;
+      sortPos = matchedBook.seriesPosition;
+      if (cov.number === undefined && matchedBook.seriesPosition !== undefined) {
+        normalizedCov = {
+          ...cov,
+          number: matchedBook.seriesPosition,
+          numberLabel: cov.numberLabel || `Book ${matchedBook.seriesPosition}`,
+        };
+      }
+    } else if (cov.number !== undefined) {
+      groupKey = `num:${cov.number}`;
+      sortPos = cov.number;
+    } else if (parsed.number !== undefined) {
+      groupKey = `num:${parsed.number}`;
+      sortPos = parsed.number;
+      normalizedCov = {
+        ...cov,
+        number: parsed.number,
+        numberLabel: cov.numberLabel || parsed.numberLabel,
+      };
+    } else {
+      const clean = normalizeKey(parsed.cleanTitle || cov.title);
+      groupKey = `title:${clean || cov.id}`;
+    }
+
+    const score = scoreBookRelease(normalizedCov, targetItem);
+    const existing = groups.get(groupKey);
+    if (!existing) {
+      groups.set(groupKey, { item: normalizedCov, score, sortPos, firstIndex: idx });
+    } else if (score > existing.score) {
+      groups.set(groupKey, {
+        item: normalizedCov,
+        score,
+        sortPos: sortPos ?? existing.sortPos,
+        firstIndex: existing.firstIndex,
+      });
+    }
+  });
+
+  return Array.from(groups.values())
+    .sort((a, b) => {
+      if (a.sortPos !== undefined && b.sortPos !== undefined && a.sortPos !== b.sortPos) {
+        return a.sortPos - b.sortPos;
+      }
+      if (a.sortPos !== undefined && b.sortPos === undefined) return -1;
+      if (a.sortPos === undefined && b.sortPos !== undefined) return 1;
+      return a.firstIndex - b.firstIndex;
+    })
+    .map((g) => g.item);
+}
+
+export function attachBookMatches(
   targetMap: Record<string, BookSourceMatch[]>,
   item: DiscoverItem,
   entry: ResolvedSourceEntry
@@ -303,20 +496,12 @@ function attachBookMatches(
   }
 
   for (const cov of entry.items) {
-    const covNorm = normalizeKey(cov.title);
-    let matchedBook = item.seriesBooks.find((b) => {
-      const bNorm = normalizeKey(b.title);
-      return bNorm && (covNorm.includes(bNorm) || bNorm.includes(covNorm));
-    });
-
-    if (!matchedBook && cov.number !== undefined) {
-      matchedBook = item.seriesBooks.find((b) => b.seriesPosition === cov.number);
-    }
-
+    const matchedBook = findMatchingSeriesBook(cov, item);
     if (!matchedBook) continue;
+
     const bookKey = normalizeKey(matchedBook.title);
     const list = targetMap[bookKey] ?? [];
-    list.push({
+    const candidate: BookSourceMatch = {
       bookKey,
       bookTitle: matchedBook.title,
       sourceId: entry.sourceId,
@@ -331,7 +516,27 @@ function attachBookMatches(
       vpnProtected: cov.release.vpnProtected,
       release: cov.release,
       discoverItem: cov.discoverItem,
-    });
+    };
+
+    const existingIdx = list.findIndex((m) => m.sourceId === entry.sourceId);
+    if (existingIdx === -1) {
+      list.push(candidate);
+    } else {
+      const existing = list[existingIdx];
+      const existingScore = scoreBookRelease(
+        {
+          title: existing.discoverItem.title,
+          format: existing.format,
+          sizeMb: existing.sizeMb,
+          release: existing.release,
+        },
+        item
+      );
+      const newScore = scoreBookRelease(cov, item);
+      if (newScore > existingScore) {
+        list[existingIdx] = candidate;
+      }
+    }
     targetMap[bookKey] = list;
   }
 }
@@ -535,8 +740,8 @@ async function resolveDirectAdapterSource(
     };
   }
 
-  // For Books & eBooks: map each matched book/edition
-  const covItems: SourceCoverageItem[] = matched.map((r) => {
+  // For Books & eBooks: map each matched book/edition, keeping the best version per book for series
+  const rawCovItems: SourceCoverageItem[] = matched.map((r) => {
     const di = mapSourceResultToDiscoverItem(r, source);
     const parsed = parseSeriesTitle(r.title);
     return {
@@ -552,13 +757,22 @@ async function resolveDirectAdapterSource(
       discoverItem: di,
     };
   });
+  const covItems = dedupeSeriesBookItems(rawCovItems, item);
 
   const count = covItems.length;
+  const isSeries = isBookSeriesItem(item);
   const nums = covItems
     .map((c) => c.number)
     .filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
   const rangeSummary = formatNumberRanges(nums, 'books');
   const uniqueFormats = Array.from(new Set(covItems.map((c) => c.format))).join('/');
+  const unitLabel = isSeries
+    ? count === 1
+      ? 'Book'
+      : 'Books'
+    : count === 1
+      ? 'Edition'
+      : 'Editions';
 
   return {
     sourceId: source.id,
@@ -570,7 +784,7 @@ async function resolveDirectAdapterSource(
     itemCount: count,
     unit: 'books',
     rangeSummary,
-    coverageLabel: `${count} ${count === 1 ? 'Edition' : 'Editions'} (${uniqueFormats})${rangeSummary ? ` · ${rangeSummary}` : ''}`,
+    coverageLabel: `${count} ${unitLabel} (${uniqueFormats})${rangeSummary ? ` · ${rangeSummary}` : ''}`,
     bestFormat: covItems[0].format,
     items: covItems,
     bestRelease: covItems[0].release,
@@ -687,63 +901,74 @@ async function resolveProwlarrForTitle(item: DiscoverItem): Promise<ResolvedSour
   const matched = resp.data.filter((r) => r.title && titlesMatch(r.title, item));
   if (matched.length === 0) return null;
 
-  const covItems: SourceCoverageItem[] = matched.slice(0, 15).map((r, idx) => {
-    const rawTitle = r.title || item.title;
-    const lower = rawTitle.toLowerCase();
-    const format: FileFormat = lower.includes('m4b')
-      ? 'M4B'
-      : lower.includes('mp3')
-        ? 'MP3'
-        : lower.includes('cbz')
-          ? 'CBZ'
-          : lower.includes('pdf')
-            ? 'PDF'
-            : 'EPUB';
-    const sizeMb = r.size ? +(r.size / (1024 * 1024)).toFixed(1) : 4.0;
-    const sizeLabel = `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb} MB`;
-    const parsed = parseSeriesTitle(rawTitle);
-    const id = `prowlarr-${r.indexerId ?? 0}-${idx}`;
-    const rel: SourceReleaseOption = {
-      id: `rel-${id}`,
-      sourceId: `prowlarr-idx-${r.indexerId ?? 0}`,
-      sourceName: r.indexer || 'Prowlarr Torznab',
-      sourceTier: 'server',
-      format,
-      sizeLabel,
-      sizeMb,
-      seeds: r.seeders ?? 0,
-      peers: r.leechers ?? 0,
-      vpnProtected: true,
-      qualityNote: `Prowlarr · ${r.indexer || 'Torznab'}`,
-      downloadUrl: r.downloadUrl,
-      magnetUrl: r.magnetUrl,
-      guid: r.guid,
-      indexerId: r.indexerId,
-    };
-    return {
-      id,
-      title: parsed.cleanTitle || rawTitle,
-      number: parsed.number,
-      numberLabel: parsed.numberLabel,
-      format,
-      sizeLabel,
-      sizeMb,
-      release: rel,
-      discoverItem: {
-        ...item,
-        id,
-        title: parsed.cleanTitle || rawTitle,
+  const isSeries = isBookSeriesItem(item);
+  const rawCovItems: SourceCoverageItem[] = matched
+    .slice(0, isSeries ? 40 : 15)
+    .map((r, idx) => {
+      const rawTitle = r.title || item.title;
+      const lower = rawTitle.toLowerCase();
+      const format: FileFormat = lower.includes('m4b')
+        ? 'M4B'
+        : lower.includes('mp3')
+          ? 'MP3'
+          : lower.includes('cbz')
+            ? 'CBZ'
+            : lower.includes('pdf')
+              ? 'PDF'
+              : 'EPUB';
+      const sizeMb = r.size ? +(r.size / (1024 * 1024)).toFixed(1) : 4.0;
+      const sizeLabel = `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb} MB`;
+      const parsed = parseSeriesTitle(rawTitle);
+      const id = `prowlarr-${r.indexerId ?? 0}-${idx}`;
+      const rel: SourceReleaseOption = {
+        id: `rel-${id}`,
+        sourceId: `prowlarr-idx-${r.indexerId ?? 0}`,
+        sourceName: r.indexer || 'Prowlarr Torznab',
+        sourceTier: 'server',
         format,
         sizeLabel,
         sizeMb,
         seeds: r.seeders ?? 0,
-        sourceId: rel.sourceId,
-        sourceName: rel.sourceName,
-        sourceTier: 'server',
-        releases: [rel],
-      },
-    };
-  });
+        peers: r.leechers ?? 0,
+        vpnProtected: true,
+        qualityNote: `Prowlarr · ${r.indexer || 'Torznab'}`,
+        downloadUrl: r.downloadUrl,
+        magnetUrl: r.magnetUrl,
+        guid: r.guid,
+        indexerId: r.indexerId,
+      };
+      return {
+        id,
+        title: parsed.cleanTitle || rawTitle,
+        number: parsed.number,
+        numberLabel: parsed.numberLabel,
+        format,
+        sizeLabel,
+        sizeMb,
+        release: rel,
+        discoverItem: {
+          ...item,
+          id,
+          title: parsed.cleanTitle || rawTitle,
+          format,
+          sizeLabel,
+          sizeMb,
+          seeds: r.seeders ?? 0,
+          sourceId: rel.sourceId,
+          sourceName: rel.sourceName,
+          sourceTier: 'server',
+          releases: [rel],
+        },
+      };
+    });
+  const covItems = dedupeSeriesBookItems(rawCovItems, item).slice(0, isSeries ? 40 : 15);
+  const prowlarrUnit = isSeries
+    ? covItems.length === 1
+      ? 'Book'
+      : 'Books'
+    : covItems.length === 1
+      ? 'Release'
+      : 'Releases';
 
   return {
     sourceId: 'prowlarr-server',
@@ -752,7 +977,7 @@ async function resolveProwlarrForTitle(item: DiscoverItem): Promise<ResolvedSour
     protocolBadge: 'VPN Torrent',
     itemCount: covItems.length,
     unit: 'books',
-    coverageLabel: `${covItems.length} ${covItems.length === 1 ? 'Release' : 'Releases'} · VPN Torrent`,
+    coverageLabel: `${covItems.length} ${prowlarrUnit} · VPN Torrent`,
     bestFormat: covItems[0].format,
     items: covItems,
     bestRelease: covItems[0].release,
@@ -763,83 +988,105 @@ async function resolveProwlarrForTitle(item: DiscoverItem): Promise<ResolvedSour
 
 async function resolveShelfmarkForTitle(item: DiscoverItem): Promise<ResolvedSourceEntry | null> {
   const started = performance.now();
+  const isAudioItem = item.kind === 'audiobook';
   const rawList = await queryShelfmark(item.title, companionProxy, {
     author: item.author,
     resolveReleases: true,
+    contentType: isAudioItem ? 'audiobook' : 'ebook',
   });
 
   const matched = rawList.filter((r) => titlesMatch(String(r.title ?? ''), item));
   if (matched.length === 0) return null;
 
-  const isAudioItem = item.kind === 'audiobook';
-  const covItems: SourceCoverageItem[] = matched.slice(0, 12).map((r, idx) => {
-    const rawId = String(r.id ?? r.md5 ?? r.source_id ?? idx);
-    const title = String(r.title ?? item.title);
-    const parsed = parseSeriesTitle(title);
-    const fmtRaw = String(r.format ?? r.extension ?? '').toUpperCase();
-    const isAudio =
-      isAudioItem ||
-      fmtRaw === 'M4B' ||
-      fmtRaw === 'MP3' ||
-      fmtRaw === 'M4A' ||
-      String(r.content_type ?? r.media_type ?? '').toLowerCase().includes('audio');
-    const format: FileFormat =
-      fmtRaw === 'M4B'
-        ? 'M4B'
-        : fmtRaw === 'MP3' || fmtRaw === 'M4A'
-          ? 'MP3'
-          : fmtRaw === 'PDF'
-            ? 'PDF'
-            : fmtRaw === 'CBZ'
-              ? 'CBZ'
-              : isAudio
-                ? 'M4B'
-                : 'EPUB';
-    const rawSize = r.size;
-    let sizeMb = isAudio ? 240 : 3.2;
-    let sizeLabel = isAudio ? '240 MB' : '3.2 MB';
-    if (typeof rawSize === 'number' && rawSize > 0) {
-      sizeMb = +(rawSize / (1024 * 1024)).toFixed(1);
-      sizeLabel = `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb} MB`;
-    } else if (typeof rawSize === 'string' && rawSize.trim()) {
-      sizeLabel = rawSize.trim();
-    }
-    const id = `shelfmark-${rawId}`;
-    const rel: SourceReleaseOption = {
-      id: `rel-${id}`,
-      sourceId: 'shelfmark-server',
-      sourceName: 'Shelfmark (Home Server)',
-      sourceTier: 'server',
-      format,
-      sizeLabel,
-      sizeMb,
-      vpnProtected: true,
-      qualityNote: String(r.source ?? r.publisher ?? 'Shelfmark Home Server'),
-      shelfmarkId: rawId,
-    };
-    return {
-      id,
-      title,
-      number: parsed.number,
-      numberLabel: parsed.numberLabel,
-      format,
-      sizeLabel,
-      sizeMb,
-      release: rel,
-      discoverItem: {
-        ...item,
-        id,
-        title,
+  const isSeries = isBookSeriesItem(item);
+  const rawCovItems: SourceCoverageItem[] = matched
+    .slice(0, isSeries ? 40 : 20)
+    .map((r, idx) => {
+      const rawId = String(r.id ?? r.md5 ?? r.source_id ?? idx);
+      const shelfmarkSource = typeof r.source === 'string' && r.source.trim() ? r.source.trim() : undefined;
+      const shelfmarkSourceId =
+        typeof r.source_id === 'string' && r.source_id.trim() ? r.source_id.trim() : undefined;
+      const shelfmarkProvider =
+        typeof r.provider === 'string' && r.provider.trim() ? r.provider.trim() : undefined;
+      const title = String(r.title ?? item.title);
+      const parsed = parseSeriesTitle(title);
+      const fmtRaw = String(r.format ?? r.extension ?? '').toUpperCase();
+      const isAudio =
+        isAudioItem ||
+        fmtRaw === 'M4B' ||
+        fmtRaw === 'MP3' ||
+        fmtRaw === 'M4A' ||
+        String(r.content_type ?? r.media_type ?? '').toLowerCase().includes('audio');
+      const format: FileFormat =
+        fmtRaw === 'M4B'
+          ? 'M4B'
+          : fmtRaw === 'MP3' || fmtRaw === 'M4A'
+            ? 'MP3'
+            : fmtRaw === 'PDF'
+              ? 'PDF'
+              : fmtRaw === 'CBZ'
+                ? 'CBZ'
+                : isAudio
+                  ? 'M4B'
+                  : 'EPUB';
+      const rawSize = r.size;
+      let sizeMb = isAudio ? 240 : 3.2;
+      let sizeLabel = isAudio ? '240 MB' : '3.2 MB';
+      if (typeof rawSize === 'number' && rawSize > 0) {
+        sizeMb = +(rawSize / (1024 * 1024)).toFixed(1);
+        sizeLabel = `${sizeMb >= 10 ? Math.round(sizeMb) : sizeMb} MB`;
+      } else if (typeof rawSize === 'string' && rawSize.trim()) {
+        sizeLabel = rawSize.trim();
+      }
+      const id = `shelfmark-${rawId}`;
+      const rel: SourceReleaseOption = {
+        id: `rel-${id}`,
         sourceId: 'shelfmark-server',
         sourceName: 'Shelfmark (Home Server)',
         sourceTier: 'server',
         format,
         sizeLabel,
         sizeMb,
-        releases: [rel],
-      },
-    };
-  });
+        vpnProtected: true,
+        qualityNote: String(r.source ?? r.publisher ?? 'Shelfmark Home Server'),
+        downloadUrl: typeof r.download_url === 'string' ? r.download_url : undefined,
+        shelfmarkId: rawId,
+        shelfmarkSource,
+        shelfmarkSourceId,
+        shelfmarkProvider,
+        shelfmarkPayload: r,
+      };
+      return {
+        id,
+        title,
+        number: parsed.number,
+        numberLabel: parsed.numberLabel,
+        format,
+        sizeLabel,
+        sizeMb,
+        release: rel,
+        discoverItem: {
+          ...item,
+          id,
+          title,
+          sourceId: 'shelfmark-server',
+          sourceName: 'Shelfmark (Home Server)',
+          sourceTier: 'server',
+          format,
+          sizeLabel,
+          sizeMb,
+          releases: [rel],
+        },
+      };
+    });
+  const covItems = dedupeSeriesBookItems(rawCovItems, item).slice(0, isSeries ? 40 : 12);
+  const shelfmarkUnit = isSeries
+    ? covItems.length === 1
+      ? 'Book'
+      : 'Books'
+    : covItems.length === 1
+      ? 'Release'
+      : 'Releases';
 
   return {
     sourceId: 'shelfmark-server',
@@ -848,7 +1095,7 @@ async function resolveShelfmarkForTitle(item: DiscoverItem): Promise<ResolvedSou
     protocolBadge: 'Home Server',
     itemCount: covItems.length,
     unit: 'books',
-    coverageLabel: `${covItems.length} ${covItems.length === 1 ? 'Release' : 'Releases'} · Shelfmark`,
+    coverageLabel: `${covItems.length} ${shelfmarkUnit} · Shelfmark`,
     bestFormat: covItems[0].format,
     items: covItems,
     bestRelease: covItems[0].release,

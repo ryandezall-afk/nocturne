@@ -425,7 +425,7 @@ export async function directServiceFetch<T = unknown>(
         headers,
         body: bodyPayload,
       },
-      options.timeoutMs ?? 8000
+      options.timeoutMs ?? 25000
     );
     const contentType = res.headers.get('content-type') || '';
     let data: unknown = null;

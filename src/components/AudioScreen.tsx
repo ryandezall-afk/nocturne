@@ -338,7 +338,10 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                           <BookCover
                             theme={book.coverTheme}
                             title={book.title}
+                            author={book.author}
                             imageUrl={book.coverImageUrl}
+                            kind="audiobook"
+                            enableFallbackLookup
                             compact
                             className="w-full h-full"
                           />
@@ -429,6 +432,8 @@ export const AudioScreen: React.FC<AudioScreenProps> = ({
                               title={book.title}
                               author={book.author}
                               imageUrl={book.coverImageUrl}
+                              kind="audiobook"
+                              enableFallbackLookup
                               compact
                               className="w-full h-full"
                             />

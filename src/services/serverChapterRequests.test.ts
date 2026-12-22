@@ -90,5 +90,12 @@ describe('serverChapterRequests', () => {
       resolveActiveDownloaderForMedia(state, 'book', 'readarr-server').id,
       'readarr'
     );
+
+    // Home Server auto-provisioned services (no direct manual URL) resolve properly
+    const emptyState = createDefaultServerServicesState();
+    const homeIds = new Set(['shelfmark', 'suwayomi']);
+    assert.equal(resolveActiveDownloaderForMedia(emptyState, 'manga', undefined, homeIds).id, 'suwayomi');
+    assert.equal(resolveActiveDownloaderForMedia(emptyState, 'book', undefined, homeIds).id, 'shelfmark');
+    assert.equal(resolveActiveDownloaderForMedia(emptyState, 'audiobook', undefined, homeIds).id, 'shelfmark');
   });
 });

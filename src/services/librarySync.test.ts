@@ -1,18 +1,23 @@
-import { describe, it } from 'node:test';
+import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DiscoverItem, SearchSource, SourceReleaseOption } from '../types/nocturne';
 import type { NocturneLibraryItem } from '@pos/ecosystem-core';
 import { mapSourceResultToDiscoverItem } from './directSearch';
 import {
+  clearAllDeletedLibraryTombstonesForTests,
+  clearDeletedLibraryTombstone,
   cloudRowToLibraryBook,
   createStreamLibraryBook,
+  dedupeLibraryBooks,
   deleteLibraryItemCompletely,
   isBookOffline,
+  isLibraryBookDeletedTombstone,
   libraryBookToCloudInput,
   mergeLibraryWithCloud,
   removeBookFromLibraryState,
   toggleBookToOffline,
   toggleBookToOnline,
+  upsertLibraryBook,
 } from './librarySync';
 
 const sampleRelease: SourceReleaseOption = {
@@ -182,6 +187,10 @@ describe('librarySync Cloud Library merge & restore', () => {
 });
 
 describe('librarySync Delete from Library cleanup', () => {
+  beforeEach(() => {
+    clearAllDeletedLibraryTombstonesForTests();
+  });
+
   it('removes item from library state and deletes local vault + cloud when signed in', async () => {
     const bookA = toggleBookToOffline(createStreamLibraryBook(sampleDiscover, sampleRelease));
     const bookB = createStreamLibraryBook(
@@ -205,8 +214,10 @@ describe('librarySync Delete from Library cleanup', () => {
     assert.equal(res.removedBook?.id, bookA.id);
     assert.equal(res.updatedLibrary.length, 1);
     assert.equal(res.updatedLibrary[0].id, bookB.id);
-    assert.deepEqual(vaultDeletedIds, [bookA.id]);
-    assert.deepEqual(cloudDeletedIds, [bookA.id]);
+    assert.ok(vaultDeletedIds.includes(bookA.id));
+    assert.ok(vaultDeletedIds.includes(`vault-${bookA.id}`));
+    assert.ok(cloudDeletedIds.includes(bookA.id));
+    assert.equal(isLibraryBookDeletedTombstone(bookA), true);
     assert.equal(res.vaultDeleted, true);
     assert.equal(res.cloudDeleted, true);
   });
@@ -231,10 +242,117 @@ describe('librarySync Delete from Library cleanup', () => {
     });
 
     assert.equal(res.updatedLibrary.length, 0);
-    assert.deepEqual(vaultDeletedIds, [bookA.id]);
+    assert.ok(vaultDeletedIds.includes(bookA.id));
     assert.deepEqual(cloudDeletedIds, []);
     assert.equal(res.vaultDeleted, true);
     assert.equal(res.cloudDeleted, false);
+  });
+
+  it('prevents deleted items from being resurrected by cloud sync until explicitly re-added', async () => {
+    const bookA = createStreamLibraryBook(sampleDiscover, sampleRelease);
+    await deleteLibraryItemCompletely([bookA], bookA.id, {
+      isSignedIn: false,
+      deleteLocalVault: async () => {},
+    });
+
+    const cloudRow: NocturneLibraryItem = {
+      id: 'uuid-deleted',
+      user_id: 'user-1',
+      item_key: bookA.id,
+      title: bookA.title,
+      author: bookA.author,
+      cover_url: bookA.coverImageUrl ?? null,
+      media_type: 'book',
+      format: 'EPUB',
+      source_id: 'standard-ebooks',
+      source_url: bookA.sourceUrl ?? null,
+      series_id: null,
+      metadata: {},
+      added_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-02T00:00:00.000Z',
+    };
+
+    const afterSync = mergeLibraryWithCloud([], [cloudRow]);
+    assert.equal(afterSync.length, 0);
+
+    clearDeletedLibraryTombstone(bookA);
+    const afterReAdd = mergeLibraryWithCloud([], [cloudRow]);
+    assert.equal(afterReAdd.length, 1);
+  });
+});
+
+describe('librarySync cross-source deduplication', () => {
+  it('merges additions from multiple sources into one single card without duplicating', () => {
+    const fromOpenLibrary = createStreamLibraryBook(
+      {
+        ...sampleDiscover,
+        id: 'ol-dune',
+        sourceId: 'openlibrary',
+        sourceName: 'Open Library',
+        coverImageUrl: 'https://covers.openlibrary.org/b/id/999-L.jpg',
+      },
+      { ...sampleRelease, sourceId: 'openlibrary', sourceName: 'Open Library' }
+    );
+    const fromGutenberg = {
+      ...createStreamLibraryBook(
+        {
+          ...sampleDiscover,
+          id: 'gutenberg-dune',
+          title: 'Dune (Unabridged)',
+          sourceId: 'gutenberg',
+          sourceName: 'Project Gutenberg',
+          coverImageUrl: undefined,
+        },
+        { ...sampleRelease, sourceId: 'gutenberg', sourceName: 'Project Gutenberg' }
+      ),
+      progress: 40,
+      cachedLocally: true,
+      storageMode: 'offline' as const,
+      location: 'local' as const,
+    };
+
+    const first = upsertLibraryBook([], fromOpenLibrary);
+    assert.equal(first.updatedLibrary.length, 1);
+    assert.equal(first.merged, false);
+
+    const second = upsertLibraryBook(first.updatedLibrary, fromGutenberg);
+    assert.equal(second.updatedLibrary.length, 1);
+    assert.equal(second.merged, true);
+    assert.equal(second.savedBook.coverImageUrl, 'https://covers.openlibrary.org/b/id/999-L.jpg');
+    assert.equal(second.savedBook.progress, 40);
+    assert.equal(second.savedBook.cachedLocally, true);
+
+    // Distinct media kind (audiobook vs ebook) stays separate
+    const audioDune = createStreamLibraryBook(
+      {
+        ...sampleDiscover,
+        id: 'lv-dune-audio',
+        kind: 'audiobook',
+        format: 'M4B',
+      },
+      { ...sampleRelease, format: 'M4B' }
+    );
+    const third = upsertLibraryBook(second.updatedLibrary, audioDune);
+    assert.equal(third.updatedLibrary.length, 2);
+
+    // dedupeLibraryBooks collapses alias matches too
+    const mangaA = createStreamLibraryBook({
+      ...sampleDiscover,
+      id: 'md-solo',
+      title: 'Solo Leveling',
+      kind: 'manga',
+      format: 'CBZ',
+      aliases: ['Ore dake Level Up na Ken'],
+    });
+    const mangaB = createStreamLibraryBook({
+      ...sampleDiscover,
+      id: 'wc-solo',
+      title: 'Ore dake Level Up na Ken',
+      kind: 'manga',
+      format: 'CBZ',
+    });
+    const deduped = dedupeLibraryBooks([mangaA, mangaB]);
+    assert.equal(deduped.length, 1);
   });
 });
 

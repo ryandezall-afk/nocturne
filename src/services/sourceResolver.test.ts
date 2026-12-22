@@ -8,7 +8,9 @@ import type {
   SourceReleaseOption,
 } from '../types/nocturne';
 import {
+  attachBookMatches,
   classifySourceItems,
+  dedupeSeriesBookItems,
   evaluateResolvedSources,
   pickSmartSource,
   sortResolvedSources,
@@ -497,4 +499,187 @@ test('evaluateResolvedSources respects fast-direct connected preference over ser
 
   const pick = pickSmartSource(entries, fastDirectRules, true, 'book');
   assert.equal(pick?.sourceId, 'direct-epub');
+});
+
+function makeBookCoverageItem(
+  id: string,
+  title: string,
+  format: 'EPUB' | 'PDF' | 'M4B' | 'MP3',
+  sizeMb: number,
+  opts: { number?: number; sourceId?: string; seeds?: number } = {}
+): SourceCoverageItem {
+  const sourceId = opts.sourceId ?? 'shelfmark-server';
+  const release: SourceReleaseOption = {
+    id: `rel-${id}`,
+    sourceId,
+    sourceName: sourceId === 'shelfmark-server' ? 'Shelfmark (Home Server)' : sourceId,
+    sourceTier: 'server',
+    format,
+    sizeLabel: `${sizeMb} MB`,
+    sizeMb,
+    seeds: opts.seeds,
+    shelfmarkId: sourceId === 'shelfmark-server' ? id : undefined,
+  };
+  const discoverItem: DiscoverItem = {
+    id,
+    title,
+    author: 'Frank Herbert',
+    kind: format === 'M4B' || format === 'MP3' ? 'audiobook' : 'book',
+    format,
+    sizeLabel: `${sizeMb} MB`,
+    sizeMb,
+    sourceId,
+    sourceName: release.sourceName,
+    sourceTier: 'server',
+    sourcesCount: 1,
+    seeds: opts.seeds ?? 0,
+    coverTheme: 'dune',
+    synopsis: 'Test',
+    year: 1965,
+    releases: [release],
+  };
+  return {
+    id,
+    title,
+    number: opts.number,
+    format,
+    sizeLabel: `${sizeMb} MB`,
+    sizeMb,
+    release,
+    discoverItem,
+  };
+}
+
+test('dedupeSeriesBookItems sorts single-book alternate releases best-first without collapsing alternates', () => {
+  const singleBook: DiscoverItem = {
+    id: 'dune-1',
+    title: 'Dune',
+    author: 'Frank Herbert',
+    kind: 'book',
+    format: 'EPUB',
+    sizeLabel: '2 MB',
+    sizeMb: 2,
+    sourceId: 'shelfmark-server',
+    sourceName: 'Shelfmark (Home Server)',
+    sourceTier: 'server',
+    sourcesCount: 1,
+    seeds: 0,
+    coverTheme: 'dune',
+    synopsis: 'Test',
+    year: 1965,
+    releases: [],
+  };
+
+  const raw = [
+    makeBookCoverageItem('sm-summary', 'Summary of Dune', 'EPUB', 0.5),
+    makeBookCoverageItem('sm-pdf', 'Dune', 'PDF', 18),
+    makeBookCoverageItem('sm-epub', 'Dune', 'EPUB', 2.4),
+  ];
+
+  const ranked = dedupeSeriesBookItems(raw, singleBook);
+  assert.equal(ranked.length, 3);
+  assert.deepEqual(
+    ranked.map((r) => r.id),
+    ['sm-epub', 'sm-pdf', 'sm-summary']
+  );
+});
+
+test('dedupeSeriesBookItems collapses multiple versions per book in a book series to the single best version of each book', () => {
+  const duneSeries: DiscoverItem = {
+    id: 'dune-series',
+    title: 'Dune Chronicles',
+    author: 'Frank Herbert',
+    kind: 'series',
+    format: 'EPUB',
+    sizeLabel: '6 MB',
+    sizeMb: 6,
+    sourceId: 'shelfmark-server',
+    sourceName: 'Shelfmark (Home Server)',
+    sourceTier: 'server',
+    sourcesCount: 1,
+    seeds: 0,
+    coverTheme: 'dune',
+    synopsis: 'Test',
+    year: 1965,
+    releases: [],
+    seriesBooks: [
+      { id: 'b1', title: 'Dune', author: 'Frank Herbert', seriesPosition: 1 },
+      { id: 'b2', title: 'Dune Messiah', author: 'Frank Herbert', seriesPosition: 2 },
+      { id: 'b3', title: 'Children of Dune', author: 'Frank Herbert', seriesPosition: 3 },
+    ],
+  };
+
+  const raw = [
+    makeBookCoverageItem('b2-pdf', 'Dune Messiah', 'PDF', 14),
+    makeBookCoverageItem('b1-pdf', 'Dune', 'PDF', 22),
+    makeBookCoverageItem('b1-summary', 'Study Guide: Dune', 'EPUB', 0.4),
+    makeBookCoverageItem('b1-epub', 'Dune (Retail)', 'EPUB', 2.8),
+    makeBookCoverageItem('b2-epub', 'Dune Messiah', 'EPUB', 1.9),
+    makeBookCoverageItem('b3-epub', 'Children of Dune', 'EPUB', 2.5),
+    makeBookCoverageItem('b3-tiny', 'Children of Dune', 'EPUB', 0.05),
+  ];
+
+  const deduped = dedupeSeriesBookItems(raw, duneSeries);
+  assert.deepEqual(
+    deduped.map((r) => r.id),
+    ['b1-epub', 'b2-epub', 'b3-epub']
+  );
+  assert.deepEqual(
+    deduped.map((r) => r.number),
+    [1, 2, 3]
+  );
+});
+
+test('attachBookMatches keeps only the single best version per source for each book in a series', () => {
+  const duneSeries: DiscoverItem = {
+    id: 'dune-series',
+    title: 'Dune Chronicles',
+    author: 'Frank Herbert',
+    kind: 'series',
+    format: 'EPUB',
+    sizeLabel: '6 MB',
+    sizeMb: 6,
+    sourceId: 'shelfmark-server',
+    sourceName: 'Shelfmark (Home Server)',
+    sourceTier: 'server',
+    sourcesCount: 1,
+    seeds: 0,
+    coverTheme: 'dune',
+    synopsis: 'Test',
+    year: 1965,
+    releases: [],
+    seriesBooks: [
+      { id: 'b1', title: 'Dune', author: 'Frank Herbert', seriesPosition: 1 },
+      { id: 'b2', title: 'Dune Messiah', author: 'Frank Herbert', seriesPosition: 2 },
+    ],
+  };
+
+  const items = [
+    makeBookCoverageItem('b1-pdf', 'Dune', 'PDF', 20),
+    makeBookCoverageItem('b1-epub', 'Dune', 'EPUB', 2.5),
+    makeBookCoverageItem('b2-epub', 'Dune Messiah', 'EPUB', 1.8),
+  ];
+
+  const entry: ResolvedSourceEntry = {
+    sourceId: 'shelfmark-server',
+    sourceName: 'Shelfmark (Home Server)',
+    sourceTier: 'server',
+    protocolBadge: 'Home Server',
+    itemCount: items.length,
+    unit: 'books',
+    coverageLabel: '3 Releases · Shelfmark',
+    bestFormat: 'EPUB',
+    items,
+    bestRelease: items[1].release,
+    chaptersLoaded: true,
+    latencyMs: 100,
+  };
+
+  const map: Record<string, import('../types/nocturne').BookSourceMatch[]> = {};
+  attachBookMatches(map, duneSeries, entry);
+
+  assert.equal(map['dune']?.length, 1);
+  assert.equal(map['dune']?.[0].release.id, 'rel-b1-epub');
+  assert.equal(map['dune messiah']?.length, 1);
+  assert.equal(map['dune messiah']?.[0].release.id, 'rel-b2-epub');
 });

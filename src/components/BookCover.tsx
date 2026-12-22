@@ -116,12 +116,14 @@ export const BookCover: React.FC<BookCoverProps> = ({
   const palette = COVER_PALETTES[theme] || COVER_PALETTES.expanse;
   const [resolvedUrl, setResolvedUrl] = useState<string | undefined>(imageUrl);
   const [triedBlobFallback, setTriedBlobFallback] = useState(false);
+  const [triedMetadataFallback, setTriedMetadataFallback] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
 
   // Sync whenever parent supplies a new or inherited cover URL
   useEffect(() => {
     setResolvedUrl(imageUrl);
     setTriedBlobFallback(false);
+    setTriedMetadataFallback(false);
     setImgFailed(false);
   }, [imageUrl]);
 
@@ -147,6 +149,29 @@ export const BookCover: React.FC<BookCoverProps> = ({
       void fetchCoverAsBlobUrl(resolvedUrl).then((blobUrl) => {
         if (blobUrl) {
           setResolvedUrl(blobUrl);
+        } else if (enableFallbackLookup && !triedMetadataFallback && title) {
+          setTriedMetadataFallback(true);
+          void lookupFallbackCover(title, author, kind).then((found) => {
+            if (found && found !== resolvedUrl) {
+              setResolvedUrl(found);
+              setImgFailed(false);
+            } else {
+              setImgFailed(true);
+            }
+          });
+        } else {
+          setImgFailed(true);
+        }
+      });
+      return;
+    }
+    if (enableFallbackLookup && !triedMetadataFallback && title) {
+      setTriedMetadataFallback(true);
+      void lookupFallbackCover(title, author, kind).then((found) => {
+        if (found && found !== resolvedUrl) {
+          setResolvedUrl(found);
+          setTriedBlobFallback(false);
+          setImgFailed(false);
         } else {
           setImgFailed(true);
         }

@@ -4,12 +4,424 @@ import type {
   DiscoverItem,
   FileFormat,
   LibraryBook,
+  MediaKind,
+  SeriesChapterEntry,
   SourceReleaseOption,
 } from '../types/nocturne';
 import type {
   NocturneLibraryItem,
   UpsertNocturneLibraryItemInput,
 } from '@pos/ecosystem-core';
+
+const DELETED_LIBRARY_TOMBSTONES_KEY = 'nocturne_deleted_library_keys_v1';
+const inMemoryDeletedKeys = new Set<string>();
+
+function hasLocalStorage(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function';
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeLibraryTitleKey(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function normalizeLibraryKindGroup(kind?: MediaKind): 'audiobook' | 'manga' | 'book' {
+  if (kind === 'audiobook') return 'audiobook';
+  if (kind === 'manga') return 'manga';
+  return 'book';
+}
+
+export function buildCanonicalLibraryKey(title: string, kind?: MediaKind): string {
+  return `${normalizeLibraryKindGroup(kind)}::${normalizeLibraryTitleKey(title)}`;
+}
+
+function getAllNormalizedTitles(book: Pick<LibraryBook, 'title' | 'aliases'>): Set<string> {
+  const set = new Set<string>();
+  const primary = normalizeLibraryTitleKey(book.title || '');
+  if (primary) set.add(primary);
+  for (const alias of book.aliases ?? []) {
+    const norm = normalizeLibraryTitleKey(alias);
+    if (norm) set.add(norm);
+  }
+  return set;
+}
+
+function stripVaultPrefix(id: string): string {
+  return id.startsWith('vault-') ? id.slice('vault-'.length) : id;
+}
+
+/**
+ * Returns true if two LibraryBooks represent the same work across any sources
+ * (matching by ID, vault-ID, server/MangaDex external IDs, or normalized title/aliases
+ * within the same media family).
+ */
+export function areSameLibraryBook(
+  a: Pick<
+    LibraryBook,
+    'id' | 'title' | 'kind' | 'aliases' | 'mangadexMangaId' | 'kavitaSeriesId' | 'komgaSeriesId' | 'audiobookshelfItemId'
+  >,
+  b: Pick<
+    LibraryBook,
+    'id' | 'title' | 'kind' | 'aliases' | 'mangadexMangaId' | 'kavitaSeriesId' | 'komgaSeriesId' | 'audiobookshelfItemId'
+  >
+): boolean {
+  if (a.id === b.id) return true;
+  if (stripVaultPrefix(a.id) === stripVaultPrefix(b.id)) return true;
+  if (a.mangadexMangaId && b.mangadexMangaId && a.mangadexMangaId === b.mangadexMangaId) {
+    return true;
+  }
+  if (a.kavitaSeriesId && b.kavitaSeriesId && a.kavitaSeriesId === b.kavitaSeriesId) {
+    return true;
+  }
+  if (a.komgaSeriesId && b.komgaSeriesId && a.komgaSeriesId === b.komgaSeriesId) {
+    return true;
+  }
+  if (
+    a.audiobookshelfItemId &&
+    b.audiobookshelfItemId &&
+    a.audiobookshelfItemId === b.audiobookshelfItemId
+  ) {
+    return true;
+  }
+
+  if (normalizeLibraryKindGroup(a.kind) !== normalizeLibraryKindGroup(b.kind)) {
+    return false;
+  }
+
+  const titlesA = getAllNormalizedTitles(a);
+  const titlesB = getAllNormalizedTitles(b);
+  for (const t of titlesA) {
+    if (titlesB.has(t)) return true;
+  }
+  return false;
+}
+
+function mergeSeriesChapterLists(
+  existing?: SeriesChapterEntry[],
+  incoming?: SeriesChapterEntry[]
+): SeriesChapterEntry[] | undefined {
+  if (!existing?.length && !incoming?.length) return undefined;
+  if (!existing?.length) return incoming;
+  if (!incoming?.length) return existing;
+
+  const byKey = new Map<string, SeriesChapterEntry>();
+  const keyFor = (ch: SeriesChapterEntry) =>
+    ch.chapterNumber !== undefined && Number.isFinite(ch.chapterNumber)
+      ? `num:${ch.chapterNumber}`
+      : `id:${ch.id}`;
+
+  for (const ch of existing) {
+    byKey.set(keyFor(ch), ch);
+  }
+  for (const ch of incoming) {
+    const k = keyFor(ch);
+    const prev = byKey.get(k);
+    if (!prev) {
+      byKey.set(k, ch);
+    } else {
+      byKey.set(k, {
+        ...ch,
+        ...prev,
+        offlineDownloaded: Boolean(prev.offlineDownloaded || ch.offlineDownloaded),
+        offlineSizeBytes: prev.offlineSizeBytes ?? ch.offlineSizeBytes,
+        url: prev.url || ch.url,
+        mangadexChapterId: prev.mangadexChapterId || ch.mangadexChapterId,
+      });
+    }
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    if (a.chapterNumber !== undefined && b.chapterNumber !== undefined) {
+      return a.chapterNumber - b.chapterNumber;
+    }
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function pickPreferredCoverUrl(existingUrl?: string, incomingUrl?: string): string | undefined {
+  const a = existingUrl?.trim() || '';
+  const b = incomingUrl?.trim() || '';
+  if (!a) return b || undefined;
+  if (!b) return a || undefined;
+  // Prefer high-res HTTPS catalog artwork over local/proxy or empty strings when existing is not HTTPS
+  const aIsHttp = /^https?:\/\//i.test(a);
+  const bIsHttp = /^https?:\/\//i.test(b);
+  if (!aIsHttp && bIsHttp) return b;
+  return a;
+}
+
+function isGenericSynopsis(text?: string): boolean {
+  if (!text || !text.trim()) return true;
+  return /^(streamed directly from|hosted on |synced from your|imported .+ file stored|managed by readarr|downloadable via)/i.test(
+    text.trim()
+  );
+}
+
+/**
+ * Merges an incoming LibraryBook (from another source, download, server sync, or cloud)
+ * into an existing LibraryBook card without creating a duplicate card.
+ */
+export function mergeLibraryBookEntries(
+  existing: LibraryBook,
+  incoming: LibraryBook
+): LibraryBook {
+  const bestProgress = Math.max(existing.progress ?? 0, incoming.progress ?? 0);
+  const bestSeconds =
+    existing.kind === 'audiobook'
+      ? Math.max(existing.currentSeconds ?? 0, incoming.currentSeconds ?? 0)
+      : existing.currentSeconds;
+  const statusLabel =
+    bestProgress >= 100
+      ? '100% DONE'
+      : bestProgress <= 0
+        ? 'NEW'
+        : existing.kind === 'audiobook'
+          ? `${bestProgress}% LISTENED`
+          : `${bestProgress}% READ`;
+
+  const anyOffline = isBookOffline(existing) || isBookOffline(incoming);
+  const hasServer =
+    existing.location === 'server' ||
+    existing.location === 'both' ||
+    incoming.location === 'server' ||
+    incoming.location === 'both';
+  const nextLocation: LibraryBook['location'] =
+    anyOffline && hasServer
+      ? 'both'
+      : anyOffline
+        ? 'local'
+        : hasServer
+          ? 'server'
+          : 'stream';
+
+  const mergedAliases = Array.from(
+    new Set([...(existing.aliases ?? []), ...(incoming.aliases ?? [])])
+  );
+  const mergedDownloadedIds = Array.from(
+    new Set([
+      ...(existing.downloadedChapterIds ?? []),
+      ...(incoming.downloadedChapterIds ?? []),
+    ])
+  );
+  const mergedChapters = mergeSeriesChapterLists(
+    existing.seriesChapters,
+    incoming.seriesChapters
+  );
+
+  const synopsis =
+    !isGenericSynopsis(existing.synopsis)
+      ? existing.synopsis
+      : !isGenericSynopsis(incoming.synopsis)
+        ? incoming.synopsis
+        : existing.synopsis || incoming.synopsis;
+
+  const mergedTotalChapters = Math.max(
+    existing.totalChapters ?? 0,
+    incoming.totalChapters ?? 0,
+    mergedChapters?.length ?? 0
+  );
+  const mergedOfficialTotal = Math.max(
+    existing.officialTotalChapters ?? 0,
+    incoming.officialTotalChapters ?? 0
+  );
+
+  return {
+    ...incoming,
+    ...existing,
+    id: existing.id,
+    coverImageUrl: pickPreferredCoverUrl(existing.coverImageUrl, incoming.coverImageUrl),
+    author:
+      existing.author && existing.author !== 'Unknown Author'
+        ? existing.author
+        : incoming.author || existing.author,
+    synopsis,
+    year: existing.year || incoming.year || 0,
+    aliases: mergedAliases.length > 0 ? mergedAliases : undefined,
+    sourceId: existing.sourceId || incoming.sourceId,
+    sourceUrl: existing.sourceUrl || incoming.sourceUrl,
+    streamUrl: existing.streamUrl || incoming.streamUrl,
+    primarySourceName: existing.primarySourceName || incoming.primarySourceName,
+    localFilePath: existing.localFilePath || incoming.localFilePath,
+    chapters: existing.chapters ?? incoming.chapters,
+    seriesChapters: mergedChapters,
+    downloadedChapterIds: mergedDownloadedIds.length > 0 ? mergedDownloadedIds : undefined,
+    totalChapters: mergedTotalChapters > 0 ? mergedTotalChapters : undefined,
+    officialTotalChapters: mergedOfficialTotal > 0 ? mergedOfficialTotal : undefined,
+    mangadexMangaId: existing.mangadexMangaId || incoming.mangadexMangaId,
+    mangadexChapterId: existing.mangadexChapterId || incoming.mangadexChapterId,
+    audioRssUrl: existing.audioRssUrl || incoming.audioRssUrl,
+    archiveIdentifier: existing.archiveIdentifier || incoming.archiveIdentifier,
+    komgaSeriesId: existing.komgaSeriesId || incoming.komgaSeriesId,
+    kavitaSeriesId: existing.kavitaSeriesId || incoming.kavitaSeriesId,
+    audiobookshelfItemId: existing.audiobookshelfItemId || incoming.audiobookshelfItemId,
+    audioChapters:
+      existing.audioChapters && existing.audioChapters.length > 0
+        ? existing.audioChapters
+        : incoming.audioChapters,
+    durationSeconds: existing.durationSeconds || incoming.durationSeconds,
+    durationLabel: existing.durationLabel || incoming.durationLabel,
+    progress: bestProgress,
+    currentSeconds: bestSeconds,
+    currentChapter: Math.max(existing.currentChapter ?? 1, incoming.currentChapter ?? 1),
+    statusLabel,
+    chapterProgress:
+      existing.chapterProgress || incoming.chapterProgress
+        ? { ...(incoming.chapterProgress ?? {}), ...(existing.chapterProgress ?? {}) }
+        : undefined,
+    lastReadChapterId: existing.lastReadChapterId || incoming.lastReadChapterId,
+    lastReadChapterTitle: existing.lastReadChapterTitle || incoming.lastReadChapterTitle,
+    lastReadChapterUrl: existing.lastReadChapterUrl || incoming.lastReadChapterUrl,
+    serverRequestedChapterIds: Array.from(
+      new Set([
+        ...(existing.serverRequestedChapterIds ?? []),
+        ...(incoming.serverRequestedChapterIds ?? []),
+      ])
+    ),
+    serverRequestedCount: Math.max(
+      existing.serverRequestedCount ?? 0,
+      incoming.serverRequestedCount ?? 0
+    ) || undefined,
+    serverTotalChapters: Math.max(
+      existing.serverTotalChapters ?? 0,
+      incoming.serverTotalChapters ?? 0
+    ) || undefined,
+    serverBackendId: existing.serverBackendId || incoming.serverBackendId,
+    serverMangaId: existing.serverMangaId || incoming.serverMangaId,
+    cachedLocally: anyOffline,
+    storageMode: anyOffline ? 'offline' : 'stream',
+    location: nextLocation,
+    lastOpenedAt: Math.max(existing.lastOpenedAt ?? 0, incoming.lastOpenedAt ?? 0) || Date.now(),
+    updatedAt: Date.now(),
+  };
+}
+
+/**
+ * Inserts a LibraryBook or merges it into an existing matching card so multi-source
+ * additions never create duplicate cards in Library.
+ */
+export function upsertLibraryBook(
+  library: LibraryBook[],
+  incoming: LibraryBook
+): { updatedLibrary: LibraryBook[]; savedBook: LibraryBook; merged: boolean } {
+  const idx = library.findIndex((b) => areSameLibraryBook(b, incoming));
+  if (idx >= 0) {
+    const mergedBook = mergeLibraryBookEntries(library[idx], incoming);
+    const next = [...library];
+    next[idx] = mergedBook;
+    return { updatedLibrary: next, savedBook: mergedBook, merged: true };
+  }
+  return {
+    updatedLibrary: [incoming, ...library],
+    savedBook: incoming,
+    merged: false,
+  };
+}
+
+/**
+ * Collapses any duplicate cards across local, vault, cloud, and server sources.
+ */
+export function dedupeLibraryBooks(books: LibraryBook[]): LibraryBook[] {
+  const result: LibraryBook[] = [];
+  for (const book of books) {
+    const idx = result.findIndex((existing) => areSameLibraryBook(existing, book));
+    if (idx >= 0) {
+      result[idx] = mergeLibraryBookEntries(result[idx], book);
+    } else {
+      result.push(book);
+    }
+  }
+  return result;
+}
+
+export function loadDeletedLibraryKeys(): Set<string> {
+  const combined = new Set<string>(inMemoryDeletedKeys);
+  if (!hasLocalStorage()) return combined;
+  try {
+    const raw = localStorage.getItem(DELETED_LIBRARY_TOMBSTONES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim()) {
+            combined.add(item);
+            inMemoryDeletedKeys.add(item);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return combined;
+}
+
+function saveDeletedLibraryKeys(keys: Set<string>): void {
+  inMemoryDeletedKeys.clear();
+  for (const k of keys) inMemoryDeletedKeys.add(k);
+  if (!hasLocalStorage()) return;
+  try {
+    localStorage.setItem(DELETED_LIBRARY_TOMBSTONES_KEY, JSON.stringify(Array.from(keys)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function recordDeletedLibraryTombstone(
+  book: Pick<LibraryBook, 'id' | 'title' | 'kind'>
+): void {
+  const keys = loadDeletedLibraryKeys();
+  keys.add(`id:${book.id}`);
+  keys.add(`id:${stripVaultPrefix(book.id)}`);
+  const canon = buildCanonicalLibraryKey(book.title, book.kind);
+  if (canon) keys.add(`canon:${canon}`);
+  saveDeletedLibraryKeys(keys);
+}
+
+export function clearDeletedLibraryTombstone(
+  book: Pick<LibraryBook, 'id' | 'title' | 'kind'>
+): void {
+  const keys = loadDeletedLibraryKeys();
+  let changed = false;
+  for (const candidate of [
+    `id:${book.id}`,
+    `id:${stripVaultPrefix(book.id)}`,
+    `canon:${buildCanonicalLibraryKey(book.title, book.kind)}`,
+  ]) {
+    if (keys.delete(candidate)) changed = true;
+  }
+  if (changed) saveDeletedLibraryKeys(keys);
+}
+
+export function isLibraryBookDeletedTombstone(
+  book: Pick<LibraryBook, 'id' | 'title' | 'kind'>
+): boolean {
+  const keys = loadDeletedLibraryKeys();
+  if (keys.size === 0) return false;
+  return (
+    keys.has(`id:${book.id}`) ||
+    keys.has(`id:${stripVaultPrefix(book.id)}`) ||
+    keys.has(`canon:${buildCanonicalLibraryKey(book.title, book.kind)}`)
+  );
+}
+
+export function clearAllDeletedLibraryTombstonesForTests(): void {
+  inMemoryDeletedKeys.clear();
+  if (hasLocalStorage()) {
+    try {
+      localStorage.removeItem(DELETED_LIBRARY_TOMBSTONES_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 const COVER_THEMES: CoverTheme[] = [
   'dune',
@@ -393,61 +805,22 @@ export function mergeLibraryWithCloud(
   localBooks: LibraryBook[],
   cloudItems: NocturneLibraryItem[]
 ): LibraryBook[] {
-  const byId = new Map<string, LibraryBook>();
-
-  for (const book of localBooks) {
-    byId.set(book.id, book);
-  }
+  const merged = dedupeLibraryBooks(localBooks);
 
   for (const row of cloudItems) {
     const cloudBook = cloudRowToLibraryBook(row);
-    const existing = byId.get(cloudBook.id);
-    if (!existing) {
-      byId.set(cloudBook.id, cloudBook);
+    if (isLibraryBookDeletedTombstone(cloudBook)) {
       continue;
     }
-
-    const bestProgress = Math.max(existing.progress ?? 0, cloudBook.progress ?? 0);
-    const bestSeconds =
-      existing.kind === 'audiobook'
-        ? Math.max(existing.currentSeconds ?? 0, cloudBook.currentSeconds ?? 0)
-        : existing.currentSeconds;
-    const statusLabel =
-      bestProgress >= 100
-        ? '100% DONE'
-        : bestProgress <= 0
-        ? 'NEW'
-        : existing.kind === 'audiobook'
-        ? `${bestProgress}% LISTENED`
-        : `${bestProgress}% READ`;
-
-    byId.set(cloudBook.id, {
-      ...cloudBook,
-      ...existing,
-      coverImageUrl: existing.coverImageUrl || cloudBook.coverImageUrl,
-      sourceUrl: existing.sourceUrl || cloudBook.sourceUrl,
-      streamUrl: existing.streamUrl || cloudBook.streamUrl,
-      mangadexMangaId: existing.mangadexMangaId || cloudBook.mangadexMangaId,
-      mangadexChapterId: existing.mangadexChapterId || cloudBook.mangadexChapterId,
-      audioRssUrl: existing.audioRssUrl || cloudBook.audioRssUrl,
-      archiveIdentifier: existing.archiveIdentifier || cloudBook.archiveIdentifier,
-      progress: bestProgress,
-      currentSeconds: bestSeconds,
-      statusLabel,
-      chapterProgress:
-        existing.chapterProgress || cloudBook.chapterProgress
-          ? { ...(cloudBook.chapterProgress ?? {}), ...(existing.chapterProgress ?? {}) }
-          : undefined,
-      lastReadChapterId: existing.lastReadChapterId || cloudBook.lastReadChapterId,
-      lastReadChapterTitle: existing.lastReadChapterTitle || cloudBook.lastReadChapterTitle,
-      lastReadChapterUrl: existing.lastReadChapterUrl || cloudBook.lastReadChapterUrl,
-      cachedLocally: existing.cachedLocally,
-      storageMode: existing.cachedLocally ? 'offline' : existing.storageMode ?? 'stream',
-      location: existing.location,
-    });
+    const idx = merged.findIndex((existing) => areSameLibraryBook(existing, cloudBook));
+    if (idx < 0) {
+      merged.push(cloudBook);
+      continue;
+    }
+    merged[idx] = mergeLibraryBookEntries(merged[idx], cloudBook);
   }
 
-  return Array.from(byId.values()).sort(
+  return merged.sort(
     (a, b) => (b.lastOpenedAt || b.updatedAt || 0) - (a.lastOpenedAt || a.updatedAt || 0)
   );
 }
@@ -494,19 +867,31 @@ export async function deleteLibraryItemCompletely(
   let vaultDeleted = false;
   let cloudDeleted = false;
 
-  try {
-    await deps.deleteLocalVault(bookId);
-    vaultDeleted = true;
-  } catch {
-    // Best-effort local vault cleanup
+  if (removedBook) {
+    recordDeletedLibraryTombstone(removedBook);
+  }
+
+  const candidateIds = Array.from(
+    new Set([bookId, stripVaultPrefix(bookId), `vault-${stripVaultPrefix(bookId)}`])
+  );
+
+  for (const cid of candidateIds) {
+    try {
+      await deps.deleteLocalVault(cid);
+      vaultDeleted = true;
+    } catch {
+      // Best-effort local vault cleanup
+    }
   }
 
   if (deps.isSignedIn && deps.deleteCloudItem) {
-    try {
-      await deps.deleteCloudItem(bookId);
-      cloudDeleted = true;
-    } catch {
-      // Best-effort cloud cleanup; local removal still succeeds
+    for (const cid of candidateIds) {
+      try {
+        await deps.deleteCloudItem(cid);
+        cloudDeleted = true;
+      } catch {
+        // Best-effort cloud cleanup; local removal still succeeds
+      }
     }
   }
 

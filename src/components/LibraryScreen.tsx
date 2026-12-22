@@ -624,6 +624,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               title={book.title}
               author={book.author}
               imageUrl={book.coverImageUrl}
+              kind={book.kind}
+              enableFallbackLookup
               className="w-full h-full rounded-xl border border-cyan-400/40 shadow-[0_10px_28px_rgba(0,0,0,0.45)]"
             />
             <div className="absolute top-1.5 right-1.5">{renderLocationBadge(book)}</div>
@@ -1478,6 +1480,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                               theme={col.coverTheme}
                               title={col.title}
                               author={col.author}
+                              enableFallbackLookup
                               compact
                               className="relative w-full h-full rounded-xl border border-cyan-400/60 shadow-xl"
                             />
@@ -1640,6 +1643,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                           title={book.title}
                           author={book.author}
                           imageUrl={book.coverImageUrl}
+                          kind={book.kind}
+                          enableFallbackLookup
                           className="w-full h-full group-hover:scale-[1.03] transition-transform duration-200"
                         />
                         {/* Subtle Local vs Server cover badge */}

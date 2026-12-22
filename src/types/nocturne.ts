@@ -203,6 +203,10 @@ export interface SourceReleaseOption {
   readarrBookId?: number;
   foreignBookId?: string;
   shelfmarkId?: string;
+  shelfmarkSource?: string;
+  shelfmarkSourceId?: string;
+  shelfmarkProvider?: string;
+  shelfmarkPayload?: Record<string, unknown>;
   mangadexChapterId?: string;
   audioRssUrl?: string;
   archiveIdentifier?: string;

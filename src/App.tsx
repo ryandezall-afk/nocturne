@@ -81,7 +81,10 @@ import { evaluateResolvedSources } from './services/smartPick';
 import { resolveSourcesForItem } from './services/sourceResolver';
 import { readDeviceFileAsBlob } from './services/deviceFolder';
 import {
+  areSameLibraryBook,
+  clearDeletedLibraryTombstone,
   createStreamLibraryBook,
+  dedupeLibraryBooks,
   deleteLibraryItemCompletely,
   isBookOffline,
   libraryBookToCloudInput,
@@ -90,7 +93,9 @@ import {
   mergeLibraryWithCloud,
   toggleBookToOffline,
   toggleBookToOnline,
+  upsertLibraryBook,
 } from './services/librarySync';
+import { lookupFallbackCover } from './services/coverFetcher';
 import {
   advanceAudioChapterTransition,
   computeChapterPlaybackMetrics,
@@ -572,6 +577,40 @@ export default function App() {
     if (isLoadingData) return;
     libraryService.saveLocalLibrary(library);
   }, [library, isLoadingData]);
+
+  // Background cover enrichment: populate missing Library covers from our Search Metadata Catalog
+  const coverEnrichedIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (isLoadingData || library.length === 0) return;
+    const missing = library.filter(
+      (b) => !b.coverImageUrl && b.title && !coverEnrichedIdsRef.current.has(b.id)
+    );
+    if (missing.length === 0) return;
+    let cancelled = false;
+    const batch = missing.slice(0, 6);
+    for (const b of batch) coverEnrichedIdsRef.current.add(b.id);
+    void (async () => {
+      for (const b of batch) {
+        if (cancelled) return;
+        const found = await lookupFallbackCover(b.title, b.author, b.kind).catch(() => null);
+        if (cancelled || !found) continue;
+        let updatedBook: LibraryBook | null = null;
+        setLibrary((prev) =>
+          prev.map((item) => {
+            if (item.id !== b.id || item.coverImageUrl) return item;
+            updatedBook = { ...item, coverImageUrl: found, updatedAt: Date.now() };
+            return updatedBook;
+          })
+        );
+        if (updatedBook && ecosystemState !== 'standalone') {
+          void upsertNocturneLibraryItem(libraryBookToCloudInput(updatedBook)).catch(() => {});
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [library, isLoadingData, ecosystemState]);
 
   useEffect(() => {
     if (isLoadingData) return;
@@ -1815,7 +1854,12 @@ export default function App() {
       }
     ) => {
       const selected = options?.selectedChapters ?? [];
-      const selectedIds = selected.map((c) => c.suwayomiChapterId ?? c.id);
+      const selectedIds = selected
+        .map((c) => c.suwayomiChapterId)
+        .filter((id): id is number => typeof id === 'number' && Number.isFinite(id) && id > 0);
+      const selectedChapterNumbers = selected
+        .map((c) => c.chapterNumber)
+        .filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0);
       const selectedItems =
         selected.length > 0 && selected.some((c) => c.discoverItem)
           ? selected
@@ -1845,8 +1889,10 @@ export default function App() {
 
       void executeServerDownload(item, release, {
         selectedChapterIds: selectedIds.length > 0 ? selectedIds : undefined,
+        selectedChapterNumbers: selectedChapterNumbers.length > 0 ? selectedChapterNumbers : undefined,
         selectedItems,
-      }).then(async (res) => {
+      })
+        .then(async (res) => {
         if (res.ok) {
           const offloadedLabel = res.statusLabel || 'Queued on Server';
           setQueue((prev) =>
@@ -1939,7 +1985,23 @@ export default function App() {
             tone: 'amber',
           });
         }
-      });
+      })
+        .catch((err) => {
+          const detail =
+            err instanceof Error ? err.message : 'Unexpected error sending download to server.';
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.id === serverQueueItem.id
+                ? { ...q, status: 'paused', etaLabel: 'Failed', errorMessage: detail }
+                : q
+            )
+          );
+          pushToast({
+            message: 'Server download failed',
+            detail,
+            tone: 'amber',
+          });
+        });
     },
     [ecosystemState, pushToast, refreshLibraryFromServer]
   );
@@ -1957,7 +2019,8 @@ export default function App() {
       const backend = resolveActiveDownloaderForMedia(
         serverServices,
         item.kind,
-        params.preferredBackendId ?? release?.sourceId
+        params.preferredBackendId ?? release?.sourceId,
+        getConfiguredHomeServerServiceIds()
       );
       const existingRecord = getServerChapterRequest(item.title, item.kind);
       const libMatch = libraryRef.current.find(
@@ -2145,12 +2208,15 @@ export default function App() {
               : q
           )
         );
+        clearDeletedLibraryTombstone(savedBook);
+        let finalSaved = savedBook;
         setLibrary((prev) => {
-          const filtered = prev.filter((b) => b.id !== savedBook.id);
-          return [savedBook, ...filtered];
+          const res = upsertLibraryBook(prev, savedBook);
+          finalSaved = res.savedBook;
+          return res.updatedLibrary;
         });
         if (ecosystemState !== 'standalone') {
-          void upsertNocturneLibraryItem(libraryBookToCloudInput(savedBook)).catch(() => {});
+          void upsertNocturneLibraryItem(libraryBookToCloudInput(finalSaved)).catch(() => {});
         }
         const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
         setStorageSnapshot(snap);
@@ -2261,48 +2327,54 @@ export default function App() {
     setActiveReaderBookId(streamBook.id);
   };
 
-  // Add lightweight Online (`storageMode: 'stream'`) item to Library/Audio without downloading media
+  // Add lightweight Online (`storageMode: 'stream'`) item to Library/Audio without downloading media.
+  // If the title already exists (even from another source), merge metadata/source info into the existing card.
   const handleAddToLibrary = (
     item: DiscoverItem,
     release?: SourceReleaseOption
   ) => {
-    const existing = library.find(
-      (b) =>
-        b.id === item.id ||
-        b.id === `vault-${item.id}` ||
-        b.title.trim().toLowerCase() === item.title.trim().toLowerCase()
-    );
-    if (existing) {
-      return;
-    }
     const streamBook = createStreamLibraryBook(item, release);
-    setLibrary((prev) => [streamBook, ...prev]);
+    clearDeletedLibraryTombstone(streamBook);
+    let finalBook = streamBook;
+    let wasMerged = false;
+    setLibrary((prev) => {
+      const res = upsertLibraryBook(prev, streamBook);
+      finalBook = res.savedBook;
+      wasMerged = res.merged;
+      return res.updatedLibrary;
+    });
     if (ecosystemState !== 'standalone') {
-      void upsertNocturneLibraryItem(libraryBookToCloudInput(streamBook)).catch(() => {});
+      void upsertNocturneLibraryItem(libraryBookToCloudInput(finalBook)).catch(() => {});
+    }
+    if (wasMerged) {
+      pushToast({
+        message: `Updated "${finalBook.title}" in Library`,
+        detail: 'Linked source without creating a duplicate card.',
+        tone: 'cyan',
+      });
     }
   };
 
   // Add all items in a grouped series as lightweight Online (`storageMode: 'stream'`) entries
   const handleAddSeriesToLibrary = (
     entries: Array<{ item: DiscoverItem; release: SourceReleaseOption }>,
-    seriesTitle: string
+    _seriesTitle: string
   ) => {
-    const existingKeys = new Set(
-      library.map((b) => b.title.trim().toLowerCase())
-    );
-    const additions: LibraryBook[] = [];
-    for (const entry of entries) {
-      const key = entry.item.title.trim().toLowerCase();
-      if (existingKeys.has(key)) continue;
-      existingKeys.add(key);
-      additions.push(createStreamLibraryBook(entry.item, entry.release));
-    }
-    if (additions.length === 0) {
-      return;
-    }
-    setLibrary((prev) => [...additions, ...prev]);
+    if (entries.length === 0) return;
+    const savedForCloud: LibraryBook[] = [];
+    setLibrary((prev) => {
+      let current = prev;
+      for (const entry of entries) {
+        const candidate = createStreamLibraryBook(entry.item, entry.release);
+        clearDeletedLibraryTombstone(candidate);
+        const res = upsertLibraryBook(current, candidate);
+        current = res.updatedLibrary;
+        savedForCloud.push(res.savedBook);
+      }
+      return current;
+    });
     if (ecosystemState !== 'standalone') {
-      for (const b of additions) {
+      for (const b of dedupeLibraryBooks(savedForCloud)) {
         void upsertNocturneLibraryItem(libraryBookToCloudInput(b)).catch(() => {});
       }
     }
@@ -2311,21 +2383,15 @@ export default function App() {
   // Save a pre-built Smart Imported (or manually gap-filled) Online LibraryBook and show summary toast
   const handleAddSmartImportedBook = useCallback(
     (book: LibraryBook, summaryToast?: string) => {
+      clearDeletedLibraryTombstone(book);
+      let finalBook = book;
       setLibrary((prev) => {
-        const existsIdx = prev.findIndex(
-          (b) =>
-            b.id === book.id ||
-            b.title.trim().toLowerCase() === book.title.trim().toLowerCase()
-        );
-        if (existsIdx >= 0) {
-          const next = [...prev];
-          next[existsIdx] = { ...prev[existsIdx], ...book };
-          return next;
-        }
-        return [book, ...prev];
+        const res = upsertLibraryBook(prev, book);
+        finalBook = res.savedBook;
+        return res.updatedLibrary;
       });
       if (ecosystemState !== 'standalone') {
-        void upsertNocturneLibraryItem(libraryBookToCloudInput(book)).catch(() => {});
+        void upsertNocturneLibraryItem(libraryBookToCloudInput(finalBook)).catch(() => {});
       }
       if (summaryToast) {
         pushToast({
@@ -2344,10 +2410,14 @@ export default function App() {
   // secondary sources, and saves the complete Online (0 MB) series to Library.
   const handleSmartImportSeries = useCallback(
     async (item: DiscoverItem, cachedSnapshot?: SourceResolutionSnapshot) => {
-      const existing = libraryRef.current.find(
-        (b) =>
-          b.id === item.id ||
-          b.title.trim().toLowerCase() === item.title.trim().toLowerCase()
+      const existing = libraryRef.current.find((b) =>
+        areSameLibraryBook(b, {
+          id: item.id,
+          title: item.title,
+          kind: item.kind,
+          aliases: item.aliases,
+          mangadexMangaId: item.mangadexMangaId,
+        })
       );
       if (existing) {
         pushToast({
@@ -2763,12 +2833,20 @@ export default function App() {
       });
 
       setLibrary(res.updatedLibrary);
+      libraryService.saveLocalLibrary(res.updatedLibrary);
       const nextSeries = await libraryService.getSeries(res.updatedLibrary);
       setSeries(nextSeries);
       const snap = await storageService.getSnapshot(ecosystemState === 'server_connected');
       setStorageSnapshot(snap);
+      if (res.removedBook) {
+        pushToast({
+          message: `Removed "${res.removedBook.title}" from Library`,
+          detail: wasOffline ? 'Local file and library entry deleted.' : 'Library entry deleted.',
+          tone: 'cyan',
+        });
+      }
     },
-    [activeReaderBookId, ecosystemState]
+    [activeReaderBookId, ecosystemState, pushToast]
   );
 
   // Manual "Scan Device Folder" (Documents/Nocturne) handler for Settings -> Storage
@@ -3254,9 +3332,15 @@ export default function App() {
             }}
             onImportFile={async (input) => {
               const created = await libraryService.createImportedBook(input);
-              setLibrary((prev) => [created, ...prev]);
+              clearDeletedLibraryTombstone(created);
+              let finalBook = created;
+              setLibrary((prev) => {
+                const res = upsertLibraryBook(prev, created);
+                finalBook = res.savedBook;
+                return res.updatedLibrary;
+              });
               if (ecosystemState !== 'standalone') {
-                void upsertNocturneLibraryItem(libraryBookToCloudInput(created)).catch(() => {});
+                void upsertNocturneLibraryItem(libraryBookToCloudInput(finalBook)).catch(() => {});
               }
             }}
             onTogglePinOffline={handleTogglePinOffline}
@@ -3374,11 +3458,17 @@ export default function App() {
                   : durationHours * 58,
                 file,
               });
-              setLibrary((prev) => [created, ...prev]);
+              clearDeletedLibraryTombstone(created);
+              let finalBook = created;
+              setLibrary((prev) => {
+                const res = upsertLibraryBook(prev, created);
+                finalBook = res.savedBook;
+                return res.updatedLibrary;
+              });
               if (ecosystemState !== 'standalone') {
-                void upsertNocturneLibraryItem(libraryBookToCloudInput(created)).catch(() => {});
+                void upsertNocturneLibraryItem(libraryBookToCloudInput(finalBook)).catch(() => {});
               }
-              setAudioPlayer((p) => ({ ...p, activeBookId: created.id, isPlaying: true }));
+              setAudioPlayer((p) => ({ ...p, activeBookId: finalBook.id, isPlaying: true }));
             }}
             onTogglePinOffline={handleTogglePinOffline}
             onDownloadForOffline={handleDownloadForOffline}
