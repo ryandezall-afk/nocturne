@@ -1,9 +1,12 @@
+import { sanitizeDiagnosticUrl } from './serverServices';
+
 export interface ShelfmarkProxyResponse<T = unknown> {
   ok: boolean;
   status_code: number;
   service?: string;
   data: T;
   error?: string;
+  target_url?: string;
 }
 
 export type ShelfmarkProxyFn = (
@@ -14,25 +17,27 @@ export type ShelfmarkProxyFn = (
     params?: Record<string, unknown>;
     body?: unknown;
     contentType?: string;
+    timeoutMs?: number;
   }
 ) => Promise<ShelfmarkProxyResponse<unknown> | null>;
 
 export function describeProxyFailure(
   serviceName: string,
-  resp: { ok: boolean; status_code: number; error?: string } | null
+  resp: { ok: boolean; status_code: number; error?: string; target_url?: string } | null
 ): string {
   if (!resp) return `${serviceName} unreachable`;
+  const urlSuffix = resp.target_url ? ` [${sanitizeDiagnosticUrl(resp.target_url)}]` : '';
   const detailSuffix = resp.error ? `: ${resp.error}` : '';
   if (resp.status_code === 401 || resp.status_code === 403) {
-    return `${serviceName} auth failed (HTTP ${resp.status_code})${detailSuffix}`;
+    return `${serviceName} auth failed (HTTP ${resp.status_code})${urlSuffix}${detailSuffix}`;
   }
   if (resp.status_code === 404) {
-    return `${serviceName} endpoint not found (HTTP 404)${detailSuffix}`;
+    return `${serviceName} endpoint not found (HTTP 404)${urlSuffix}${detailSuffix}`;
   }
   if (resp.status_code === 502 || resp.status_code === 503 || resp.status_code === 504) {
-    return `${serviceName} unreachable via Home Server (HTTP ${resp.status_code})${detailSuffix}`;
+    return `${serviceName} unreachable via Home Server (HTTP ${resp.status_code})${urlSuffix}${detailSuffix}`;
   }
-  return `${serviceName} error (HTTP ${resp.status_code || 'network'})${detailSuffix}`;
+  return `${serviceName} error (HTTP ${resp.status_code || 'network'})${urlSuffix}${detailSuffix}`;
 }
 
 export function extractShelfmarkResultList(data: unknown): Array<Record<string, unknown>> {
@@ -120,6 +125,7 @@ export async function queryShelfmark(
       method: 'GET',
       path: ep.path,
       params: ep.params,
+      timeoutMs: ep.path === '/api/releases' ? 15000 : 10000,
     });
 
     if (resp?.ok) {
@@ -130,6 +136,7 @@ export async function queryShelfmark(
           status_code: resp.status_code,
           data: null,
           error: 'Returned HTML instead of JSON (login/auth may be enabled)',
+          target_url: resp.target_url,
         };
         continue;
       }
@@ -380,6 +387,7 @@ export async function queueShelfmarkDownload(
           ok: false,
           status_code: resp.status_code,
           error: extracted,
+          target_url: resp.target_url,
         }),
       };
     }
@@ -392,6 +400,7 @@ export async function queueShelfmarkDownload(
           ok: false,
           status_code: lastFailure.status_code,
           error: lastErrorMsg ?? lastFailure.error,
+          target_url: lastFailure.target_url,
         })
       : lastErrorMsg || 'Shelfmark failed to queue download.',
   };

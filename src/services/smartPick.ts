@@ -16,6 +16,7 @@ import type {
   SourceSmartEvaluation,
 } from '../types/nocturne';
 import { normalizeKey } from './searchGrouping';
+import { hasAnyConnectedDownloader } from './serverServices';
 
 const NOVEL_OR_ANTHOLOGY_RE = /\b(light\s+novel|web\s+novel|novel|anthology)\b/i;
 
@@ -68,8 +69,11 @@ export function isServerDownloadBackend(
   return (
     entry.sourceId === 'shelfmark-server' ||
     entry.sourceId === 'suwayomi-server' ||
+    entry.sourceId === 'prowlarr-server' ||
+    entry.sourceId.startsWith('prowlarr-idx-') ||
     entry.sourceId === 'readarr-server' ||
-    entry.protocolBadge === 'Home Server'
+    entry.protocolBadge === 'Home Server' ||
+    entry.protocolBadge === 'VPN Torrent'
   );
 }
 
@@ -1051,7 +1055,8 @@ export function evaluateDiscoverItemSmartPick(
   const bestEntry = smartPickResult.winner ?? syntheticEntries[0];
   const bestRelease = bestEntry.bestRelease;
   const actionableDirect = visibleOptions.filter((r) => r.sourceTier === 'direct');
-  const requiresServerConnect = !isConnected && actionableDirect.length === 0;
+  const requiresServerConnect =
+    !isConnected && !hasAnyConnectedDownloader() && actionableDirect.length === 0;
   const routedTarget: QueueOrigin =
     bestRelease.sourceTier === 'server' ? 'server' : 'device';
 

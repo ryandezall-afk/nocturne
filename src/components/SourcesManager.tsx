@@ -27,6 +27,7 @@ import {
   SourcePreset,
 } from '../types/nocturne';
 import { CreateSourceInput } from '../services/api';
+import { hasDirectServiceConfig } from '../services/serverServices';
 
 interface SourcesManagerProps {
   connectionMode: ConnectionMode;
@@ -76,7 +77,10 @@ export const SourcesManager: React.FC<SourcesManagerProps> = ({
   onAddPreset,
   onOpenConnectModal,
 }) => {
-  const isConnected = connectionMode === 'connected';
+  const isConnected =
+    connectionMode === 'connected' ||
+    hasDirectServiceConfig('prowlarr') ||
+    hasDirectServiceConfig('readarr');
 
   const [modalOpen, setModalOpen] = useState(false);
   const [modalTab, setModalTab] = useState<ModalMode>('torznab');

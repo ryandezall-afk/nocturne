@@ -661,6 +661,8 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                               const isOffloadBackend =
                                 m.sourceId === 'shelfmark-server' ||
                                 m.sourceId === 'suwayomi-server' ||
+                                m.sourceId === 'prowlarr-server' ||
+                                m.sourceId.startsWith('prowlarr-idx-') ||
                                 m.sourceId === 'readarr-server';
                               const locked = !isConnected && m.sourceTier === 'server' && !isOffloadBackend;
                               const target = getTarget(m.sourceTier);
@@ -1084,7 +1086,10 @@ export const SeriesDetailModal: React.FC<SeriesDetailModalProps> = ({
                     {displayedChapterItems.map((ci) => {
                       const saved = isInLibrary(ci.discoverItem.title);
                       const queued = isInQueue(ci.discoverItem.title);
-                      const locked = !isConnected && activeSource.sourceTier === 'server';
+                      const locked =
+                        !isConnected &&
+                        activeSource.sourceTier === 'server' &&
+                        !isServerDownloadBackend(activeSource);
                       const target = getTarget(activeSource.sourceTier);
                       const cls =
                         activeEvaluation?.itemClassifications[ci.id] ?? ci.classification;

@@ -15,7 +15,6 @@ import type {
 import {
   companionProxy,
   fetchMangaDexChapterList,
-  isCompanionServiceConfigured,
   isServerServiceReady,
 } from './api';
 import { mapSourceResultToDiscoverItem } from './directSearch';
@@ -897,7 +896,10 @@ async function resolveProwlarrForTitle(item: DiscoverItem): Promise<ResolvedSour
     params: { query: item.title, type: 'search' },
   });
 
-  if (!resp?.ok || !Array.isArray(resp.data)) return null;
+  if (!resp || !resp.ok) {
+    throw new Error(describeProxyFailure('Prowlarr', resp));
+  }
+  if (!Array.isArray(resp.data)) return null;
   const matched = resp.data.filter((r) => r.title && titlesMatch(r.title, item));
   if (matched.length === 0) return null;
 
@@ -1146,6 +1148,9 @@ async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSour
   }
 
   // Race candidate extensions so one slow/dead extension cannot block a fast match from another.
+  let anyExtensionResponded = false;
+  let lastExtensionError: string | undefined;
+
   const hit = await new Promise<{ src: SuwayomiSourceInfo; match: SuwayomiMangaHit } | null>((resolve) => {
     let settled = false;
     let remaining = candidates.length;
@@ -1162,6 +1167,7 @@ async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSour
         if (useGraphql) {
           const searchResp = await companionProxy<{
             data?: { fetchSourceManga?: { mangas?: SuwayomiMangaHit[] } };
+            errors?: Array<{ message?: string }>;
           }>('suwayomi', {
             method: 'POST',
             path: '/api/graphql',
@@ -1176,7 +1182,12 @@ async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSour
             },
           });
           if (searchResp?.ok && Array.isArray(searchResp.data?.data?.fetchSourceManga?.mangas)) {
+            anyExtensionResponded = true;
             list = searchResp.data.data.fetchSourceManga.mangas;
+          } else if (searchResp && !searchResp.ok) {
+            lastExtensionError = describeProxyFailure('Suwayomi', searchResp);
+          } else if (Array.isArray(searchResp?.data?.errors) && searchResp.data.errors.length > 0) {
+            lastExtensionError = `Suwayomi GraphQL error: ${searchResp.data.errors[0]?.message || 'Extension search failed'}`;
           }
         } else {
           const searchResp = await companionProxy<{ mangaList?: SuwayomiMangaHit[] }>('suwayomi', {
@@ -1185,7 +1196,10 @@ async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSour
             params: { searchTerm: item.title, pageNum: 1 },
           });
           if (searchResp?.ok && Array.isArray(searchResp.data?.mangaList)) {
+            anyExtensionResponded = true;
             list = searchResp.data.mangaList;
+          } else if (searchResp && !searchResp.ok) {
+            lastExtensionError = describeProxyFailure('Suwayomi', searchResp);
           }
         }
 
@@ -1199,8 +1213,10 @@ async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSour
             finish(res);
           }
         })
-        .catch(() => {
-          // Ignore individual extension errors/timeouts while other extensions may succeed
+        .catch((err) => {
+          if (!lastExtensionError && err instanceof Error) {
+            lastExtensionError = `Suwayomi extension search: ${err.message}`;
+          }
         })
         .finally(() => {
           remaining -= 1;
@@ -1211,7 +1227,12 @@ async function resolveSuwayomiForTitle(item: DiscoverItem): Promise<ResolvedSour
     }
   });
 
-  if (!hit) return null;
+  if (!hit) {
+    if (!anyExtensionResponded && lastExtensionError) {
+      throw new Error(lastExtensionError);
+    }
+    return null;
+  }
 
   const { src, match } = hit;
   const mangaId = String(match.id);
@@ -1334,10 +1355,10 @@ export async function resolveSourcesForItem(
     });
   }
 
-  if (isServerConnected && isCompanionServiceConfigured('prowlarr') === true) {
+  if (isServerServiceReady('prowlarr') || (isServerConnected && isServerServiceReady('prowlarr'))) {
     jobs.push({
       sourceId: 'prowlarr-server',
-      sourceName: 'Prowlarr (Home Server)',
+      sourceName: 'Prowlarr (Server Indexers)',
       timeoutMs: STAGE2_SERVER_SOURCE_TIMEOUT_MS,
       run: () => resolveProwlarrForTitle(item),
     });

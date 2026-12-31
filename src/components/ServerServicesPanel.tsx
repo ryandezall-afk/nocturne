@@ -24,8 +24,10 @@ import type {
 import {
   DOWNLOADER_SERVICE_IDS,
   getEffectiveServiceStatus,
+  getLatestServiceDiagnosticError,
   hasAnyConnectedDownloader,
   LIBRARY_SERVICE_IDS,
+  normalizeServiceBaseUrl,
   SERVER_SERVICE_DEFINITIONS,
 } from '../services/serverServices';
 
@@ -132,8 +134,10 @@ export const ServerServicesPanel: React.FC<ServerServicesPanelProps> = ({
     const def = SERVER_SERVICE_DEFINITIONS[id];
     const cfg = state.services[id];
     const effective = getEffectiveServiceStatus(cfg, homeServerConfiguredIds);
+    const liveDiag = getLatestServiceDiagnosticError(id);
+    const hasDiagnosticWarning = Boolean(cfg.lastError || liveDiag);
     const isExpanded =
-      expandedCards[id] ?? (cfg.enabled || effective.status === 'unreachable');
+      expandedCards[id] ?? (cfg.enabled || effective.status === 'unreachable' || Boolean(liveDiag));
     const isTesting = Boolean(testingIds[id]);
     const showKey = Boolean(showKeyIds[id]);
 
@@ -224,16 +228,30 @@ export const ServerServicesPanel: React.FC<ServerServicesPanelProps> = ({
                 </label>
                 <input
                   id={`svc-url-${id}`}
-                  type="url"
+                  type="text"
+                  inputMode="url"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={cfg.url}
                   onChange={(e) => {
                     const nextUrl = e.target.value;
                     onUpdateService(id, {
                       url: nextUrl,
                       enabled: nextUrl.trim().length > 0 ? true : cfg.enabled,
-                      status: nextUrl.trim().length === 0 ? 'not_configured' : cfg.status === 'not_configured' ? 'connected' : cfg.status,
+                      status: nextUrl.trim().length === 0 ? 'not_configured' : 'connected',
                       lastError: undefined,
+                      lastStatusCode: undefined,
+                      lastTargetUrl: undefined,
                     });
+                  }}
+                  onBlur={() => {
+                    const trimmed = cfg.url.trim();
+                    if (!trimmed) return;
+                    const normalized = normalizeServiceBaseUrl(trimmed);
+                    if (normalized && normalized !== cfg.url) {
+                      onUpdateService(id, { url: normalized });
+                    }
                   }}
                   placeholder={def.urlPlaceholder}
                   className="w-full min-h-[40px] px-3 rounded-xl bg-white/85 dark:bg-[#0D1122] border border-slate-300 dark:border-[#2D3359] text-xs font-mono-tech text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500 dark:focus:border-[#00F2FE]"
@@ -255,7 +273,13 @@ export const ServerServicesPanel: React.FC<ServerServicesPanelProps> = ({
                     onChange={(e) =>
                       onUpdateService(id, {
                         apiKey: e.target.value,
+                        status:
+                          cfg.enabled && cfg.url.trim()
+                            ? 'connected'
+                            : cfg.status,
                         lastError: undefined,
+                        lastStatusCode: undefined,
+                        lastTargetUrl: undefined,
                       })
                     }
                     placeholder={def.authPlaceholder}
@@ -273,10 +297,21 @@ export const ServerServicesPanel: React.FC<ServerServicesPanelProps> = ({
               </div>
             </div>
 
-            {cfg.lastError && effective.status === 'unreachable' && (
-              <p className="text-[11px] font-mono-tech text-rose-600 dark:text-rose-300">
-                {cfg.lastError}
-              </p>
+            {hasDiagnosticWarning && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-3 py-2 space-y-1">
+                {cfg.lastError && (
+                  <p className="text-[11px] font-mono-tech text-rose-600 dark:text-rose-300 break-all">
+                    {cfg.lastError}
+                  </p>
+                )}
+                {liveDiag && (!cfg.lastError || !cfg.lastError.includes(liveDiag.error)) && (
+                  <p className="text-[11px] font-mono-tech text-amber-700 dark:text-amber-300 break-all">
+                    Last request: {liveDiag.method} {liveDiag.targetUrl} →{' '}
+                    {liveDiag.statusCode > 0 ? `HTTP ${liveDiag.statusCode}` : 'Network/TLS Error'}:{' '}
+                    {liveDiag.error}
+                  </p>
+                )}
+              </div>
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">

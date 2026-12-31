@@ -534,6 +534,8 @@ export type SelfHostedServiceId =
   | 'audiobookshelf'
   | 'shelfmark'
   | 'suwayomi'
+  | 'prowlarr'
+  | 'qbittorrent'
   | 'readarr';
 
 export type ServerServiceCategory = 'library' | 'downloader';
@@ -548,6 +550,8 @@ export interface ServerServiceConfig {
   status: ServerServiceStatus;
   latencyMs?: number;
   lastError?: string;
+  lastStatusCode?: number;
+  lastTargetUrl?: string;
   lastTestedAt?: number;
   viaHomeServer?: boolean;
 }

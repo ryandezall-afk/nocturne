@@ -224,6 +224,12 @@ export function resolveActiveDownloaderForMedia(
   if (isSelfHostedServiceConfigured('readarr', serverServices, homeServerConfiguredIds)) {
     return { id: 'readarr', name: 'Readarr' };
   }
+  if (
+    isSelfHostedServiceConfigured('qbittorrent', serverServices, homeServerConfiguredIds) ||
+    isSelfHostedServiceConfigured('prowlarr', serverServices, homeServerConfiguredIds)
+  ) {
+    return { id: 'qbittorrent', name: 'qBittorrent' };
+  }
   return { id: 'server', name: 'Home Server' };
 }
 
@@ -235,6 +241,8 @@ export function hasAnyServerDownloaderAvailable(
     isConnected ||
     isSelfHostedServiceConfigured('shelfmark', serverServices) ||
     isSelfHostedServiceConfigured('suwayomi', serverServices) ||
+    isSelfHostedServiceConfigured('prowlarr', serverServices) ||
+    isSelfHostedServiceConfigured('qbittorrent', serverServices) ||
     isSelfHostedServiceConfigured('readarr', serverServices)
   );
 }

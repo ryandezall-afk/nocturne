@@ -45,6 +45,7 @@ import {
   queueService,
   resolveArchiveDownloadUrl,
   resolveLibriVoxTracks,
+  seedConfiguredHomeServerServiceIds,
   storageService,
 } from './services/api';
 import {
@@ -57,6 +58,7 @@ import {
 } from './services/serverChapterRequests';
 import { SendToServerChapterModal } from './components/SendToServerChapterModal';
 import {
+  hasDirectServiceConfig,
   loadServerServicesState,
   saveServerServicesState,
   syncAutoPreferServerDownloaders,
@@ -351,7 +353,8 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 3400);
+    const durationMs = toast.tone === 'amber' ? 8000 : 3800;
+    const timer = window.setTimeout(() => setToast(null), durationMs);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
@@ -645,12 +648,14 @@ export default function App() {
     setSeries(await libraryService.getSeries(refreshed));
   }, [ecosystemState]);
 
-  // Auto-enable "Prefer Server Downloaders" when Home Server reports an online downloader
+  // Auto-enable "Prefer Server Downloaders" and seed Home Server configured IDs when session updates
   useEffect(() => {
     if (!session?.services) return;
-    const homeIds = new Set(
-      session.services.filter((s) => s.status === 'online').map((s) => s.id.toLowerCase())
-    );
+    const onlineIds = session.services
+      .filter((s) => s.status === 'online')
+      .map((s) => s.id.toLowerCase());
+    seedConfiguredHomeServerServiceIds(onlineIds);
+    const homeIds = new Set(onlineIds);
     setServerServices((prev) => {
       const next = syncAutoPreferServerDownloaders(prev, homeIds);
       if (next !== prev) {
@@ -731,6 +736,8 @@ export default function App() {
               status: result.status,
               latencyMs: result.latencyMs || undefined,
               lastError: result.error,
+              lastStatusCode: result.statusCode,
+              lastTargetUrl: result.targetUrl,
               lastTestedAt: Date.now(),
               viaHomeServer: !prev.services[id].url.trim() && Boolean(homeIds?.has(id)),
             },
@@ -751,6 +758,20 @@ export default function App() {
         if (id === 'kavita' || id === 'audiobookshelf') {
           void refreshLibraryFromServer();
         }
+        if (id === 'prowlarr' || id === 'readarr') {
+          void discoverService
+            .getSources(ecosystemState === 'server_connected')
+            .then((refreshedSources) => {
+              sourcesRef.current = refreshedSources;
+              setSources(refreshedSources);
+            });
+        }
+        if (id === 'qbittorrent') {
+          void queueService
+            .getQueue(ecosystemState === 'server_connected')
+            .then((refreshedQueue) => setQueue(refreshedQueue));
+        }
+        discoverService.clearSearchCache();
       } else if (result.status === 'unreachable') {
         pushToast({
           message: `${label} Unreachable`,
@@ -821,16 +842,17 @@ export default function App() {
   const loadedAudioIdRef = useRef<string | null>(null);
   const lastAudioSyncRef = useRef<number>(0);
 
-  // Live qBittorrent Server Queue Polling when connected
+  // Live qBittorrent Server Queue Polling when connected to pos-agent OR direct qBittorrent URL
   useEffect(() => {
-    if (ecosystemState !== 'server_connected') return;
+    const directQbit = hasDirectServiceConfig('qbittorrent', serverServices);
+    if (ecosystemState !== 'server_connected' && !directQbit) return;
     const hasServerActivity =
       (activeTab === 'settings' && settingsSubTab === 'queue') ||
       queue.some((q) => q.origin === 'server' && q.status === 'downloading');
     if (!hasServerActivity) return;
 
     const interval = window.setInterval(() => {
-      void queueService.getQueue(true).then((refreshed) => {
+      void queueService.getQueue(ecosystemState === 'server_connected').then((refreshed) => {
         setQueue((prev) => {
           const activeDevice = prev.filter((q) => q.origin === 'device');
           const serverItems = refreshed.filter((q) => q.origin === 'server');
@@ -840,7 +862,7 @@ export default function App() {
     }, 4000);
 
     return () => window.clearInterval(interval);
-  }, [ecosystemState, activeTab, settingsSubTab, queue.length]);
+  }, [ecosystemState, serverServices, activeTab, settingsSubTab, queue.length]);
 
   const audiobooks = useMemo(
     () =>
@@ -1955,9 +1977,9 @@ export default function App() {
               void refreshLibraryFromServer();
             },
           });
-          // Refresh server queue if Power of Simple is connected
-          if (ecosystemState === 'server_connected') {
-            const refreshed = await queueService.getQueue(true);
+          // Refresh server queue if Power of Simple or direct qBittorrent is connected
+          if (ecosystemState === 'server_connected' || hasDirectServiceConfig('qbittorrent')) {
+            const refreshed = await queueService.getQueue(ecosystemState === 'server_connected');
             setQueue((prev) => {
               const localOnly = prev.filter((q) => q.origin === 'device');
               const existingOffloaded = prev.filter(
@@ -3508,7 +3530,13 @@ export default function App() {
             onToggleQueuePause={(id) => {
               const target = queue.find((item) => item.id === id);
               if (target && target.origin === 'server') {
-                void queueService.toggleServerTransfer(target);
+                void queueService.toggleServerTransfer(target).catch((err) => {
+                  pushToast({
+                    message: 'Server queue action failed',
+                    detail: err instanceof Error ? err.message : 'Unable to toggle qBittorrent transfer.',
+                    tone: 'amber',
+                  });
+                });
               } else if (target && target.status !== 'paused') {
                 downloadAbortRef.current.get(id)?.abort();
               }
@@ -3526,7 +3554,13 @@ export default function App() {
             onCancelQueueItem={(id) => {
               const target = queue.find((item) => item.id === id);
               if (target && target.origin === 'server') {
-                void queueService.cancelServerTransfer(target);
+                void queueService.cancelServerTransfer(target).catch((err) => {
+                  pushToast({
+                    message: 'Failed to cancel server transfer',
+                    detail: err instanceof Error ? err.message : 'Unable to delete qBittorrent transfer.',
+                    tone: 'amber',
+                  });
+                });
               } else {
                 downloadAbortRef.current.get(id)?.abort();
               }

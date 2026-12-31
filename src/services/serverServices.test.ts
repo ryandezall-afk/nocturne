@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import {
   createDefaultServerServicesState,
   DOWNLOADER_SERVICE_IDS,
+  extractThrownErrorMessage,
   getEffectiveServiceStatus,
   getPreferredBookDownloader,
   getPreferredMangaDownloader,
   isSelfHostedServiceConfigured,
   LIBRARY_SERVICE_IDS,
+  normalizeServiceBaseUrl,
+  redactSecretsFromText,
+  sanitizeDiagnosticUrl,
   syncAutoPreferServerDownloaders,
+  testServerServiceConnection,
 } from './serverServices';
 import { evaluateResolvedSources } from './smartPick';
 import type { ResolvedSourceEntry, SmartRoutingRules } from '../types/nocturne';
@@ -54,7 +59,13 @@ function makeEntry(overrides: Partial<ResolvedSourceEntry>): ResolvedSourceEntry
 describe('serverServices configuration & prioritization', () => {
   it('splits services cleanly into Library & Reading Servers vs Search & Download Backends', () => {
     assert.deepEqual(LIBRARY_SERVICE_IDS, ['kavita', 'audiobookshelf']);
-    assert.deepEqual(DOWNLOADER_SERVICE_IDS, ['shelfmark', 'suwayomi', 'readarr']);
+    assert.deepEqual(DOWNLOADER_SERVICE_IDS, [
+      'shelfmark',
+      'suwayomi',
+      'prowlarr',
+      'qbittorrent',
+      'readarr',
+    ]);
   });
 
   it('defaults all services to Not Configured so unused services are completely skipped', () => {
@@ -208,7 +219,6 @@ describe('serverServices configuration & prioritization', () => {
   });
 
   it('probes Suwayomi via GraphQL when testing connection through Home Server proxy', async () => {
-    const { testServerServiceConnection } = await import('./serverServices');
     const state = createDefaultServerServicesState();
     const calls: Array<{ id: string; path: string; method?: string }> = [];
 
@@ -216,7 +226,7 @@ describe('serverServices configuration & prioritization', () => {
       homeServerProxy: async (id, path, init) => {
         calls.push({ id, path, method: init?.method });
         if (path === '/api/graphql' && init?.method === 'POST') {
-          return { ok: true, status_code: 200 };
+          return { ok: true, status_code: 200, data: { data: { aboutServer: { version: '1.0' } } } };
         }
         return { ok: false, status_code: 404 };
       },
@@ -225,5 +235,105 @@ describe('serverServices configuration & prioritization', () => {
     assert.equal(result.status, 'connected');
     assert.equal(calls[0]?.path, '/api/graphql');
     assert.equal(calls[0]?.method, 'POST');
+  });
+
+  it('normalizes Tailscale Serve URLs to https://, strips WebUI hashes/API tails, and preserves subpaths', () => {
+    assert.equal(
+      normalizeServiceBaseUrl('nighthawk.tail1234.ts.net:8084/'),
+      'https://nighthawk.tail1234.ts.net:8084'
+    );
+    assert.equal(
+      normalizeServiceBaseUrl('nighthawk.tail1234.ts.net/shelfmark/#/login?next=/'),
+      'https://nighthawk.tail1234.ts.net/shelfmark'
+    );
+    assert.equal(
+      normalizeServiceBaseUrl('https://nighthawk.tail1234.ts.net:9696/api/v1/'),
+      'https://nighthawk.tail1234.ts.net:9696'
+    );
+    assert.equal(
+      normalizeServiceBaseUrl('192.168.1.50:8080/webui'),
+      'http://192.168.1.50:8080'
+    );
+    assert.equal(
+      normalizeServiceBaseUrl('localhost:4567/api/graphql'),
+      'http://localhost:4567'
+    );
+  });
+
+  it('keeps enabled direct URLs usable even if a previous health probe marked status unreachable', () => {
+    const state = createDefaultServerServicesState();
+    state.services.shelfmark = {
+      ...state.services.shelfmark,
+      enabled: true,
+      url: 'https://nighthawk.tail1234.ts.net:8084',
+      status: 'unreachable',
+    };
+    assert.equal(isSelfHostedServiceConfigured('shelfmark', state), true);
+  });
+
+  it('redacts API keys, passwords, tokens, and SID cookies from diagnostic URLs and error text', () => {
+    const cleanUrl = sanitizeDiagnosticUrl(
+      'https://admin:supersecret@nighthawk.ts.net:9696/api/v1/search?apikey=my-prowlarr-key&query=dune'
+    );
+    assert.equal(cleanUrl.includes('supersecret'), false);
+    assert.equal(cleanUrl.includes('my-prowlarr-key'), false);
+    assert.equal(cleanUrl.includes('nighthawk.ts.net:9696/api/v1/search'), true);
+    assert.equal(cleanUrl.includes('query=dune'), true);
+
+    const cleanText = redactSecretsFromText(
+      'Failed with Bearer secret-jwt-token, SID=abc123session, key=my-raw-api-key',
+      ['my-raw-api-key', 'admin:my-qbit-pass']
+    );
+    assert.equal(cleanText.includes('secret-jwt-token'), false);
+    assert.equal(cleanText.includes('abc123session'), false);
+    assert.equal(cleanText.includes('my-raw-api-key'), false);
+  });
+
+  it('preserves Tauri Rust plain-string rejections in extractThrownErrorMessage', () => {
+    assert.equal(
+      extractThrownErrorMessage('error sending request for url (https://nighthawk.ts.net:8084/api/search)'),
+      'error sending request for url (https://nighthawk.ts.net:8084/api/search)'
+    );
+  });
+
+  it('prevents Shelfmark false-green health checks when authenticated endpoints return 401/403 or HTML', async () => {
+    const state = createDefaultServerServicesState();
+    const probedPaths: string[] = [];
+
+    const authFailResult = await testServerServiceConnection(state.services.shelfmark, {
+      homeServerProxy: async (_id, path) => {
+        probedPaths.push(path);
+        if (path === '/api/release-sources') {
+          return {
+            ok: false,
+            status_code: 401,
+            data: { error: 'API key required' },
+            target_url: 'https://nighthawk.ts.net:8084/api/release-sources',
+          };
+        }
+        if (path === '/api/health') {
+          return { ok: true, status_code: 200, data: { status: 'ok' } };
+        }
+        return { ok: false, status_code: 404 };
+      },
+    });
+
+    assert.equal(authFailResult.status, 'unreachable');
+    assert.equal(authFailResult.statusCode, 401);
+    assert.equal(probedPaths.includes('/api/health'), false);
+    assert.match(authFailResult.error || '', /HTTP 401/);
+    assert.match(authFailResult.error || '', /API key required/);
+
+    const htmlResult = await testServerServiceConnection(state.services.prowlarr, {
+      homeServerProxy: async () => ({
+        ok: true,
+        status_code: 200,
+        data: '<!DOCTYPE html><html><body>Login</body></html>',
+        target_url: 'https://nighthawk.ts.net:9696/api/v1/system/status',
+      }),
+    });
+
+    assert.equal(htmlResult.status, 'unreachable');
+    assert.match(htmlResult.error || '', /Received HTML instead of API response/);
   });
 });

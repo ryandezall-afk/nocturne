@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
@@ -14,6 +15,8 @@ import {
   X,
 } from 'lucide-react';
 import { ConnectionMode, QueueItem } from '../types/nocturne';
+import { queueService } from '../services/api';
+import { hasAnyConnectedDownloader } from '../services/serverServices';
 import { BookCover } from './BookCover';
 
 interface QueueScreenProps {
@@ -48,18 +51,21 @@ export const QueueScreen: React.FC<QueueScreenProps> = ({
   embedded = false,
 }) => {
   const isConnected = connectionMode === 'connected';
+  const hasServerQueueSupport =
+    isConnected || hasAnyConnectedDownloader() || queue.some((q) => q.origin === 'server');
+  const serverQueueError = queueService.getLastQueueError();
   const [filterTab, setFilterTab] = useState<QueueTab>('all');
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // In Standalone Mode, keep queue focused on Device transfers & Reading List
+  // Show server transfers whenever connected to pos-agent OR using direct Tailscale server downloaders
   const modeQueue = useMemo(() => {
-    if (isConnected) return queue;
+    if (hasServerQueueSupport) return queue;
     return queue.filter((q) => q.origin === 'device' || q.status === 'requested');
-  }, [queue, isConnected]);
+  }, [queue, hasServerQueueSupport]);
 
   const effectiveTab: QueueTab =
-    !isConnected && filterTab === 'server' ? 'all' : filterTab;
+    !hasServerQueueSupport && filterTab === 'server' ? 'all' : filterTab;
 
   const filteredQueue = useMemo(() => {
     if (effectiveTab === 'device') {
@@ -193,7 +199,7 @@ export const QueueScreen: React.FC<QueueScreenProps> = ({
             {
               id: 'server',
               label: `Server Queue (VPN) (${counts.serverCount})`,
-              show: isConnected,
+              show: hasServerQueueSupport,
             },
             {
               id: 'reading-list',
@@ -223,6 +229,16 @@ export const QueueScreen: React.FC<QueueScreenProps> = ({
             );
           })}
       </div>
+
+      {serverQueueError && (
+        <div className="rounded-2xl bg-rose-500/10 border border-rose-500/40 px-4 py-3 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <p className="font-bold">Server Queue Connection Error</p>
+            <p className="font-mono-tech text-[11px] break-all">{serverQueueError}</p>
+          </div>
+        </div>
+      )}
 
       {isLoading ? (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4" aria-busy="true">
@@ -309,6 +325,11 @@ export const QueueScreen: React.FC<QueueScreenProps> = ({
                           <p className="text-[11px] font-mono-tech text-slate-500 dark:text-slate-400">
                             {item.sourceName} · Seeds: {item.seeds}
                           </p>
+                          {item.errorMessage && (
+                            <p className="text-[11px] font-mono-tech text-rose-600 dark:text-rose-300 bg-rose-500/10 border border-rose-500/35 rounded-lg px-2.5 py-1.5 mt-1 break-all">
+                              {item.errorMessage}
+                            </p>
+                          )}
                         </div>
                       </div>
 

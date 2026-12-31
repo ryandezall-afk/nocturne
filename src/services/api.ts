@@ -60,10 +60,16 @@ import {
 import { describeProxyFailure, queryShelfmark, queueShelfmarkDownload } from './shelfmark';
 import {
   buildDirectServiceMediaUrl,
+  clearServiceDiagnosticError,
   directServiceFetch,
+  extractThrownErrorMessage,
+  extractUpstreamErrorDetail,
   hasDirectServiceConfig,
+  isHtmlResponsePayload,
   isSelfHostedServiceConfigured,
   loadServerServicesState,
+  logDownloadServiceFailure,
+  sanitizeDiagnosticUrl,
 } from './serverServices';
 import {
   claimQrSignInSession,
@@ -157,6 +163,7 @@ interface CompanionProxyResponse<T = unknown> {
   service: string;
   data: T;
   error?: string;
+  target_url?: string;
 }
 
 const SELF_HOSTED_SERVICE_SET = new Set<string>([
@@ -164,6 +171,8 @@ const SELF_HOSTED_SERVICE_SET = new Set<string>([
   'audiobookshelf',
   'shelfmark',
   'suwayomi',
+  'prowlarr',
+  'qbittorrent',
   'readarr',
 ]);
 
@@ -175,10 +184,12 @@ export async function companionProxy<T = unknown>(
     params?: Record<string, unknown>;
     body?: unknown;
     contentType?: string;
+    timeoutMs?: number;
   },
   serverUrl?: string
 ): Promise<CompanionProxyResponse<T> | null> {
   const normalizedId = serviceId.toLowerCase();
+  const method = (payload.method ?? 'GET').toUpperCase() as NonNullable<typeof payload.method>;
   if (SELF_HOSTED_SERVICE_SET.has(normalizedId)) {
     const id = normalizedId as SelfHostedServiceId;
     const state = loadServerServicesState();
@@ -191,16 +202,34 @@ export async function companionProxy<T = unknown>(
         service: direct.service,
         data: direct.data,
         error: direct.error,
+        target_url: direct.target_url,
       };
     }
   }
+
+  let resolvedServerBase = serverUrl ? normalizeServerUrl(serverUrl) : '';
+  if (!resolvedServerBase) {
+    try {
+      const primary = await getPrimaryServer();
+      if (primary?.server_url) {
+        resolvedServerBase = normalizeServerUrl(primary.server_url);
+      }
+    } catch {
+      // serverFetch will surface no-server error below
+    }
+  }
+  const cleanUpstreamPath = payload.path.startsWith('/') ? payload.path : `/${payload.path}`;
+  const proxyTargetLabel = resolvedServerBase
+    ? `${sanitizeDiagnosticUrl(resolvedServerBase)}/api/companion/proxy/${encodeURIComponent(serviceId)} -> ${cleanUpstreamPath}`
+    : `/api/companion/proxy/${encodeURIComponent(serviceId)} -> ${cleanUpstreamPath}`;
 
   try {
     const resp = await serverFetch(`/api/companion/proxy/${encodeURIComponent(serviceId)}`, {
       method: 'POST',
       serverUrl,
+      timeoutMs: payload.timeoutMs ?? 25000,
       body: JSON.stringify({
-        method: payload.method ?? 'GET',
+        method,
         path: payload.path,
         params: payload.params ?? null,
         body: payload.body ?? null,
@@ -210,31 +239,87 @@ export async function companionProxy<T = unknown>(
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
       try {
-        const errJson = (await resp.json()) as { detail?: unknown; message?: unknown };
-        if (typeof errJson?.detail === 'string' && errJson.detail.trim()) {
-          detail = errJson.detail.trim();
-        } else if (typeof errJson?.message === 'string' && errJson.message.trim()) {
-          detail = errJson.message.trim();
+        const errText = await resp.text();
+        if (errText) {
+          try {
+            const errJson = JSON.parse(errText) as unknown;
+            detail = extractUpstreamErrorDetail(errJson, detail) ?? detail;
+          } catch {
+            detail = extractUpstreamErrorDetail(errText, detail) ?? detail;
+          }
         }
       } catch {
         // Keep HTTP status fallback
       }
+      logDownloadServiceFailure({
+        service: normalizedId,
+        mode: 'pos-agent',
+        method,
+        targetUrl: proxyTargetLabel,
+        statusCode: resp.status,
+        error: detail,
+      });
       return {
         ok: false,
         status_code: resp.status,
         service: serviceId,
         data: null as T,
         error: detail,
+        target_url: proxyTargetLabel,
       };
     }
-    return (await resp.json()) as CompanionProxyResponse<T>;
+
+    const envelope = (await resp.json()) as CompanionProxyResponse<T>;
+    envelope.target_url = proxyTargetLabel;
+    if (!envelope.ok) {
+      const upstreamErr =
+        extractUpstreamErrorDetail(
+          envelope.data,
+          envelope.error || `HTTP ${envelope.status_code}`
+        ) || `HTTP ${envelope.status_code}`;
+      envelope.error = upstreamErr;
+      logDownloadServiceFailure({
+        service: normalizedId,
+        mode: 'pos-agent',
+        method,
+        targetUrl: proxyTargetLabel,
+        statusCode: envelope.status_code,
+        error: upstreamErr,
+      });
+    } else if (isHtmlResponsePayload(envelope.data)) {
+      const htmlErr =
+        'Received HTML page instead of JSON API response (check service auth or URL on Home Server)';
+      envelope.ok = false;
+      envelope.error = htmlErr;
+      logDownloadServiceFailure({
+        service: normalizedId,
+        mode: 'pos-agent',
+        method,
+        targetUrl: proxyTargetLabel,
+        statusCode: envelope.status_code,
+        error: htmlErr,
+      });
+    } else {
+      clearServiceDiagnosticError(normalizedId);
+    }
+    return envelope;
   } catch (err) {
+    const errMsg = extractThrownErrorMessage(err, 'Network error');
+    logDownloadServiceFailure({
+      service: normalizedId,
+      mode: 'pos-agent',
+      method,
+      targetUrl: proxyTargetLabel,
+      statusCode: 0,
+      error: errMsg,
+    });
     return {
       ok: false,
       status_code: 0,
       service: serviceId,
       data: null as T,
-      error: err instanceof Error ? err.message : 'Network error',
+      error: errMsg,
+      target_url: proxyTargetLabel,
     };
   }
 }
@@ -296,6 +381,16 @@ let cachedConfiguredCompanionServices: Set<string> | null = null;
 
 export function getConfiguredHomeServerServiceIds(): Set<string> | null {
   return cachedConfiguredCompanionServices;
+}
+
+export function seedConfiguredHomeServerServiceIds(ids: Iterable<string>): void {
+  const next = new Set<string>();
+  for (const id of ids) {
+    if (id && id.trim()) next.add(id.trim().toLowerCase());
+  }
+  if (next.size > 0 || !cachedConfiguredCompanionServices) {
+    cachedConfiguredCompanionServices = next;
+  }
 }
 
 export function isCompanionServiceConfigured(serviceId: string): boolean | null {
@@ -977,7 +1072,10 @@ async function searchReadarrServer(query: string): Promise<DiscoverItem[]> {
     params: { term: query.trim() },
   });
 
-  if (!resp?.ok || !Array.isArray(resp.data)) return [];
+  if (!resp?.ok) {
+    throw new Error(describeProxyFailure('Readarr', resp));
+  }
+  if (!Array.isArray(resp.data)) return [];
   return resp.data.slice(0, 10).map((b, idx) => {
     const title = b.title || 'Untitled Book';
     const author = b.author?.authorName || b.authorTitle || 'Unknown Author';
@@ -1041,7 +1139,10 @@ async function searchProwlarrServer(query: string): Promise<DiscoverItem[]> {
     params: { query: query.trim(), type: 'search' },
   });
 
-  if (!resp?.ok || !Array.isArray(resp.data)) return [];
+  if (!resp?.ok) {
+    throw new Error(describeProxyFailure('Prowlarr', resp));
+  }
+  if (!Array.isArray(resp.data)) return [];
   return resp.data.slice(0, 10).map((r, idx) => {
     const rawTitle = r.title || 'Untitled Release';
     const lower = rawTitle.toLowerCase();
@@ -1122,12 +1223,12 @@ export const discoverService: DiscoverService = {
       // Standalone or offline; keep local sources
     }
 
-    if (!isServerConnected) {
+    const readarrReady = isServerServiceReady('readarr');
+    const prowlarrReady = isServerServiceReady('prowlarr');
+
+    if (!isServerConnected && !readarrReady && !prowlarrReady) {
       return localSources;
     }
-
-    const readarrReady = isServerServiceReady('readarr');
-    const prowlarrReady = isCompanionServiceConfigured('prowlarr') === true;
 
     const [readarrRes, prowlarrRes] = await Promise.all([
       readarrReady
@@ -1269,11 +1370,20 @@ export const discoverService: DiscoverService = {
       .sort((a, b) => a.priority - b.priority);
 
     const includeReadarr =
-      browseBySourceId === 'readarr-server' && Boolean(query.trim()) && isServerConnected && page === 1;
+      browseBySourceId === 'readarr-server' &&
+      Boolean(query.trim()) &&
+      (isServerConnected || isServerServiceReady('readarr')) &&
+      page === 1;
     const includeShelfmark =
-      browseBySourceId === 'shelfmark-server' && Boolean(query.trim()) && isServerConnected && page === 1;
+      browseBySourceId === 'shelfmark-server' &&
+      Boolean(query.trim()) &&
+      (isServerConnected || isServerServiceReady('shelfmark')) &&
+      page === 1;
     const includeProwlarr =
-      browseBySourceId === 'prowlarr-server' && Boolean(query.trim()) && isServerConnected && page === 1;
+      browseBySourceId === 'prowlarr-server' &&
+      Boolean(query.trim()) &&
+      (isServerConnected || isServerServiceReady('prowlarr')) &&
+      page === 1;
 
     const activeSourceIds = [
       ...enabledDirect.map((s) => s.id),
@@ -1393,7 +1503,7 @@ export const discoverService: DiscoverService = {
           })();
           return withHardTimeout(
             inner,
-            SEARCH_SOURCE_TIMEOUT_MS,
+            25000,
             () => ({
               items: [],
               status: {
@@ -1402,7 +1512,7 @@ export const discoverService: DiscoverService = {
                 status: 'error' as const,
                 count: 0,
                 hasMore: false,
-                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (5s)',
+                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (25s)',
                 latencyMs: Math.max(1, Math.round(performance.now() - started)),
               },
             }),
@@ -1505,7 +1615,7 @@ export const discoverService: DiscoverService = {
           })();
           return withHardTimeout(
             inner,
-            SEARCH_SOURCE_TIMEOUT_MS,
+            25000,
             () => ({
               items: [],
               status: {
@@ -1514,7 +1624,7 @@ export const discoverService: DiscoverService = {
                 status: 'error' as const,
                 count: 0,
                 hasMore: false,
-                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (5s)',
+                error: externalSignal?.aborted ? 'Cancelled' : 'Timed out (25s)',
                 latencyMs: Math.max(1, Math.round(performance.now() - started)),
               },
             }),
@@ -1590,42 +1700,85 @@ export const discoverService: DiscoverService = {
   async createSource(input, nextPriority) {
     const cleanUrl = input.url.trim();
     if (input.tier === 'server') {
-      const payload = {
-        enableRss: true,
-        enableAutomaticSearch: true,
-        enableInteractiveSearch: true,
-        supportsRss: true,
-        supportsSearch: true,
-        protocol: input.protocol === 'Usenet' ? 'usenet' : 'torrent',
-        priority: nextPriority,
-        name: input.name.trim(),
-        implementation: input.protocol === 'Usenet' ? 'Newznab' : 'Torznab',
-        configContract: input.protocol === 'Usenet' ? 'NewznabSettings' : 'TorznabSettings',
-        fields: [
-          { name: 'baseUrl', value: cleanUrl },
-          { name: 'apiKey', value: input.apiKey?.trim() || '' },
-        ],
-      };
-      const readarrCreate = await companionProxy<{ id?: number }>('readarr', {
-        method: 'POST',
-        path: '/api/v1/indexer',
-        body: payload,
-      });
-      if (readarrCreate?.ok && readarrCreate.data?.id) {
-        return {
-          id: `readarr-idx-${readarrCreate.data.id}`,
-          name: input.name.trim(),
-          subtitle: `Readarr ${input.protocol} Indexer · Home Server`,
-          url: cleanUrl,
-          tier: 'server',
-          protocol: input.protocol,
-          mediaTypes: input.mediaTypes.length > 0 ? input.mediaTypes : ['books', 'audiobooks'],
+      if (isServerServiceReady('prowlarr')) {
+        const prowlarrPayload = {
+          enable: true,
+          redirect: false,
+          supportsRss: true,
+          supportsSearch: true,
+          protocol: input.protocol === 'Usenet' ? 'usenet' : 'torrent',
           priority: nextPriority,
-          enabled: true,
-          latencyMs: 0,
-          status: 'online',
-          vpnProtected: true,
+          name: input.name.trim(),
+          appProfileId: 1,
+          implementation: input.protocol === 'Usenet' ? 'Newznab' : 'Torznab',
+          configContract: input.protocol === 'Usenet' ? 'NewznabSettings' : 'TorznabSettings',
+          fields: [
+            { name: 'baseUrl', value: cleanUrl },
+            { name: 'apiKey', value: input.apiKey?.trim() || '' },
+          ],
         };
+        const prowlarrCreate = await companionProxy<{ id?: number }>('prowlarr', {
+          method: 'POST',
+          path: '/api/v1/indexer',
+          body: prowlarrPayload,
+        });
+        if (prowlarrCreate?.ok && prowlarrCreate.data?.id) {
+          return {
+            id: `prowlarr-idx-${prowlarrCreate.data.id}`,
+            name: input.name.trim(),
+            subtitle: `Prowlarr ${input.protocol} Indexer · Home Server`,
+            url: cleanUrl,
+            tier: 'server',
+            protocol: input.protocol,
+            mediaTypes:
+              input.mediaTypes.length > 0 ? input.mediaTypes : ['books', 'audiobooks', 'manga'],
+            priority: nextPriority,
+            enabled: true,
+            latencyMs: 0,
+            status: 'online',
+            vpnProtected: true,
+          };
+        }
+      }
+
+      if (isServerServiceReady('readarr')) {
+        const payload = {
+          enableRss: true,
+          enableAutomaticSearch: true,
+          enableInteractiveSearch: true,
+          supportsRss: true,
+          supportsSearch: true,
+          protocol: input.protocol === 'Usenet' ? 'usenet' : 'torrent',
+          priority: nextPriority,
+          name: input.name.trim(),
+          implementation: input.protocol === 'Usenet' ? 'Newznab' : 'Torznab',
+          configContract: input.protocol === 'Usenet' ? 'NewznabSettings' : 'TorznabSettings',
+          fields: [
+            { name: 'baseUrl', value: cleanUrl },
+            { name: 'apiKey', value: input.apiKey?.trim() || '' },
+          ],
+        };
+        const readarrCreate = await companionProxy<{ id?: number }>('readarr', {
+          method: 'POST',
+          path: '/api/v1/indexer',
+          body: payload,
+        });
+        if (readarrCreate?.ok && readarrCreate.data?.id) {
+          return {
+            id: `readarr-idx-${readarrCreate.data.id}`,
+            name: input.name.trim(),
+            subtitle: `Readarr ${input.protocol} Indexer · Home Server`,
+            url: cleanUrl,
+            tier: 'server',
+            protocol: input.protocol,
+            mediaTypes: input.mediaTypes.length > 0 ? input.mediaTypes : ['books', 'audiobooks'],
+            priority: nextPriority,
+            enabled: true,
+            latencyMs: 0,
+            status: 'online',
+            vpnProtected: true,
+          };
+        }
       }
     }
 
@@ -1709,7 +1862,10 @@ export const discoverService: DiscoverService = {
   async testSource(source) {
     const started = performance.now();
     if (source.tier === 'server') {
-      const svc = source.id.startsWith('prowlarr-idx-') ? 'prowlarr' : 'readarr';
+      const svc =
+        source.id.startsWith('prowlarr-idx-') || isServerServiceReady('prowlarr')
+          ? 'prowlarr'
+          : 'readarr';
       const res = await companionProxy(svc, {
         method: 'GET',
         path: '/api/v1/system/status',
@@ -1718,7 +1874,9 @@ export const discoverService: DiscoverService = {
       return {
         status: res?.ok ? 'online' : 'error',
         latencyMs: res?.ok ? latencyMs : 0,
-        error: res?.ok ? undefined : 'Home Server indexer unreachable',
+        error: res?.ok
+          ? undefined
+          : describeProxyFailure(svc === 'prowlarr' ? 'Prowlarr' : 'Readarr', res),
       };
     }
 
@@ -2799,6 +2957,7 @@ export const libraryService: LibraryService = {
 
 export interface QueueService {
   getQueue(isServerConnected?: boolean): Promise<QueueItem[]>;
+  getLastQueueError(): string | null;
   saveLocalQueue(items: QueueItem[]): void;
   toggleServerTransfer(item: QueueItem): Promise<void>;
   cancelServerTransfer(item: QueueItem): Promise<void>;
@@ -2810,21 +2969,37 @@ export interface QueueService {
   ): QueueItem;
 }
 
+let lastServerQueueError: string | null = null;
+
 export const queueService: QueueService = {
+  getLastQueueError() {
+    return lastServerQueueError;
+  },
+
   async getQueue(isServerConnected = false) {
     const localQueue = loadLocalJson<QueueItem[]>(LOCAL_QUEUE_KEY, []);
-    if (!isServerConnected) {
+    const directQbit = hasDirectServiceConfig('qbittorrent');
+
+    if (!isServerConnected && !directQbit) {
+      lastServerQueueError = null;
       return localQueue;
     }
 
-    const primary = await getPrimaryServer();
-    if (!primary) return localQueue;
+    let primaryServerUrl: string | undefined;
+    let qbitConfigured = directQbit;
 
-    const services = await fetchCompanionServices(primary.server_url);
-    const configured = new Set(services.filter((s) => s.configured).map((s) => s.id));
+    if (!directQbit && isServerConnected) {
+      const primary = await getPrimaryServer();
+      if (!primary) return localQueue;
+      primaryServerUrl = primary.server_url;
+      const services = await fetchCompanionServices(primary.server_url);
+      const configured = new Set(services.filter((s) => s.configured).map((s) => s.id));
+      qbitConfigured = configured.has('qbittorrent');
+    }
+
     const serverQueue: QueueItem[] = [];
 
-    if (configured.has('qbittorrent')) {
+    if (qbitConfigured) {
       const qbResp = await companionProxy<
         Array<{
           hash: string;
@@ -2836,9 +3011,10 @@ export const queueService: QueueService = {
           num_seeds?: number;
           state?: string;
         }>
-      >('qbittorrent', { method: 'GET', path: '/api/v2/torrents/info' }, primary.server_url);
+      >('qbittorrent', { method: 'GET', path: '/api/v2/torrents/info' }, primaryServerUrl);
 
       if (qbResp?.ok && Array.isArray(qbResp.data)) {
+        lastServerQueueError = null;
         for (const t of qbResp.data) {
           const sizeMb = t.size ? +(t.size / (1024 * 1024)).toFixed(1) : 0;
           const pct = Math.min(100, Math.round((t.progress ?? 0) * 100));
@@ -2891,7 +3067,11 @@ export const queueService: QueueService = {
             coverTheme: pickCoverTheme(t.name),
           });
         }
+      } else {
+        lastServerQueueError = describeProxyFailure('qBittorrent', qbResp);
       }
+    } else {
+      lastServerQueueError = null;
     }
 
     return [...localQueue, ...serverQueue];
@@ -2905,25 +3085,43 @@ export const queueService: QueueService = {
   async toggleServerTransfer(item: QueueItem) {
     if (!item.id.startsWith('qb-')) return;
     const hash = item.id.slice(3);
-    const endpoint =
+    // qBittorrent v5.0+ renamed /resume and /pause to /start and /stop; support both v5 and v4
+    const v5Endpoint =
+      item.status === 'paused' ? '/api/v2/torrents/start' : '/api/v2/torrents/stop';
+    const v4Endpoint =
       item.status === 'paused' ? '/api/v2/torrents/resume' : '/api/v2/torrents/pause';
-    await companionProxy('qbittorrent', {
+
+    let res = await companionProxy('qbittorrent', {
       method: 'POST',
-      path: endpoint,
+      path: v5Endpoint,
       body: { hashes: hash },
       contentType: 'application/x-www-form-urlencoded',
     });
+    if (res && res.status_code === 404) {
+      res = await companionProxy('qbittorrent', {
+        method: 'POST',
+        path: v4Endpoint,
+        body: { hashes: hash },
+        contentType: 'application/x-www-form-urlencoded',
+      });
+    }
+    if (!res?.ok) {
+      throw new Error(describeProxyFailure('qBittorrent', res));
+    }
   },
 
   async cancelServerTransfer(item: QueueItem) {
     if (!item.id.startsWith('qb-')) return;
     const hash = item.id.slice(3);
-    await companionProxy('qbittorrent', {
+    const res = await companionProxy('qbittorrent', {
       method: 'POST',
       path: '/api/v2/torrents/delete',
       body: { hashes: hash, deleteFiles: 'false' },
       contentType: 'application/x-www-form-urlencoded',
     });
+    if (!res?.ok) {
+      throw new Error(describeProxyFailure('qBittorrent', res));
+    }
   },
 
   buildQueueItem(item, origin, hasActiveDownload, releaseOverride) {
@@ -4109,33 +4307,95 @@ export async function executeServerDownload(
 
   const singleItem = !routeBatchToSuwayomi ? (options?.selectedItems?.[0]?.item ?? item) : item;
   const singleRelease = !routeBatchToSuwayomi ? (options?.selectedItems?.[0]?.release ?? release) : release;
-  const magnetOrUrl = singleRelease?.magnetUrl || singleRelease?.downloadUrl || singleItem.downloadUrl;
+  const guidMagnet =
+    singleRelease?.guid && singleRelease.guid.startsWith('magnet:')
+      ? singleRelease.guid
+      : undefined;
+  const magnetOrUrl =
+    singleRelease?.magnetUrl ||
+    guidMagnet ||
+    singleRelease?.downloadUrl ||
+    singleItem.downloadUrl;
   const isAudio = singleItem.kind === 'audiobook';
   const isManga =
     singleItem.kind === 'manga' ||
     (singleItem.kind === 'series' && (singleItem.format === 'CBZ' || singleItem.format === 'CBR'));
   const qbitCategory = isAudio ? 'audiobooks' : isManga ? 'manga' : 'books';
 
-  // 1. If we have a magnet or torrent URL (e.g. from Prowlarr), send directly to qBittorrent
+  // 1. If we have a magnet or torrent URL (e.g. from Prowlarr), send to qBittorrent (with Prowlarr native grab fallback)
   const isProwlarrRelease = Boolean(singleRelease?.sourceId.startsWith('prowlarr-'));
   if (magnetOrUrl && (magnetOrUrl.startsWith('magnet:') || isProwlarrRelease)) {
-    const qbRes = await companionProxy('qbittorrent', {
-      method: 'POST',
-      path: '/api/v2/torrents/add',
-      body: { urls: magnetOrUrl, category: qbitCategory },
-      contentType: 'application/x-www-form-urlencoded',
-    });
-    if (qbRes?.ok) {
+    const qbitReady = isServerServiceReady('qbittorrent');
+    let qbFailureMsg: string | null = null;
+
+    if (qbitReady) {
+      const qbRes = await companionProxy('qbittorrent', {
+        method: 'POST',
+        path: '/api/v2/torrents/add',
+        body: { urls: magnetOrUrl, category: qbitCategory },
+        contentType: 'application/x-www-form-urlencoded',
+      });
+      const qbBodyStr = typeof qbRes?.data === 'string' ? qbRes.data.trim() : '';
+      const qbRejected = qbBodyStr === 'Fails.' || /^fail/i.test(qbBodyStr);
+      if (qbRes?.ok && !qbRejected) {
+        return {
+          ok: true,
+          serviceName: 'qBittorrent',
+          statusLabel: 'Queued on Server',
+          queuedCount: 1,
+          detail: `Queued in qBittorrent (${qbitCategory})`,
+        };
+      }
+      qbFailureMsg = qbRejected
+        ? describeProxyFailure('qBittorrent', {
+            ok: false,
+            status_code: qbRes?.status_code ?? 200,
+            target_url: qbRes?.target_url,
+            error: 'qBittorrent rejected torrent URL ("Fails.")',
+          })
+        : describeProxyFailure('qBittorrent', qbRes);
+    }
+
+    // Fallback for Prowlarr HTTP/private-tracker releases (or when qBittorrent is wired inside Prowlarr):
+    // ask Prowlarr itself to grab { guid, indexerId } and push the .torrent directly to its download client.
+    if (
+      isProwlarrRelease &&
+      singleRelease?.guid &&
+      typeof singleRelease.indexerId === 'number' &&
+      isServerServiceReady('prowlarr')
+    ) {
+      const grabRes = await companionProxy('prowlarr', {
+        method: 'POST',
+        path: '/api/v1/search',
+        body: {
+          guid: singleRelease.guid,
+          indexerId: singleRelease.indexerId,
+        },
+      });
+      if (grabRes?.ok) {
+        return {
+          ok: true,
+          serviceName: 'Prowlarr → qBittorrent',
+          statusLabel: 'Queued on Server',
+          queuedCount: 1,
+          detail: `Grabbed via Prowlarr (${singleRelease.sourceName || 'Indexer'}) → Download Client`,
+        };
+      }
       return {
-        ok: true,
-        serviceName: 'qBittorrent',
-        statusLabel: 'Queued on Server',
-        queuedCount: 1,
-        detail: `Queued in qBittorrent (${qbitCategory})`,
+        ok: false,
+        detail: qbFailureMsg
+          ? `${qbFailureMsg} · Prowlarr grab fallback: ${describeProxyFailure('Prowlarr', grabRes)}`
+          : describeProxyFailure('Prowlarr', grabRes),
       };
     }
-    if (isProwlarrRelease) {
-      return { ok: false, detail: describeProxyFailure('qBittorrent', qbRes) };
+
+    if (isProwlarrRelease || magnetOrUrl.startsWith('magnet:')) {
+      return {
+        ok: false,
+        detail:
+          qbFailureMsg ||
+          'qBittorrent is not configured in Server Settings (enter its Tailscale Serve URL or link pos-agent).',
+      };
     }
   }
 
